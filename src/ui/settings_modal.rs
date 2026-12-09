@@ -18,7 +18,10 @@ use crate::config::model_discovery::DiscoveredModel;
 pub enum SettingsTab {
     Appearance,
     ModelsProviders,
-    ExtensionsMcp,
+    /// Extensions / Skills / Agents / NPM 包：改变 pi 自身行为的插件。
+    Plugins,
+    /// MCP 工具服务：给模型接上外部工具的服务端。
+    Mcp,
     RuntimeProxy,
 }
 
@@ -27,7 +30,8 @@ impl SettingsTab {
         match self {
             Self::Appearance => "外观",
             Self::ModelsProviders => "模型与服务商",
-            Self::ExtensionsMcp => "扩展与 MCP",
+            Self::Plugins => "插件",
+            Self::Mcp => "MCP",
             Self::RuntimeProxy => "运行时与代理",
         }
     }
@@ -36,8 +40,20 @@ impl SettingsTab {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
             Self::ModelsProviders => "自定义模型服务商 (models.json) 与默认模型配置",
-            Self::ExtensionsMcp => "管理已发现的 Extensions、Skills 与 MCP 工具服务",
+            Self::Plugins => "已安装的 Extensions、Skills、Agents 与 NPM 包",
+            Self::Mcp => "MCP 工具服务（mcp.json）：给模型接上外部工具",
             Self::RuntimeProxy => "HTTP 代理与 Pi CLI 运行时配置",
+        }
+    }
+
+    /// 导航栏图标，用默认图标集里已打包的那几个。
+    pub fn icon(&self) -> IconName {
+        match self {
+            Self::Appearance => IconName::Palette,
+            Self::ModelsProviders => IconName::Cpu,
+            Self::Plugins => IconName::SquareTerminal,
+            Self::Mcp => IconName::Network,
+            Self::RuntimeProxy => IconName::Globe,
         }
     }
 }
@@ -170,6 +186,33 @@ impl ExtensionMcpKind {
             Self::McpServer => "MCP",
         }
     }
+
+    /// MCP 服务与「插件」是两类东西：前者只给模型加工具，后者改的是 pi 自身行为。
+    pub fn is_mcp(self) -> bool {
+        matches!(self, Self::McpServer)
+    }
+
+    /// 插件页内的分组顺序：扩展 → Agent → NPM → Skill。
+    pub fn plugin_group_rank(self) -> u8 {
+        match self {
+            Self::Extension => 0,
+            Self::Agent => 1,
+            Self::NpmPackage => 2,
+            Self::Skill => 3,
+            Self::McpServer => 4,
+        }
+    }
+
+    /// 插件页分组标题。
+    pub fn group_label(self) -> &'static str {
+        match self {
+            Self::Extension => "Extensions",
+            Self::Skill => "Skills",
+            Self::Agent => "Agents",
+            Self::NpmPackage => "NPM 包",
+            Self::McpServer => "MCP 服务",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -260,7 +303,8 @@ pub fn render_settings_modal<V: 'static>(
     let tabs = [
         SettingsTab::Appearance,
         SettingsTab::ModelsProviders,
-        SettingsTab::ExtensionsMcp,
+        SettingsTab::Plugins,
+        SettingsTab::Mcp,
         SettingsTab::RuntimeProxy,
     ];
 
@@ -398,15 +442,13 @@ pub fn render_settings_modal<V: 'static>(
                                                     );
                                                 }))
                                                 .child(
-                                                    div()
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(if is_active {
+                                                    Icon::new(tab.icon()).xsmall().text_color(
+                                                        if is_active {
                                                             palette.accent
                                                         } else {
                                                             palette.text_muted
-                                                        }),
+                                                        },
+                                                    ),
                                                 )
                                                 .child(
                                                     div()
@@ -508,7 +550,14 @@ pub fn render_settings_modal<V: 'static>(
                                         on_action.clone(),
                                     )
                                     .into_any_element(),
-                                    SettingsTab::ExtensionsMcp => render_extensions_mcp_tab(
+                                    SettingsTab::Plugins => render_plugins_tab(
+                                        &props,
+                                        &palette,
+                                        cx,
+                                        on_action.clone(),
+                                    )
+                                    .into_any_element(),
+                                    SettingsTab::Mcp => render_mcp_tab(
                                         &props,
                                         &palette,
                                         cx,
@@ -1329,42 +1378,121 @@ fn format_context_window(window: u64) -> String {
 }
 
 // ============================================================================
-// Tab 3: Extensions & MCP
+// Tab 3: Plugins  /  Tab 4: MCP
 // ============================================================================
 
-fn render_extensions_mcp_tab<V: 'static>(
+/// 插件页：Extensions / Agents / NPM 包 / Skills —— 改的是 pi 自身行为。
+fn render_plugins_tab<V: 'static>(
     props: &SettingsModalProps<'_>,
     palette: &PiPalette,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
-    let on_add_mcp = on_action.clone();
+    let mut items: Vec<&ExtensionMcpItem> = props
+        .extensions_mcp
+        .iter()
+        .filter(|item| !item.kind.is_mcp())
+        .collect();
+    items.sort_by(|a, b| {
+        a.kind
+            .plugin_group_rank()
+            .cmp(&b.kind.plugin_group_rank())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let mut last_kind: Option<ExtensionMcpKind> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if last_kind != Some(item.kind) {
+            let count = items.iter().filter(|other| other.kind == item.kind).count();
+            rows.push(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(section_title(item.kind.group_label(), palette))
+                    .child(badge_pill(&count.to_string(), palette))
+                    .into_any_element(),
+            );
+            last_kind = Some(item.kind);
+        }
+        rows.push(extension_item_row(
+            "plugin",
+            idx,
+            item,
+            palette,
+            cx,
+            on_action.clone(),
+        ));
+    }
 
     div()
         .flex()
         .flex_col()
-        .gap_4()
-        .child(section_title("已发现的扩展、Skills 与 MCP 服务", palette))
-        .when(props.extensions_mcp.is_empty(), |this| {
-            this.child(
-                div()
-                    .p_4()
-                    .rounded(radius_md())
-                    .bg(palette.panel_bg)
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("尚未发现已安装的扩展、Skills 或 MCP 服务。"),
-            )
-        })
-        .children(props.extensions_mcp.iter().enumerate().map(|(idx, item)| {
-            let item_id = item.id.clone();
-            let item_name = item.name.clone();
-            let on_toggle = on_action.clone();
-            let on_delete = on_action.clone();
+        .gap_3()
+        .child(
             div()
-                .id(("ext-mcp-item", idx))
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(
+                    "Extensions / Skills / Agents 改的是 pi 自身行为；装与卸走 pi install / pi uninstall，这里只做启用与停用。",
+                ),
+        )
+        .when(items.is_empty(), |this| {
+            this.child(empty_notice(
+                "尚未发现已安装的 Extensions、Skills、Agents 或 NPM 包。",
+                palette,
+            ))
+        })
+        .children(rows)
+}
+
+/// MCP 服务页：只给模型接上外部工具，不动 pi 自身行为。
+fn render_mcp_tab<V: 'static>(
+    props: &SettingsModalProps<'_>,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let items: Vec<&ExtensionMcpItem> = props
+        .extensions_mcp
+        .iter()
+        .filter(|item| item.kind.is_mcp())
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(section_title("MCP 工具服务", palette))
+        .when(items.is_empty(), |this| {
+            this.child(empty_notice(
+                "还没有配置 MCP 服务。在下面填名字和启动命令或 URL 就能加上。",
+                palette,
+            ))
+        })
+        .children(items.iter().enumerate().map(|(idx, item)| {
+            extension_item_row("mcp", idx, item, palette, cx, on_action.clone())
+        }))
+        .child(mcp_add_form(&props.mcp_form, palette, cx, on_action))
+}
+
+/// 插件页 / MCP 页共用的一行：名字 + 种类徽章 + 作用域 + 描述 + 开关或状态。
+fn extension_item_row<V: 'static>(
+    slot: &'static str,
+    idx: usize,
+    item: &ExtensionMcpItem,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let item_id = item.id.clone();
+    let item_name = item.name.clone();
+    let on_toggle = on_action.clone();
+    let on_delete = on_action.clone();
+    div()
+        .id((slot, idx))
                 .p_3()
                 .rounded(radius_md())
                 .bg(palette.panel_bg)
@@ -1415,7 +1543,7 @@ fn render_extensions_mcp_tab<V: 'static>(
                         .when(item.can_delete, |row| {
                             let del_name = item_name.clone();
                             row.child(
-                                Button::new(("mcp-server-del", idx))
+                                Button::new((slot, 20_000 + idx))
                                     .ghost()
                                     .small()
                                     .label("删除")
@@ -1431,7 +1559,7 @@ fn render_extensions_mcp_tab<V: 'static>(
                         })
                         .when(item.can_toggle, |row| {
                             row.child(toggle_switch(
-                                ("ext-mcp-toggle", idx),
+                                (slot, 10_000 + idx),
                                 item.enabled,
                                 palette,
                                 cx.listener(move |this, _, window, cx| {
@@ -1452,67 +1580,81 @@ fn render_extensions_mcp_tab<V: 'static>(
                             ))
                         }),
                 )
-        }))
-        // Quick Add MCP Server form
+        .into_any_element()
+}
+
+/// 插件页 / MCP 页的空状态提示卡。
+fn empty_notice(label: &str, palette: &PiPalette) -> impl IntoElement {
+    div()
+        .p_4()
+        .rounded(radius_md())
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .text_xs()
+        .text_color(palette.text_muted)
+        .child(label.to_string())
+}
+
+/// 「添加 MCP 服务」表单（只出现在 MCP 页）。
+fn mcp_add_form<V: 'static>(
+    mcp_form: &McpServerFormProps<'_>,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_add_mcp: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    div()
+        .mt_1()
+        .p_3p5()
+        .rounded(radius_md())
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border)
+        .flex()
+        .flex_col()
+        .gap_2p5()
         .child(
             div()
-                .mt_1()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
-                .border_1()
-                .border_color(palette.border)
                 .flex()
-                .flex_col()
-                .gap_2p5()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(Icon::new(IconName::Plus).xsmall().text_color(palette.accent))
+                .child("添加 MCP 服务 (mcp.json)"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(palette.accent))
-                        .child("添加 MCP 服务 (mcp.json)"),
+                        .w(px(170.0))
+                        .flex_shrink_0()
+                        .child(Input::new(mcp_form.name_input).small()),
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(170.0))
-                                .flex_shrink_0()
-                                .child(Input::new(props.mcp_form.name_input).small()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(props.mcp_form.endpoint_input).small()),
-                        )
-                        .child(
-                            Button::new("add-mcp-server-btn")
-                                .primary()
-                                .small()
-                                .label("添加")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_add_mcp(
-                                        this,
-                                        SettingsModalAction::AddMcpServer,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(mcp_form.endpoint_input).small()),
+                )
+                .child(
+                    Button::new("add-mcp-server-btn")
+                        .primary()
+                        .small()
+                        .label("添加")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_add_mcp(this, SettingsModalAction::AddMcpServer, window, cx);
+                        })),
                 ),
         )
 }
 
 // ============================================================================
-// Tab 4: Runtime & Proxy
+// Tab 5: Runtime & Proxy
 // ============================================================================
 
 fn render_runtime_proxy_tab<V: 'static>(

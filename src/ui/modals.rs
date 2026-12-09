@@ -19,7 +19,8 @@ use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPal
 pub enum CommandSettingsTab {
     Appearance,
     ModelsProviders,
-    ExtensionsMcp,
+    Plugins,
+    Mcp,
     RuntimeProxy,
 }
 
@@ -245,10 +246,16 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::ModelsProviders),
         },
         PaletteCommandEntry {
-            title: "设置：扩展与 MCP",
-            desc: "管理 Extensions、Skills 与 MCP 服务",
+            title: "设置：插件",
+            desc: "Extensions、Skills、Agents 与 NPM 包",
             category: "设置",
-            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::ExtensionsMcp),
+            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Plugins),
+        },
+        PaletteCommandEntry {
+            title: "设置：MCP",
+            desc: "MCP 工具服务（mcp.json）与添加服务",
+            category: "设置",
+            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Mcp),
         },
         PaletteCommandEntry {
             title: "设置：运行时与代理",

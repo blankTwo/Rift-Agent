@@ -34,7 +34,7 @@ src/
     ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Queue/Abort
     ├── inspector.rs         # Right panel: Changes (N), Files, and the session branch Tree tab
     ├── modals.rs            # Command palette (Ctrl+K) + model & thinking pickers
-    ├── settings_modal.rs    # Settings modal: appearance, models/providers, extensions/MCP, runtime/proxy
+    ├── settings_modal.rs    # Settings modal: appearance, models/providers, plugins, MCP, runtime/proxy
     └── extension_dialog.rs  # Modal overlay for extension_ui_request (select, confirm, input, editor)
 ```
 

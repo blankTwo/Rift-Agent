@@ -2114,7 +2114,8 @@ impl PiDesktopApp {
                 self.settings_active_tab = match tab {
                     CommandSettingsTab::Appearance => SettingsTab::Appearance,
                     CommandSettingsTab::ModelsProviders => SettingsTab::ModelsProviders,
-                    CommandSettingsTab::ExtensionsMcp => SettingsTab::ExtensionsMcp,
+                    CommandSettingsTab::Plugins => SettingsTab::Plugins,
+                    CommandSettingsTab::Mcp => SettingsTab::Mcp,
                     CommandSettingsTab::RuntimeProxy => SettingsTab::RuntimeProxy,
                 };
                 self.reload_pi_config(window, cx);
