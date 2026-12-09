@@ -20,6 +20,7 @@ pub enum CommandSettingsTab {
     Appearance,
     ModelsProviders,
     Plugins,
+    Skills,
     Mcp,
     RuntimeProxy,
 }
@@ -247,9 +248,15 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
         },
         PaletteCommandEntry {
             title: "设置：插件",
-            desc: "Extensions、Skills、Agents 与 NPM 包",
+            desc: "Extensions、Agents 与 NPM 包",
             category: "设置",
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Plugins),
+        },
+        PaletteCommandEntry {
+            title: "设置：Skills",
+            desc: "已安装的 Skills 技能包",
+            category: "设置",
+            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Skills),
         },
         PaletteCommandEntry {
             title: "设置：MCP",

@@ -2115,6 +2115,7 @@ impl PiDesktopApp {
                     CommandSettingsTab::Appearance => SettingsTab::Appearance,
                     CommandSettingsTab::ModelsProviders => SettingsTab::ModelsProviders,
                     CommandSettingsTab::Plugins => SettingsTab::Plugins,
+                    CommandSettingsTab::Skills => SettingsTab::Skills,
                     CommandSettingsTab::Mcp => SettingsTab::Mcp,
                     CommandSettingsTab::RuntimeProxy => SettingsTab::RuntimeProxy,
                 };

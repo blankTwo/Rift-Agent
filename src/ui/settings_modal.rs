@@ -18,8 +18,10 @@ use crate::config::model_discovery::DiscoveredModel;
 pub enum SettingsTab {
     Appearance,
     ModelsProviders,
-    /// Extensions / Skills / Agents / NPM 包：改变 pi 自身行为的插件。
+    /// Extensions / Agents / NPM 包：改变 pi 自身行为的插件。
     Plugins,
+    /// Skills：按需加载的领域能力包。
+    Skills,
     /// MCP 工具服务：给模型接上外部工具的服务端。
     Mcp,
     RuntimeProxy,
@@ -31,6 +33,7 @@ impl SettingsTab {
             Self::Appearance => "外观",
             Self::ModelsProviders => "模型与服务商",
             Self::Plugins => "插件",
+            Self::Skills => "Skills",
             Self::Mcp => "MCP",
             Self::RuntimeProxy => "运行时与代理",
         }
@@ -40,7 +43,8 @@ impl SettingsTab {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
             Self::ModelsProviders => "自定义模型服务商 (models.json) 与默认模型配置",
-            Self::Plugins => "已安装的 Extensions、Skills、Agents 与 NPM 包",
+            Self::Plugins => "已安装的 Extensions、Agents 与 NPM 包",
+            Self::Skills => "已安装的 Skills：按需加载的领域能力包",
             Self::Mcp => "MCP 工具服务（mcp.json）：给模型接上外部工具",
             Self::RuntimeProxy => "HTTP 代理与 Pi CLI 运行时配置",
         }
@@ -52,6 +56,7 @@ impl SettingsTab {
             Self::Appearance => IconName::Palette,
             Self::ModelsProviders => IconName::Cpu,
             Self::Plugins => IconName::SquareTerminal,
+            Self::Skills => IconName::BookOpen,
             Self::Mcp => IconName::Network,
             Self::RuntimeProxy => IconName::Globe,
         }
@@ -187,12 +192,17 @@ impl ExtensionMcpKind {
         }
     }
 
-    /// MCP 服务与「插件」是两类东西：前者只给模型加工具，后者改的是 pi 自身行为。
+    /// MCP 服务、Skills 与「插件」是三组东西：
+    /// 前者只给模型加工具，Skills 是按需加载的能力包，插件改的是 pi 自身行为。
     pub fn is_mcp(self) -> bool {
         matches!(self, Self::McpServer)
     }
 
-    /// 插件页内的分组顺序：扩展 → Agent → NPM → Skill。
+    pub fn is_skill(self) -> bool {
+        matches!(self, Self::Skill)
+    }
+
+    /// 插件页内的分组顺序：扩展 → Agent → NPM。
     pub fn plugin_group_rank(self) -> u8 {
         match self {
             Self::Extension => 0,
@@ -304,6 +314,7 @@ pub fn render_settings_modal<V: 'static>(
         SettingsTab::Appearance,
         SettingsTab::ModelsProviders,
         SettingsTab::Plugins,
+        SettingsTab::Skills,
         SettingsTab::Mcp,
         SettingsTab::RuntimeProxy,
     ];
@@ -551,6 +562,13 @@ pub fn render_settings_modal<V: 'static>(
                                     )
                                     .into_any_element(),
                                     SettingsTab::Plugins => render_plugins_tab(
+                                        &props,
+                                        &palette,
+                                        cx,
+                                        on_action.clone(),
+                                    )
+                                    .into_any_element(),
+                                    SettingsTab::Skills => render_skills_tab(
                                         &props,
                                         &palette,
                                         cx,
@@ -1378,10 +1396,10 @@ fn format_context_window(window: u64) -> String {
 }
 
 // ============================================================================
-// Tab 3: Plugins  /  Tab 4: MCP
+// Tab 3: Plugins  /  Tab 4: Skills  /  Tab 5: MCP
 // ============================================================================
 
-/// 插件页：Extensions / Agents / NPM 包 / Skills —— 改的是 pi 自身行为。
+/// 插件页：Extensions / Agents / NPM 包 —— 改的是 pi 自身行为。
 fn render_plugins_tab<V: 'static>(
     props: &SettingsModalProps<'_>,
     palette: &PiPalette,
@@ -1391,7 +1409,7 @@ fn render_plugins_tab<V: 'static>(
     let mut items: Vec<&ExtensionMcpItem> = props
         .extensions_mcp
         .iter()
-        .filter(|item| !item.kind.is_mcp())
+        .filter(|item| !item.kind.is_mcp() && !item.kind.is_skill())
         .collect();
     items.sort_by(|a, b| {
         a.kind
@@ -1436,16 +1454,53 @@ fn render_plugins_tab<V: 'static>(
                 .text_xs()
                 .text_color(palette.text_muted)
                 .child(
-                    "Extensions / Skills / Agents 改的是 pi 自身行为；装与卸走 pi install / pi uninstall，这里只做启用与停用。",
+                    "Extensions / Agents / NPM 包改的是 pi 自身行为；装与卸走 pi install / pi uninstall，这里只做启用与停用。",
                 ),
         )
         .when(items.is_empty(), |this| {
             this.child(empty_notice(
-                "尚未发现已安装的 Extensions、Skills、Agents 或 NPM 包。",
+                "尚未发现已安装的 Extensions、Agents 或 NPM 包。",
                 palette,
             ))
         })
         .children(rows)
+}
+
+/// Skills 页：按需加载的领域能力包（受到系统提示词的技能清单控制）。
+fn render_skills_tab<V: 'static>(
+    props: &SettingsModalProps<'_>,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let mut items: Vec<&ExtensionMcpItem> = props
+        .extensions_mcp
+        .iter()
+        .filter(|item| item.kind.is_skill())
+        .collect();
+    items.sort_by_key(|item| item.name.to_lowercase());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(
+                    "Skills 在系统提示词里只占一行描述，由模型按需读 SKILL.md；装到 ~/.pi/agent/skills 或项目 .pi/skills 即可。",
+                ),
+        )
+        .when(items.is_empty(), |this| {
+            this.child(empty_notice(
+                "尚未发现已安装的 Skills。",
+                palette,
+            ))
+        })
+        .children(items.iter().enumerate().map(|(idx, item)| {
+            extension_item_row("skill", idx, item, palette, cx, on_action.clone())
+        }))
 }
 
 /// MCP 服务页：只给模型接上外部工具，不动 pi 自身行为。
@@ -1654,7 +1709,7 @@ fn mcp_add_form<V: 'static>(
 }
 
 // ============================================================================
-// Tab 5: Runtime & Proxy
+// Tab 6: Runtime & Proxy
 // ============================================================================
 
 fn render_runtime_proxy_tab<V: 'static>(
