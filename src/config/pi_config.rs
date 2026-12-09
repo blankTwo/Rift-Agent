@@ -1309,6 +1309,248 @@ fn parse_markdown_frontmatter(path: &Path) -> FrontmatterInfo {
 }
 
 // ============================================================================
+// Installed packages (`settings.json` → `packages`) + plugin detail metadata
+// ============================================================================
+
+/// `<dir>/settings.json`
+pub fn settings_file_in(dir: &Path) -> PathBuf {
+    dir.join(SETTINGS_FILE)
+}
+
+/// `<cwd>/.pi/settings.json` — pi's project settings (where `-l` installs land).
+pub fn project_settings_file(cwd: &Path) -> PathBuf {
+    cwd.join(DEFAULT_CONFIG_DIR).join(SETTINGS_FILE)
+}
+
+/// Package specs listed in `<path>`'s `packages` array (`pi install` writes here).
+pub fn load_installed_packages_at(path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(strip_bom(&raw)) else {
+        return Vec::new();
+    };
+    value
+        .get("packages")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|spec| !spec.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Add or remove `spec` in `<path>`'s `packages` array.
+///
+/// Disabling a plugin is exactly «把 spec 从 packages 里拿掉，文件留在盘上»,
+/// so the toggle and `pi remove` stay independent. Returns `Ok(false)` when the
+/// file was already in the requested state.
+pub fn set_package_listed_at(path: &Path, spec: &str, listed: bool) -> Result<bool> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(anyhow!("包名为空"));
+    }
+    let mut obj = read_json_object_or_empty(path, true)?;
+    let mut packages: Vec<String> = obj
+        .get("packages")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let present = packages.iter().any(|p| p == spec);
+    if present == listed {
+        return Ok(false);
+    }
+    if listed {
+        packages.push(spec.to_string());
+    } else {
+        packages.retain(|p| p != spec);
+    }
+    obj.insert(
+        "packages".to_string(),
+        Value::Array(packages.into_iter().map(Value::String).collect()),
+    );
+    write_json_object_atomic(path, &obj, false)?;
+    Ok(true)
+}
+
+/// What the plugin detail pane shows beyond the discovered resource itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginDetail {
+    /// `version` from the owning `package.json`.
+    pub version: Option<String>,
+    /// npm package name (`@scope/name`) when the resource came from a package.
+    pub package: Option<String>,
+    /// `(kind, path)` pairs resolved from the package manifest
+    /// (`pi.extensions` / `pi.skills` / `pi.prompts` / `pi.agents` / `pi.themes`).
+    pub resolved: Vec<(String, String)>,
+    /// The package declares a `pi` manifest (or a known resource dir), i.e. it is a
+    /// real pi package rather than a transitive npm dependency.
+    pub from_manifest: bool,
+}
+
+const MANIFEST_KEYS: [(&str, &str); 5] = [
+    ("extensions", "扩展"),
+    ("skills", "技能"),
+    ("prompts", "提示词"),
+    ("agents", "Agent"),
+    ("themes", "主题"),
+];
+
+/// Push one manifest entry. Directories are expanded one level so `pi.skills: ["./skills"]`
+/// counts (and lists) the individual skills/prompts instead of a single opaque path.
+fn push_manifest_entry(detail: &mut PluginDetail, pkg_root: &Path, label: &str, rel: &str) {
+    const MAX_ENTRIES: usize = 40;
+    let abs = pkg_root.join(rel);
+    if abs.is_dir() {
+        if let Ok(entries) = fs::read_dir(&abs) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir() || is_resource_file(&entry.path()))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names.truncate(MAX_ENTRIES);
+            if !names.is_empty() {
+                for name in names {
+                    detail.resolved.push((
+                        label.to_string(),
+                        format!("{}/{name}", rel.trim_end_matches('/')),
+                    ));
+                }
+                return;
+            }
+        }
+    }
+    detail.resolved.push((label.to_string(), rel.to_string()));
+}
+
+/// Read `version` / `pi` manifest for one discovered resource.
+pub fn plugin_detail(resource: &DiscoveredResource) -> PluginDetail {
+    let mut detail = PluginDetail::default();
+
+    let manifest_path = if resource.kind == DiscoveredResourceKind::NpmPackage {
+        Some(resource.path.join("package.json"))
+    } else {
+        // A file extension/skill/agent may still live inside an npm package.
+        resource
+            .path
+            .ancestors()
+            .skip(1)
+            .take(4)
+            .map(|dir| dir.join("package.json"))
+            .find(|candidate| candidate.is_file())
+    };
+
+    if let Some(manifest_path) = manifest_path {
+        // Root used to expand relative manifest paths (`pi.extensions: ["./x.ts"]`).
+        let pkg_root = manifest_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resource.path.clone());
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(value) = serde_json::from_str::<Value>(strip_bom(&raw)) {
+                if let Some(obj) = value.as_object() {
+                    detail.version = read_non_empty_str(obj, "version");
+                    detail.package = if resource.kind == DiscoveredResourceKind::NpmPackage {
+                        read_non_empty_str(obj, "name")
+                    } else {
+                        None
+                    };
+                    if let Some(pi_obj) = obj.get("pi").and_then(Value::as_object) {
+                        detail.from_manifest = true;
+                        for (key, label) in MANIFEST_KEYS {
+                            let Some(entries) = pi_obj.get(key).and_then(Value::as_array) else {
+                                continue;
+                            };
+                            for entry in entries {
+                                let rel = entry
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        entry
+                                            .get("path")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string)
+                                    });
+                                if let Some(rel) = rel {
+                                    push_manifest_entry(&mut detail, &pkg_root, label, &rel);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if resource.kind == DiscoveredResourceKind::NpmPackage && detail.resolved.is_empty() {
+        // No `pi` manifest: fall back to well-known subdirectories.
+        for (dir_name, label) in [
+            ("extensions", "扩展"),
+            ("skills", "技能"),
+            ("prompts", "提示词"),
+            ("themes", "主题"),
+            ("agents", "Agent"),
+        ] {
+            let dir = resource.path.join(dir_name);
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir() || is_resource_file(&entry.path()))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            for name in names {
+                detail.resolved.push((label.to_string(), format!("{dir_name}/{name}")));
+            }
+            if !detail.resolved.is_empty() {
+                detail.from_manifest = true;
+            }
+        }
+    }
+
+    if detail.resolved.is_empty() {
+        let label = match resource.kind {
+            DiscoveredResourceKind::Extension => "扩展",
+            DiscoveredResourceKind::Skill => "技能",
+            DiscoveredResourceKind::Agent => "Agent",
+            DiscoveredResourceKind::NpmPackage => "包",
+        };
+        detail.resolved.push((
+            label.to_string(),
+            resource
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| resource.path.to_string_lossy().into_owned()),
+        ));
+    }
+
+    detail
+}
+
+fn is_resource_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "js" | "mjs" | "cjs" | "md" | "json")
+    )
+}
+
+// ============================================================================
 // Endpoint Reachability Check
 // ============================================================================
 
@@ -1957,6 +2199,79 @@ mod tests {
         assert_eq!(local.scope, ResourceScope::Project);
         assert!(!local.overridden);
         assert_eq!(local.command_line().as_deref(), Some("local-mcp"));
+    }
+
+    #[test]
+    fn plugin_manifest_resolves_and_package_toggle_round_trips() {
+        let agent_dir = TempDir::new("plugin-agent");
+        let cwd_dir = TempDir::new("plugin-cwd");
+
+        let settings_path = settings_file_in(agent_dir.path());
+        fs::write(
+            &settings_path,
+            r#"{
+  "packages": ["npm:pi-purge", "npm:pi-subagents"],
+  "defaultModel": "deepseek-v4.1-flash"
+}"#,
+        )
+        .unwrap();
+
+        // An installed npm package with a `pi` manifest.
+        let pkg_dir = agent_dir
+            .path()
+            .join("npm")
+            .join("node_modules")
+            .join("pi-purge");
+        fs::create_dir_all(pkg_dir.join("extensions")).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{
+  "name": "pi-purge",
+  "version": "0.2.3",
+  "description": "prompt experiments",
+  "pi": { "extensions": ["./extensions/pi-purge.ts"] }
+}"#,
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("extensions").join("pi-purge.ts"), "").unwrap();
+
+        assert_eq!(
+            load_installed_packages_at(&settings_path),
+            vec!["npm:pi-purge".to_string(), "npm:pi-subagents".to_string()]
+        );
+
+        let resources = discover_extensions_and_skills_in(agent_dir.path(), cwd_dir.path());
+        let pkg = resources
+            .iter()
+            .find(|res| res.kind == DiscoveredResourceKind::NpmPackage)
+            .expect("npm package discovered");
+        assert_eq!(pkg.name, "pi-purge");
+
+        let detail = plugin_detail(pkg);
+        assert_eq!(detail.version.as_deref(), Some("0.2.3"));
+        assert_eq!(detail.package.as_deref(), Some("pi-purge"));
+        assert_eq!(
+            detail.resolved,
+            vec![("扩展".to_string(), "./extensions/pi-purge.ts".to_string())]
+        );
+
+        // Disable = drop the spec, keep files and every other settings key.
+        assert!(set_package_listed_at(&settings_path, "npm:pi-purge", false).unwrap());
+        assert_eq!(
+            load_installed_packages_at(&settings_path),
+            vec!["npm:pi-subagents".to_string()]
+        );
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw["defaultModel"], "deepseek-v4.1-flash");
+        assert!(pkg_dir.join("package.json").is_file());
+        // Already absent -> no write needed.
+        assert!(!set_package_listed_at(&settings_path, "npm:pi-purge", false).unwrap());
+        // Re-enable puts it back at the end.
+        assert!(set_package_listed_at(&settings_path, "npm:pi-purge", true).unwrap());
+        assert_eq!(
+            load_installed_packages_at(&settings_path),
+            vec!["npm:pi-subagents".to_string(), "npm:pi-purge".to_string()]
+        );
     }
 
     #[test]

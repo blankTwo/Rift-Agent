@@ -48,7 +48,7 @@ use crate::ui::modals::{
 use crate::ui::settings_modal::{
     render_settings_modal, CustomProviderFormProps, CustomProviderItem,
     ExtensionMcpItem, ExtensionMcpKind, McpProbe, McpScope, McpServerFormProps, McpServerItem,
-    ProviderProtocol, SettingsModalAction, SettingsModalProps, SettingsTab, UiFontScale,
+    PluginItem, ProviderProtocol, SettingsModalAction, SettingsModalProps, SettingsTab, UiFontScale,
 };
 use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
@@ -184,6 +184,12 @@ pub struct PiDesktopApp {
     mcp_add_open: bool,
     mcp_name_input: Entity<InputState>,
     mcp_endpoint_input: Entity<InputState>,
+    /// 插件页主从布局：npm 包与到盘上的扩展/Agent。
+    plugin_entries: Vec<PluginItem>,
+    plugin_selected: Option<String>,
+    plugin_busy: bool,
+    plugin_add_open: bool,
+    plugin_install_input: Entity<InputState>,
     proxy_enabled: bool,
     proxy_url_input: Entity<InputState>,
     project_groups: Vec<ProjectGroup>,
@@ -259,6 +265,8 @@ impl PiDesktopApp {
         let mcp_endpoint_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("命令或 URL，例如 npx -y @modelcontextprotocol/server-github")
         });
+        let plugin_install_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("npm:pi-purge 或 npm:@scope/pkg"));
         let proxy_url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("http://127.0.0.1:7890");
             if !initial_proxy.is_empty() {
@@ -279,6 +287,7 @@ impl PiDesktopApp {
             custom_context_window_input.clone(),
             mcp_name_input.clone(),
             mcp_endpoint_input.clone(),
+            plugin_install_input.clone(),
             proxy_url_input.clone(),
         ];
 
@@ -379,6 +388,11 @@ impl PiDesktopApp {
             mcp_add_open: false,
             mcp_name_input,
             mcp_endpoint_input,
+            plugin_entries: Vec::new(),
+            plugin_selected: None,
+            plugin_busy: false,
+            plugin_add_open: false,
+            plugin_install_input,
             proxy_enabled,
             proxy_url_input,
             project_groups: Vec::new(),
@@ -396,6 +410,7 @@ impl PiDesktopApp {
 
         app.refresh_sessions(cx);
         app.reload_mcp_servers(&cwd);
+        app.reload_plugins(&cwd);
         app.connect_tab_rpc(live_tab_id.clone(), cx);
         app.refresh_tab_workspace(live_tab_id, cx);
         app.start_prism_animation(cx);
@@ -500,6 +515,26 @@ impl PiDesktopApp {
                 probe: self.mcp_probes.get(&entry.name).cloned(),
             })
             .collect()
+    }
+
+    /// 重扫插件列表（盘 + `settings.json` 的 `packages`），保留选中项。
+    fn reload_plugins(&mut self, cwd: &Path) {
+        let previous = self.plugin_selected.clone();
+        self.plugin_entries = build_plugin_items(cwd);
+        let still_there = previous
+            .as_deref()
+            .map(|id| self.plugin_entries.iter().any(|item| item.id == id))
+            .unwrap_or(false);
+        if !still_there {
+            self.plugin_selected = self.plugin_entries.first().map(|item| item.id.clone());
+        }
+    }
+
+    fn settings_path_for(&self, scope: McpScope) -> PathBuf {
+        match scope {
+            McpScope::Global => pi_config::settings_file_in(&pi_config::resolve_agent_dir()),
+            McpScope::Project => pi_config::project_settings_file(&self.active_tab().cwd),
+        }
     }
 
     fn active_tab(&self) -> &TabSession {
@@ -2986,6 +3021,7 @@ impl PiDesktopApp {
             }
             SettingsModalAction::SelectMcpServer(name) => {
                 self.mcp_selected = Some(name);
+                cx.notify();
             }
             SettingsModalAction::SetMcpEnabled { name, enabled } => {
                 let Some(path) = self
@@ -3082,6 +3118,7 @@ impl PiDesktopApp {
             }
             SettingsModalAction::ToggleMcpAddForm => {
                 self.mcp_add_open = !self.mcp_add_open;
+                cx.notify();
             }
             SettingsModalAction::ProbeMcpServers => {
                 if self.mcp_probing {
@@ -3113,6 +3150,157 @@ impl PiDesktopApp {
                                 Err(err) => {
                                     app.show_toast(format!("MCP 测试失败：{err}"), true, cx);
                                 }
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            SettingsModalAction::SelectPlugin(id) => {
+                self.plugin_selected = Some(id);
+                cx.notify();
+            }
+            SettingsModalAction::SetPluginEnabled { id, enabled } => {
+                let Some(item) = self
+                    .plugin_entries
+                    .iter()
+                    .find(|item| item.id == id)
+                    .cloned()
+                else {
+                    self.show_toast(format!("找不到插件 {id}"), true, cx);
+                    return;
+                };
+                let Some(spec) = item.uninstall_spec.clone() else {
+                    self.show_toast("本地文件形式的扩展/Agent 没有开关，删掉文件即停用", true, cx);
+                    return;
+                };
+                let path = self.settings_path_for(item.scope);
+                match pi_config::set_package_listed_at(&path, &spec, enabled) {
+                    Ok(_) => {
+                        let cwd = self.active_tab().cwd.clone();
+                        self.reload_plugins(&cwd);
+                        self.show_toast(
+                            format!(
+                                "{spec} 已{}（新会话生效）",
+                                if enabled { "启用" } else { "停用" }
+                            ),
+                            false,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(err) => self.show_toast(format!("写入 settings.json 失败：{err}"), true, cx),
+                }
+            }
+            SettingsModalAction::SetPluginScopeEnabled { scope, enabled } => {
+                let targets: Vec<String> = self
+                    .plugin_entries
+                    .iter()
+                    .filter(|item| item.scope == scope && item.can_toggle && item.enabled != enabled)
+                    .filter_map(|item| item.uninstall_spec.clone())
+                    .collect();
+                let path = self.settings_path_for(scope);
+                let mut failed = 0usize;
+                for spec in &targets {
+                    if pi_config::set_package_listed_at(&path, spec, enabled).is_err() {
+                        failed += 1;
+                    }
+                }
+                let cwd = self.active_tab().cwd.clone();
+                self.reload_plugins(&cwd);
+                if failed > 0 {
+                    self.show_toast(format!("{failed} 个插件写入失败"), true, cx);
+                } else {
+                    self.show_toast(
+                        format!(
+                            "{} 作用域已{} {} 个插件",
+                            scope.label(),
+                            if enabled { "启用" } else { "停用" },
+                            targets.len()
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            SettingsModalAction::RescanPlugins => {
+                let cwd = self.active_tab().cwd.clone();
+                self.reload_plugins(&cwd);
+                self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                self.show_toast(
+                    format!("已扫描到 {} 个插件", self.plugin_entries.len()),
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            SettingsModalAction::ReloadPluginSession => {
+                self.reconnect_active_tab(cx);
+                self.show_toast("正在重连 RPC，新装的扩展会在此会话重新加载", false, cx);
+            }
+            SettingsModalAction::TogglePluginAddForm => {
+                self.plugin_add_open = !self.plugin_add_open;
+                cx.notify();
+            }
+            SettingsModalAction::InstallPlugin
+            | SettingsModalAction::RemovePlugin(_) => {
+                let is_install = matches!(action, SettingsModalAction::InstallPlugin);
+                if self.plugin_busy {
+                    return;
+                }
+                let cwd = self.active_tab().cwd.clone();
+                let args: Vec<String> = if is_install {
+                    let spec = self.plugin_install_input.read(cx).value().trim().to_string();
+                    if spec.is_empty() {
+                        self.show_toast("请填写要安装的 spec", true, cx);
+                        return;
+                    }
+                    vec!["install".to_string(), spec]
+                } else {
+                    let SettingsModalAction::RemovePlugin(id) = &action else {
+                        return;
+                    };
+                    let Some(item) = self.plugin_entries.iter().find(|item| &item.id == id) else {
+                        self.show_toast("找不到要移除的插件", true, cx);
+                        return;
+                    };
+                    let Some(spec) = item.uninstall_spec.clone() else {
+                        self.show_toast("本地文件形式的扩展/Agent 不由 pi 管理，请手动删除", true, cx);
+                        return;
+                    };
+                    let mut args = vec!["remove".to_string(), spec];
+                    if item.scope == McpScope::Project {
+                        args.push("-l".to_string());
+                    }
+                    args
+                };
+                self.plugin_busy = true;
+                let rt = self.tokio_rt.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = run_pi_subcommand(&cwd, args).await;
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(result) = rx.await {
+                        let _ = this.update(cx, |app, cx| {
+                            app.plugin_busy = false;
+                            let cwd = app.active_tab().cwd.clone();
+                            app.reload_plugins(&cwd);
+                            app.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                            match result {
+                                Ok(_) => app.show_toast(
+                                    if is_install {
+                                        "安装完成，重连会话后生效".to_string()
+                                    } else {
+                                        "已移除插件".to_string()
+                                    },
+                                    false,
+                                    cx,
+                                ),
+                                Err(err) => app.show_toast(err, true, cx),
                             }
                             cx.notify();
                         });
@@ -3720,6 +3908,8 @@ impl Render for PiDesktopApp {
                 let models_error_ref = self.custom_models_error.as_deref();
                 let mcp_items = self.mcp_items();
                 let mcp_selected_ref = self.mcp_selected.as_deref();
+                let plugin_selected_ref = self.plugin_selected.as_deref();
+                let workspace_label = self.active_tab().cwd.to_string_lossy().to_string();
                 this.child(render_settings_modal(
                     SettingsModalProps {
                         active_tab: self.settings_active_tab,
@@ -3748,6 +3938,12 @@ impl Render for PiDesktopApp {
                             name_input: &self.mcp_name_input,
                             endpoint_input: &self.mcp_endpoint_input,
                         },
+                        plugin_items: &self.plugin_entries,
+                        plugin_selected: plugin_selected_ref,
+                        plugin_busy: self.plugin_busy,
+                        plugin_add_open: self.plugin_add_open,
+                        plugin_install_input: &self.plugin_install_input,
+                        workspace_label: &workspace_label,
                         mcp_servers: &mcp_items,
                         mcp_selected: mcp_selected_ref,
                         mcp_probing: self.mcp_probing,
@@ -3914,6 +4110,142 @@ async fn probe_mcp_servers(cwd: &Path) -> Result<HashMap<String, McpProbe>, Stri
     }
 
     Ok(probes)
+}
+
+/// 插件页的数据：盘上发现的扩展/Agent + `settings.json` 里的 npm 包。
+///
+/// npm 包是一等公民（像 `pi list` 那样显示为 `npm:pi-purge`），而它内部的扩展/技能
+/// 收进详情的「已解析资源」，不再重复出现在左列表里。
+fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
+    let agent_dir = pi_config::resolve_agent_dir();
+    let resources = pi_config::discover_extensions_and_skills_in(&agent_dir, cwd);
+    let global_packages = pi_config::load_installed_packages_at(&pi_config::settings_file_in(&agent_dir));
+    let project_packages = pi_config::load_installed_packages_at(&pi_config::project_settings_file(cwd));
+
+    let package_dirs: Vec<PathBuf> = resources
+        .iter()
+        .filter(|res| res.kind == DiscoveredResourceKind::NpmPackage)
+        .map(|res| res.path.clone())
+        .collect();
+
+    let mut items = Vec::new();
+    for res in &resources {
+        let scope = match res.scope {
+            ResourceScope::Global => McpScope::Global,
+            ResourceScope::Project => McpScope::Project,
+        };
+        match res.kind {
+            DiscoveredResourceKind::NpmPackage => {
+                let detail = pi_config::plugin_detail(res);
+                let pkg_name = detail
+                    .package
+                    .clone()
+                    .unwrap_or_else(|| res.name.clone());
+                let spec = format!("npm:{pkg_name}");
+                let listed = match scope {
+                    McpScope::Global => &global_packages,
+                    McpScope::Project => &project_packages,
+                };
+                let enabled = listed.iter().any(|entry| entry == &spec);
+                // 既不在 packages 里、又没有 pi manifest 的，是别的包的依赖（acorn / yaml …），
+                // 列出来只会把列表弄脏。
+                if !enabled && !detail.from_manifest {
+                    continue;
+                }
+                items.push(PluginItem {
+                    id: format!("pkg:{}", res.path.to_string_lossy()),
+                    name: spec.clone(),
+                    scope,
+                    enabled,
+                    can_toggle: true,
+                    kind_label: "包",
+                    description: res.description.clone().unwrap_or_default(),
+                    version: detail.version.clone(),
+                    package: Some(pkg_name),
+                    install_path: res.path.to_string_lossy().to_string(),
+                    uninstall_spec: Some(spec),
+                    resolved: detail.resolved.clone(),
+                });
+            }
+            // Skills 有自己的页
+            DiscoveredResourceKind::Skill => continue,
+            DiscoveredResourceKind::Extension | DiscoveredResourceKind::Agent => {
+                // 属于某个 npm 包的文件不单独列（包的详情里能看到它）
+                if package_dirs.iter().any(|dir| res.path.starts_with(dir)) {
+                    continue;
+                }
+                let detail = pi_config::plugin_detail(res);
+                let kind_label = if res.kind == DiscoveredResourceKind::Extension {
+                    "扩展"
+                } else {
+                    "Agent"
+                };
+                let mut resolved = detail.resolved;
+                if resolved.is_empty() {
+                    // 本地扩展/Agent 自己就是那一份资源，页脚的分类计数要把它算上。
+                    let file = res
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| res.name.clone());
+                    resolved.push((kind_label.to_string(), file));
+                }
+                items.push(PluginItem {
+                    id: format!("res:{}", res.path.to_string_lossy()),
+                    name: res.name.clone(),
+                    scope,
+                    enabled: res.enabled,
+                    can_toggle: false,
+                    kind_label,
+                    description: res.description.clone().unwrap_or_default(),
+                    version: detail.version,
+                    package: None,
+                    install_path: res.path.to_string_lossy().to_string(),
+                    uninstall_spec: None,
+                    resolved,
+                });
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.scope
+            .rank()
+            .cmp(&b.scope.rank())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
+}
+
+/// 在后台跑一条 pi 子命令（`install` / `remove`），返回 stdout。
+async fn run_pi_subcommand(cwd: &Path, args: Vec<String>) -> Result<String, String> {
+    let runtime = PiRuntime::discover().map_err(|err| err.to_string())?;
+    let mut cmd = runtime.command();
+    cmd.args(&args);
+    cmd.current_dir(cwd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .map_err(|_| "pi 子命令超时（600s）".to_string())?
+        .map_err(|err| err.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("pi {} 失败（退出码 {:?}）", args.join(" "), output.status.code())
+        } else {
+            stderr
+        });
+    }
+    Ok(stdout)
 }
 
 fn load_extensions_and_mcp_items(cwd: &Path) -> Vec<ExtensionMcpItem> {

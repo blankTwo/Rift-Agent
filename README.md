@@ -15,7 +15,7 @@ src/
 │   └── clipboard.rs         # System clipboard writer (clip / pbcopy / wl-copy / xclip / xsel)
 ├── config/
 │   ├── mod.rs               # Config module exports
-│   └── pi_config.rs         # ~/.pi/agent settings.json, models.json, mcp.json (global + project) read/write, resource discovery, desktop-ui.json
+│   └── pi_config.rs         # ~/.pi/agent settings.json, models.json, mcp.json (global + project) read/write, resource discovery, plugin manifests, desktop-ui.json
 ├── rpc/
 │   ├── mod.rs               # Public RPC exports
 │   ├── types.rs             # Serde protocol types matching pi's rpc-types.ts & json-event.ts
@@ -34,7 +34,7 @@ src/
     ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Queue/Abort
     ├── inspector.rs         # Right panel: Changes (N), Files, and the session branch Tree tab
     ├── modals.rs            # Command palette (Ctrl+K) + model & thinking pickers
-    ├── settings_modal.rs    # Settings modal: appearance, models/providers, plugins, skills, MCP (master/detail), runtime/proxy
+    ├── settings_modal.rs    # Settings modal: appearance, models/providers, plugins + MCP (master/detail), skills, runtime/proxy
     └── extension_dialog.rs  # Modal overlay for extension_ui_request (select, confirm, input, editor)
 ```
 
@@ -88,6 +88,18 @@ Settings → MCP is a two-column view, not a flat list:
 `测试连接` (and `刷新` in the footer) runs the real `pi mcp list --json`, so 状态 and 工具 are what pi actually connected to, not what the file claims. `环境变量` lists variable *names* only — values never leave `mcp.json`.
 
 Project entries that only set `enabled` / `exposure` are merged onto their global twin the way pi resolves them (`pi_config::load_mcp_servers_scoped`), so toggling such a server writes to the project file while `移除` deletes only the override.
+
+### Plugins tab: same master/detail shape
+
+Settings → 插件 lists what is actually loaded by pi, grouped by scope (`项目` / `全局`):
+
+- **npm packages** (`npm:pi-purge`, `npm:pi-subagents`, …) are first-class rows. Toggling one only adds/removes its spec in the `packages` array of `settings.json` (`pi_config::set_package_listed_at`) — files stay on disk, every other key is preserved, and the change lands in the next session.
+- **standalone extensions / agents** (`~/.pi/agent/extensions/*.ts`, `<cwd>/.pi/agents/*.md`) are listed read-only; there is no daemon flag for them, so “停用” means deleting the file.
+- **skills** live on their own 技能 page; transitive npm dependencies (`acorn`, `yaml`, …) are filtered out by requiring a `pi` manifest or a listed spec.
+
+The detail pane reads the package's `package.json` (`pi_config::plugin_detail`): 描述 / 状态 / 版本 / 包 / 资源 / 作用域 / 安装路径 / CWD / **已解析资源** — the `pi.extensions|skills|prompts|agents|themes` entries expanded one level, so `pi.skills: ["./skills"]` shows each skill. The footer counts them (`2扩展 · 2技能 · 6提示词 · 0主题`).
+
+Header buttons: **重新扫描** (re-read disk + `settings.json`), **重新加载会话** (reconnect RPC so freshly installed extensions load), **移除** (`pi remove <spec> [-l]`), plus the enable switch. `+ 添加插件` runs `pi install <spec>`. Skills shipped inside a package are also listed on the 技能 page under 「来自插件的技能」.
 
 ## Persisted UI Preferences
 

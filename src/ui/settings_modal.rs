@@ -192,36 +192,8 @@ impl ExtensionMcpKind {
         }
     }
 
-    /// MCP 服务、Skills 与「插件」是三组东西：
-    /// 前者只给模型加工具，Skills 是按需加载的能力包，插件改的是 pi 自身行为。
-    pub fn is_mcp(self) -> bool {
-        matches!(self, Self::McpServer)
-    }
-
     pub fn is_skill(self) -> bool {
         matches!(self, Self::Skill)
-    }
-
-    /// 插件页内的分组顺序：扩展 → Agent → NPM。
-    pub fn plugin_group_rank(self) -> u8 {
-        match self {
-            Self::Extension => 0,
-            Self::Agent => 1,
-            Self::NpmPackage => 2,
-            Self::Skill => 3,
-            Self::McpServer => 4,
-        }
-    }
-
-    /// 插件页分组标题。
-    pub fn group_label(self) -> &'static str {
-        match self {
-            Self::Extension => "Extensions",
-            Self::Skill => "Skills",
-            Self::Agent => "Agents",
-            Self::NpmPackage => "NPM 包",
-            Self::McpServer => "MCP 服务",
-        }
     }
 }
 
@@ -235,6 +207,41 @@ pub struct ExtensionMcpItem {
     pub enabled: bool,
     pub can_toggle: bool,
     pub can_delete: bool,
+}
+
+/// 插件页主从布局里的一项：一个 npm 包（含它解析出的扩展/技能）或一个独立文件。
+#[derive(Clone, Debug)]
+pub struct PluginItem {
+    /// 选择用的稳定 id（`pkg:<dir>` / `res:<file>`）。
+    pub id: String,
+    /// `npm:pi-purge` 或本地文件名。
+    pub name: String,
+    pub scope: McpScope,
+    pub enabled: bool,
+    /// 只有 npm 包能开关（= 在 `settings.json` 的 `packages` 里增删）。
+    pub can_toggle: bool,
+    /// 左列表里显示的副标题：包 / 扩展 / Agent。
+    pub kind_label: &'static str,
+    pub description: String,
+    pub version: Option<String>,
+    pub package: Option<String>,
+    pub install_path: String,
+    /// `npm remove` 用的 spec（`npm:<pkg>`）；不能移除时为 `None`。
+    pub uninstall_spec: Option<String>,
+    /// `(kind, path)`：`pi` manifest 里解析出的资源。
+    pub resolved: Vec<(String, String)>,
+}
+
+impl PluginItem {
+    pub fn state_label(&self) -> &'static str {
+        if !self.enabled {
+            "已停用"
+        } else if self.can_toggle {
+            "已启用"
+        } else {
+            "已发现"
+        }
+    }
 }
 
 /// MCP 左侧列表的作用域分组（与 pi 一致：全局 `mcp.json` + 项目 `.pi/mcp.json`）。
@@ -252,7 +259,7 @@ impl McpScope {
         }
     }
 
-    fn rank(self) -> usize {
+    pub fn rank(self) -> usize {
         match self {
             Self::Project => 0,
             Self::Global => 1,
@@ -330,6 +337,21 @@ pub enum SettingsModalAction {
     ToggleExtensionMcp(String),
     AddMcpServer,
     DeleteMcpServer(String),
+    // Tab 3: Plugins (master-detail)
+    SelectPlugin(String),
+    /// 只有 npm 包能开关：在 `settings.json` 的 `packages` 里增删。
+    SetPluginEnabled { id: String, enabled: bool },
+    /// 整组开关（只作用于 npm 包：增删 `packages` 里的 spec）。
+    SetPluginScopeEnabled { scope: McpScope, enabled: bool },
+    /// 跑 `pi remove <spec>`（删文件 + 清 packages）。
+    RemovePlugin(String),
+    /// 重扫盘 + settings.json。
+    RescanPlugins,
+    /// 重连 RPC，让新装的扩展真正加载。
+    ReloadPluginSession,
+    /// 跑 `pi install <spec>`。
+    InstallPlugin,
+    TogglePluginAddForm,
     // Tab 5: MCP (master-detail)
     SelectMcpServer(String),
     SetMcpEnabled { name: String, enabled: bool },
@@ -357,6 +379,13 @@ pub struct SettingsModalProps<'a> {
     // Tab 3: Extensions & MCP
     pub extensions_mcp: &'a [ExtensionMcpItem],
     pub mcp_form: McpServerFormProps<'a>,
+    // Tab 3: Plugins (master-detail)
+    pub plugin_items: &'a [PluginItem],
+    pub plugin_selected: Option<&'a str>,
+    pub plugin_busy: bool,
+    pub plugin_add_open: bool,
+    pub plugin_install_input: &'a Entity<InputState>,
+    pub workspace_label: &'a str,
     // Tab 5: MCP (master-detail)
     pub mcp_servers: &'a [McpServerItem],
     pub mcp_selected: Option<&'a str>,
@@ -699,7 +728,7 @@ fn render_tab_body<V: 'static>(
         }
     };
 
-    if props.active_tab == SettingsTab::Mcp {
+    if matches!(props.active_tab, SettingsTab::Mcp | SettingsTab::Plugins) {
         div()
             .id("settings-body-mcp")
             .flex_1()
@@ -1483,70 +1512,531 @@ fn format_context_window(window: u64) -> String {
 // ============================================================================
 
 /// 插件页：Extensions / Agents / NPM 包 —— 改的是 pi 自身行为。
+/// 插件页：左侧按作用域分组的包/扩展列表，右侧选中项的详情。
 fn render_plugins_tab<V: 'static>(
     props: &SettingsModalProps<'_>,
     palette: &PiPalette,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
-    let mut items: Vec<&ExtensionMcpItem> = props
-        .extensions_mcp
-        .iter()
-        .filter(|item| !item.kind.is_mcp() && !item.kind.is_skill())
-        .collect();
-    items.sort_by(|a, b| {
-        a.kind
-            .plugin_group_rank()
-            .cmp(&b.kind.plugin_group_rank())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    let items = props.plugin_items;
+    let selected = props
+        .plugin_selected
+        .and_then(|id| items.iter().find(|item| item.id == id))
+        .or_else(|| items.first());
 
+    // ---- 左侧：作用域分组 + 插件行 ----
     let mut rows: Vec<AnyElement> = Vec::new();
-    let mut last_kind: Option<ExtensionMcpKind> = None;
-    for (idx, item) in items.iter().enumerate() {
-        if last_kind != Some(item.kind) {
-            let count = items.iter().filter(|other| other.kind == item.kind).count();
+    for scope in [McpScope::Project, McpScope::Global] {
+        let mut scoped: Vec<&PluginItem> = items.iter().filter(|item| item.scope == scope).collect();
+        scoped.sort_by_key(|item| item.name.to_lowercase());
+        let on_count = scoped.iter().filter(|item| item.enabled).count();
+        let toggleable: Vec<&PluginItem> = scoped.iter().copied().filter(|i| i.can_toggle).collect();
+        let all_on = !toggleable.is_empty() && toggleable.iter().all(|item| item.enabled);
+
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_secondary)
+                        .child(scope.label().to_string()),
+                )
+                .when(!scoped.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{on_count}/{}", scoped.len())),
+                            )
+                            // 本地扩展/Agent 没有开关概念，只有 npm 包可以
+                            .when(!toggleable.is_empty(), |cell| {
+                                let on_action = on_action.clone();
+                                cell.child(toggle_switch(
+                                    ("plugin-scope", scope.rank()),
+                                    all_on,
+                                    palette,
+                                    cx.listener(move |this, _, window, cx| {
+                                        on_action(
+                                            this,
+                                            SettingsModalAction::SetPluginScopeEnabled {
+                                                scope,
+                                                enabled: !all_on,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            }),
+                    )
+                })
+                .into_any_element(),
+        );
+
+        if scoped.is_empty() {
             rows.push(
                 div()
-                    .pt_1()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("没有插件")
+                    .into_any_element(),
+            );
+            continue;
+        }
+
+        for (idx, item) in scoped.iter().enumerate() {
+            let id = item.id.clone();
+            let is_selected = selected.map(|s| s.id == item.id).unwrap_or(false);
+            let on_select = on_action.clone();
+            rows.push(
+                div()
+                    .id(("plugin-row", idx + scope.rank() * 100))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(section_title(item.kind.group_label(), palette))
-                    .child(badge_pill(&count.to_string(), palette))
+                    .px_2()
+                    .py_1p5()
+                    .rounded(radius_sm())
+                    .cursor_pointer()
+                    .when(is_selected, |row| row.bg(palette.panel_bg))
+                    .hover(|s| s.bg(palette.hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_select(
+                            this,
+                            SettingsModalAction::SelectPlugin(id.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if item.enabled {
+                                palette.accent
+                            } else {
+                                palette.border
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(if is_selected {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(palette.text_muted)
+                                    .child(item.kind_label.to_string()),
+                            ),
+                    )
                     .into_any_element(),
             );
-            last_kind = Some(item.kind);
         }
-        rows.push(extension_item_row(
-            "plugin",
-            idx,
-            item,
-            palette,
-            cx,
-            on_action.clone(),
-        ));
     }
+
+    let on_add_toggle = on_action.clone();
+    let left = div()
+        .w(px(232.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .border_r_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(rows),
+        )
+        .child(
+            div()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .p_2()
+                .child(
+                    Button::new("plugin-add-toggle")
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .label(if props.plugin_add_open {
+                            "收起添加"
+                        } else {
+                            "+ 添加插件"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_add_toggle(
+                                this,
+                                SettingsModalAction::TogglePluginAddForm,
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+        );
+
+    // ---- 右侧：选中插件详情 ----
+    let right = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .when(selected.is_none(), |panel| {
+            panel.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(empty_notice(
+                        "尚未发现已安装的扩展、Agent 或 npm 包。点左下角「+ 添加插件」用 pi install 装一个。",
+                        palette,
+                    ))
+                    .when(props.plugin_add_open, |body| {
+                        body.child(plugin_add_form(
+                            props.plugin_install_input,
+                            props.plugin_busy,
+                            palette,
+                            cx,
+                            on_action.clone(),
+                        ))
+                    }),
+            )
+        })
+        .when_some(selected, |panel, item| {
+            let busy = props.plugin_busy;
+            let on_rescan = on_action.clone();
+            let on_reload = on_action.clone();
+            let on_remove_id = item.id.clone();
+            let on_remove = on_action.clone();
+            let on_toggle_id = item.id.clone();
+            let on_toggle_value = !item.enabled;
+            let on_toggle = on_action.clone();
+
+            let mut detail_rows: Vec<AnyElement> = Vec::new();
+            detail_rows.push(detail_row(
+                "描述",
+                palette,
+                div()
+                    .child(if item.description.trim().is_empty() {
+                        "—".to_string()
+                    } else {
+                        item.description.clone()
+                    })
+                    .into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "状态",
+                palette,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(status_pill(item.state_label(), item.enabled, palette))
+                    .when(item.can_toggle, |line| {
+                        line.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("开关写的是 settings.json 的 packages，新会话生效"),
+                        )
+                    })
+                    .into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "版本",
+                palette,
+                div()
+                    .child(match &item.version {
+                        Some(version) => format!("已安装 {version}"),
+                        None => "—".to_string(),
+                    })
+                    .into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "包",
+                palette,
+                div()
+                    .child(item.package.clone().unwrap_or_else(|| "—".to_string()))
+                    .into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "资源",
+                palette,
+                div().child(item.kind_label.to_string()).into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "作用域",
+                palette,
+                div().child(item.scope.label().to_string()).into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "安装路径",
+                palette,
+                div().child(item.install_path.clone()).into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "CWD",
+                palette,
+                div().child(props.workspace_label.to_string()).into_any_element(),
+            ));
+            detail_rows.push(detail_row(
+                "已解析资源",
+                palette,
+                if item.resolved.is_empty() {
+                    div().child("—").into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(item.resolved.iter().map(|(kind, path)| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_secondary)
+                                        .child(kind.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(path.clone()),
+                                )
+                                .into_any_element()
+                        }))
+                        .into_any_element()
+                },
+            ));
+
+            panel
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(badge_pill(item.scope.label(), palette))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(item.name.clone()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("plugin-rescan-btn")
+                                .ghost()
+                                .small()
+                                .label(if busy { "处理中…" } else { "重新扫描" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_rescan(this, SettingsModalAction::RescanPlugins, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("plugin-reload-btn")
+                                .ghost()
+                                .small()
+                                .label("重新加载会话")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_reload(
+                                        this,
+                                        SettingsModalAction::ReloadPluginSession,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(item.uninstall_spec.is_some(), |header| {
+                            header.child(
+                                Button::new("plugin-remove-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("移除")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        on_remove(
+                                            this,
+                                            SettingsModalAction::RemovePlugin(
+                                                on_remove_id.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(item.can_toggle, |header| {
+                            header.child(toggle_switch(
+                                "plugin-detail-toggle",
+                                item.enabled,
+                                palette,
+                                cx.listener(move |this, _, window, cx| {
+                                    on_toggle(
+                                        this,
+                                        SettingsModalAction::SetPluginEnabled {
+                                            id: on_toggle_id.clone(),
+                                            enabled: on_toggle_value,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(detail_rows)
+                        .when(props.plugin_add_open, |body| {
+                            body.child(
+                                div().mt_3().child(plugin_add_form(
+                                    props.plugin_install_input,
+                                    props.plugin_busy,
+                                    palette,
+                                    cx,
+                                    on_action.clone(),
+                                )),
+                            )
+                        }),
+                )
+        });
+
+    let on_refresh = on_action.clone();
+    let busy = props.plugin_busy;
+    let ext_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "扩展").count()).sum();
+    let skill_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "技能").count()).sum();
+    let prompt_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "提示词").count()).sum();
+    let theme_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "主题").count()).sum();
 
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .h_full()
+        .min_h_0()
+        .w_full()
+        .child(div().flex().flex_row().flex_1().min_h_0().child(left).child(right))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "{ext_count}扩展 · {skill_count}技能 · {prompt_count}提示词 · {theme_count}主题"
+                        )),
+                )
+                .child(
+                    Button::new("plugin-refresh-btn")
+                        .ghost()
+                        .small()
+                        .label(if busy { "刷新中…" } else { "刷新" })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_refresh(this, SettingsModalAction::RescanPlugins, window, cx);
+                        })),
+                ),
+        )
+}
+
+/// 「+ 添加插件」表单：直接转给 `pi install <spec>`。
+fn plugin_add_form<V: 'static>(
+    input: &Entity<InputState>,
+    busy: bool,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let on_install = on_action;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(radius_md())
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border_subtle)
         .child(
             div()
                 .text_xs()
                 .text_color(palette.text_muted)
-                .child(
-                    "Extensions / Agents / NPM 包改的是 pi 自身行为；装与卸走 pi install / pi uninstall，这里只做启用与停用。",
-                ),
+                .child("填 pi install 的 spec，例如 npm:pi-purge 或 npm:@scope/pkg"),
         )
-        .when(items.is_empty(), |this| {
-            this.child(empty_notice(
-                "尚未发现已安装的 Extensions、Agents 或 NPM 包。",
-                palette,
-            ))
-        })
-        .children(rows)
+        .child(Input::new(input).small().w_full())
+        .child(
+            div().flex().justify_end().child(
+                Button::new("plugin-install-btn")
+                    .primary()
+                    .small()
+                    .label(if busy { "安装中…" } else { "安装" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_install(this, SettingsModalAction::InstallPlugin, window, cx);
+                    })),
+            ),
+        )
 }
 
 /// Skills 页：按需加载的领域能力包（受到系统提示词的技能清单控制）。
@@ -1563,6 +2053,17 @@ fn render_skills_tab<V: 'static>(
         .collect();
     items.sort_by_key(|item| item.name.to_lowercase());
 
+    // 包里的技能（`pi.skills`）也算已安装的技能，否则页里空白但页脚写着有 N 个技能。
+    let mut package_skills: Vec<(String, String)> = Vec::new();
+    for plugin in props.plugin_items {
+        for (kind, path) in &plugin.resolved {
+            if kind == "技能" {
+                package_skills.push((plugin.name.clone(), path.clone()));
+            }
+        }
+    }
+    package_skills.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+
     div()
         .flex()
         .flex_col()
@@ -1575,7 +2076,7 @@ fn render_skills_tab<V: 'static>(
                     "Skills 在系统提示词里只占一行描述，由模型按需读 SKILL.md；装到 ~/.pi/agent/skills 或项目 .pi/skills 即可。",
                 ),
         )
-        .when(items.is_empty(), |this| {
+        .when(items.is_empty() && package_skills.is_empty(), |this| {
             this.child(empty_notice(
                 "尚未发现已安装的 Skills。",
                 palette,
@@ -1584,6 +2085,45 @@ fn render_skills_tab<V: 'static>(
         .children(items.iter().enumerate().map(|(idx, item)| {
             extension_item_row("skill", idx, item, palette, cx, on_action.clone())
         }))
+        .when(!package_skills.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().pt_1().child(section_title("来自插件的技能", palette)))
+                    .children(package_skills.iter().map(|(package, path)| {
+                        let name = path
+                            .trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(path)
+                            .to_string();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .px_3()
+                            .py_2()
+                            .rounded(radius_sm())
+                            .bg(palette.panel_bg)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_primary)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{package} · {path}")),
+                            )
+                            .into_any_element()
+                    })),
+            )
+        })
 }
 
 /// MCP 页：左侧按作用域分组的服务列表，右侧选中服务的详情（与 pi mcp list 一致）。
@@ -1816,7 +2356,19 @@ fn render_mcp_tab<V: 'static>(
             let probing = props.mcp_probing;
 
             let mut detail_rows: Vec<AnyElement> = Vec::new();
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
+                "描述",
+                palette,
+                div()
+                    .child(
+                        item.description
+                            .clone()
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or_else(|| "—".to_string()),
+                    )
+                    .into_any_element(),
+            ));
+            detail_rows.push(detail_row(
                 "状态",
                 palette,
                 status_pill(
@@ -1826,7 +2378,7 @@ fn render_mcp_tab<V: 'static>(
                 )
                 .into_any_element(),
             ));
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "连接",
                 palette,
                 div()
@@ -1841,12 +2393,12 @@ fn render_mcp_tab<V: 'static>(
                     })
                     .into_any_element(),
             ));
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "传输方式",
                 palette,
                 div().child(item.transport.clone()).into_any_element(),
             ));
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "命令",
                 palette,
                 div()
@@ -1854,13 +2406,13 @@ fn render_mcp_tab<V: 'static>(
                     .into_any_element(),
             ));
             if let Some(url) = item.url.clone() {
-                detail_rows.push(mcp_detail_row(
+                detail_rows.push(detail_row(
                     "URL",
                     palette,
                     div().child(url).into_any_element(),
                 ));
             }
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "环境变量",
                 palette,
                 if item.env_keys.is_empty() {
@@ -1878,7 +2430,7 @@ fn render_mcp_tab<V: 'static>(
                         .into_any_element()
                 },
             ));
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "工具",
                 palette,
                 match &item.probe {
@@ -1914,7 +2466,7 @@ fn render_mcp_tab<V: 'static>(
                         .into_any_element(),
                 },
             ));
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "作用域",
                 palette,
                 div()
@@ -1925,7 +2477,7 @@ fn render_mcp_tab<V: 'static>(
                     })
                     .into_any_element(),
             ));
-            detail_rows.push(mcp_detail_row(
+            detail_rows.push(detail_row(
                 "文件",
                 palette,
                 div().child(item.file_path.clone()).into_any_element(),
@@ -2056,7 +2608,7 @@ fn render_mcp_tab<V: 'static>(
 }
 
 /// MCP 详情里的一行：左侧固定宽度标签，右侧可换行的值。
-fn mcp_detail_row(
+fn detail_row(
     label: &str,
     palette: &PiPalette,
     value: impl IntoElement,
