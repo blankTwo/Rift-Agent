@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use crate::config::model_discovery::{self, DiscoveredModel};
 use crate::config::pi_config::{
     self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
     PiSettingsPatch, ResourceScope, UiPreferences,
@@ -168,6 +169,10 @@ pub struct PiDesktopApp {
     custom_protocol: ProviderProtocol,
     custom_reasoning: bool,
     custom_test_status: Option<(String, bool)>,
+    /// Models discovered from the provider's `/models` endpoint.
+    custom_discovered_models: Vec<DiscoveredModel>,
+    custom_models_fetching: bool,
+    custom_models_error: Option<String>,
     extensions_mcp: Vec<ExtensionMcpItem>,
     mcp_name_input: Entity<InputState>,
     mcp_endpoint_input: Entity<InputState>,
@@ -355,6 +360,9 @@ impl PiDesktopApp {
             custom_protocol: ProviderProtocol::OpenAiCompletions,
             custom_reasoning: true,
             custom_test_status: None,
+            custom_discovered_models: Vec::new(),
+            custom_models_fetching: false,
+            custom_models_error: None,
             extensions_mcp,
             mcp_name_input,
             mcp_endpoint_input,
@@ -2485,6 +2493,8 @@ impl PiDesktopApp {
                     self.custom_protocol = p.protocol;
                     self.custom_reasoning = p.reasoning;
                     self.custom_test_status = None;
+                    self.custom_discovered_models.clear();
+                    self.custom_models_error = None;
                     self.custom_name_input
                         .update(cx, |s, cx| s.set_value(p.name, window, cx));
                     self.custom_base_url_input
@@ -2518,6 +2528,154 @@ impl PiDesktopApp {
             }
             SettingsModalAction::ToggleCustomReasoning => {
                 self.custom_reasoning = !self.custom_reasoning;
+            }
+            SettingsModalAction::FetchCustomProviderModels => {
+                let url = self
+                    .custom_base_url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    self.custom_models_error =
+                        Some("Base URL 必须以 http:// 或 https:// 开头".to_string());
+                    cx.notify();
+                    return;
+                }
+                if self.custom_models_fetching {
+                    return;
+                }
+
+                // The key field is intentionally blank while editing an existing
+                // provider, so fall back to the key stored in models.json.
+                let typed_key = self
+                    .custom_api_key_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let api_key = if !typed_key.is_empty() {
+                    Some(typed_key)
+                } else {
+                    self.custom_editing_id
+                        .as_ref()
+                        .and_then(|id| {
+                            pi_config::load_custom_providers()
+                                .ok()
+                                .and_then(|providers| {
+                                    providers
+                                        .into_iter()
+                                        .find(|p| &p.name == id)
+                                        .and_then(|p| p.api_key)
+                                })
+                        })
+                        .filter(|key| !key.trim().is_empty())
+                };
+                let api = self.custom_protocol.api_str().to_string();
+
+                self.custom_models_fetching = true;
+                self.custom_models_error = None;
+                self.custom_test_status = Some(("正在获取模型列表…".to_string(), true));
+                cx.notify();
+
+                let rt = self.tokio_rt.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res =
+                        model_discovery::fetch_models(&url, api_key.as_deref(), Some(&api)).await;
+                    let _ = tx.send(res);
+                });
+
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(result) = rx.await {
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            app.custom_models_fetching = false;
+                            match result {
+                                Ok(models) => {
+                                    app.custom_models_error = None;
+                                    app.custom_test_status =
+                                        Some((format!("已获取 {} 个模型", models.len()), true));
+                                    // A single shared context window means the provider
+                                    // reported the real value, so fill the field for the
+                                    // user unless they already typed something custom.
+                                    if let Some(context_window) = uniform_context_window(&models) {
+                                        let current = app
+                                            .custom_context_window_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if current.is_empty() || current == "128000" {
+                                            app.custom_context_window_input.update(
+                                                cx,
+                                                |state, cx| {
+                                                    state.set_value(
+                                                        context_window.to_string(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            );
+                                        }
+                                    }
+                                    // With nothing typed yet and a short list, select
+                                    // everything so the common case needs no clicks.
+                                    let typed = app
+                                        .custom_model_ids_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    if typed.is_empty() && models.len() <= 12 {
+                                        let ids: Vec<String> = models
+                                            .iter()
+                                            .map(|model| model.id.clone())
+                                            .collect();
+                                        app.custom_model_ids_input.update(cx, |state, cx| {
+                                            state.set_value(
+                                                model_discovery::join_model_ids(&ids),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                    app.custom_discovered_models = models;
+                                }
+                                Err(err) => {
+                                    let message = format!("获取模型失败：{err}");
+                                    app.custom_models_error = Some(message.clone());
+                                    app.custom_test_status = Some((message, false));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+            SettingsModalAction::ToggleCustomModelId(id) => {
+                let current = self
+                    .custom_model_ids_input
+                    .read(cx)
+                    .value()
+                    .to_string();
+                let next = model_discovery::toggle_model_id(&current, &id);
+                self.custom_model_ids_input
+                    .update(cx, |s, cx| s.set_value(next, window, cx));
+                self.custom_models_error = None;
+            }
+            SettingsModalAction::FillAllCustomModelIds => {
+                let ids: Vec<String> = self
+                    .custom_discovered_models
+                    .iter()
+                    .map(|model| model.id.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    self.custom_model_ids_input.update(cx, |s, cx| {
+                        s.set_value(model_discovery::join_model_ids(&ids), window, cx)
+                    });
+                }
             }
             SettingsModalAction::TestCustomProvider => {
                 let url = self
@@ -2637,6 +2795,8 @@ impl PiDesktopApp {
                         }
                         self.custom_editing_id = None;
                         self.custom_providers = load_custom_provider_items();
+                        self.custom_discovered_models.clear();
+                        self.custom_models_error = None;
                         self.custom_test_status =
                             Some(("已保存到 models.json".to_string(), true));
                         self.custom_name_input
@@ -2658,6 +2818,8 @@ impl PiDesktopApp {
             SettingsModalAction::ResetCustomProviderForm => {
                 self.custom_editing_id = None;
                 self.custom_test_status = None;
+                self.custom_discovered_models.clear();
+                self.custom_models_error = None;
                 self.custom_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.custom_base_url_input
@@ -3359,6 +3521,9 @@ impl Render for PiDesktopApp {
                 } else {
                     self.default_model_label.as_str()
                 };
+                let selected_model_ids =
+                    model_discovery::split_model_ids(&self.custom_model_ids_input.read(cx).value());
+                let models_error_ref = self.custom_models_error.as_deref();
                 this.child(render_settings_modal(
                     SettingsModalProps {
                         active_tab: self.settings_active_tab,
@@ -3377,6 +3542,10 @@ impl Render for PiDesktopApp {
                             protocol: self.custom_protocol,
                             reasoning: self.custom_reasoning,
                             test_status: test_status_ref,
+                            models_fetching: self.custom_models_fetching,
+                            discovered_models: &self.custom_discovered_models,
+                            models_error: models_error_ref,
+                            selected_model_ids: &selected_model_ids,
                         },
                         extensions_mcp: &self.extensions_mcp,
                         mcp_form: McpServerFormProps {
@@ -3745,6 +3914,20 @@ enum PromptDispatch {
     Prompt,
     Steer,
     FollowUp,
+}
+
+/// The context window shared by *every* discovered model, if they agree on one.
+///
+/// Providers that report a per-model window rarely agree, so this only returns a
+/// value when it is safe to fill the form field automatically.
+fn uniform_context_window(models: &[DiscoveredModel]) -> Option<u64> {
+    let mut windows = models.iter().filter_map(|model| model.context_window);
+    let first = windows.next()?;
+    if windows.all(|window| window == first) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 /// Copy a [`SessionStats`] payload into the tab's header labels.

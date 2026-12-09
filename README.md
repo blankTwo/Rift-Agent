@@ -66,6 +66,18 @@ Beyond navigation, the palette wires the less discoverable RPC surfaces:
 
 Composer shortcuts: `Enter` sends (or steers while streaming), the **转向** button steers, **排队** queues a follow-up, `!cmd` runs a shell command in the workspace via the RPC `bash` command, `/` lists slash commands, and `@` completes workspace files.
 
+### Adding a custom provider without typing model IDs
+
+Settings → 模型与服务商 → 添加自定义服务商 has a **获取模型** button next to the model ID field. It calls the provider's `GET {baseUrl}/models` endpoint
+(`Authorization: Bearer …` for OpenAI-style APIs, `x-api-key` + `anthropic-version` for `anthropic-messages`), and turns the response into clickable chips:
+
+- every chip toggles that id in the comma separated field, **全部加入** fills them all;
+- short result lists (≤ 12 models, e.g. a local LiteLLM/vLLM gateway) are selected automatically;
+- when every returned model reports the same context window it is written into 上下文窗口 (only if the field is empty or still the `128000` default);
+- while editing an existing provider the stored `apiKey` from `models.json` is reused, so the key field can stay blank.
+
+The parser tolerates `data` / `models` / `result` / bare-array payloads, string entries, OpenRouter's `top_provider.context_length`, Ollama's `meta.n_ctx_train`, and several `id` spellings (`id`, `model`, `name`, `slug`).
+
 ## Persisted UI Preferences
 
 Theme, font density, and panel widths are stored in `<agentDir>/desktop-ui.json` — deliberately separate from `settings.json` so the `pi` CLI never sees unknown fields:

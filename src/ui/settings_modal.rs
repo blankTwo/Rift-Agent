@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
+use crate::config::model_discovery::DiscoveredModel;
 
 // ============================================================================
 // Public Types & Props
@@ -140,6 +141,14 @@ pub struct CustomProviderFormProps<'a> {
     pub protocol: ProviderProtocol,
     pub reasoning: bool,
     pub test_status: Option<(&'a str, bool)>,
+    /// `true` while a `/models` request is in flight.
+    pub models_fetching: bool,
+    /// Models returned by the last successful fetch.
+    pub discovered_models: &'a [DiscoveredModel],
+    /// Human readable failure of the last fetch, if any.
+    pub models_error: Option<&'a str>,
+    /// Model ids currently typed into the field, used to mark active chips.
+    pub selected_model_ids: &'a [String],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +203,12 @@ pub enum SettingsModalAction {
     DeleteCustomProvider(String),
     SetCustomProtocol(ProviderProtocol),
     ToggleCustomReasoning,
+    /// Ask the provider's `/models` endpoint what it serves.
+    FetchCustomProviderModels,
+    /// Add or remove a discovered model id from the comma separated field.
+    ToggleCustomModelId(String),
+    /// Put every discovered model id into the field at once.
+    FillAllCustomModelIds,
     TestCustomProvider,
     SaveCustomProvider,
     ResetCustomProviderForm,
@@ -990,15 +1005,66 @@ fn render_custom_providers_section<V: 'static>(
                                 .child(Input::new(form.api_key_input).small().mask_toggle()),
                         ),
                 )
-                // Row 3: Model IDs
-                .child(
+                // Row 3: Model IDs (manual entry + fetch from the provider)
+                .child({
+                    let on_fetch = on_action.clone();
+                    let fetching = form.models_fetching;
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(field_label("模型 ID（逗号分隔）", palette))
-                        .child(Input::new(form.model_ids_input).small()),
-                )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(field_label("模型 ID（逗号分隔）", palette))
+                                .child(
+                                    Button::new("custom-prov-fetch-models-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if fetching {
+                                            "获取中…"
+                                        } else if form.discovered_models.is_empty() {
+                                            "获取模型"
+                                        } else {
+                                            "重新获取"
+                                        })
+                                        .when(!fetching, |btn| {
+                                            btn.on_click(cx.listener({
+                                                let on_fetch = on_fetch.clone();
+                                                move |this, _, window, cx| {
+                                                    on_fetch(
+                                                        this,
+                                                        SettingsModalAction::FetchCustomProviderModels,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                        }),
+                                ),
+                        )
+                        .child(Input::new(form.model_ids_input).small())
+                        .when_some(form.models_error, |this, err| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.danger)
+                                    .child(err.to_string()),
+                            )
+                        })
+                        .when(!form.discovered_models.is_empty(), |this| {
+                            this.child(render_discovered_models(
+                                form.discovered_models,
+                                form.selected_model_ids,
+                                fetching,
+                                palette,
+                                cx,
+                                on_action.clone(),
+                            ))
+                        })
+                })
                 // Row 4: Protocol selector + Reasoning toggle
                 .child(
                     div()
@@ -1124,6 +1190,138 @@ fn render_custom_providers_section<V: 'static>(
                         ),
                 ),
         )
+}
+
+/// Render the model chips returned by the provider's `/models` endpoint.
+///
+/// Clicking a chip toggles that id in the model id field, so the common case
+/// ("add these three models") needs no typing at all.
+fn render_discovered_models<V: 'static>(
+    models: &[DiscoveredModel],
+    selected: &[String],
+    busy: bool,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let on_fill_all = on_action.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .pt_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "发现 {} 个模型 · 点击加入或移除（已选 {}）",
+                            models.len(),
+                            selected.len()
+                        )),
+                )
+                .child(
+                    Button::new("custom-prov-fill-all-btn")
+                        .ghost()
+                        .small()
+                        .label("全部加入")
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                                on_fill_all(
+                                    this,
+                                    SettingsModalAction::FillAllCustomModelIds,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1p5()
+                .children(models.iter().enumerate().map(|(idx, model)| {
+                    let active = selected.iter().any(|existing| existing == &model.id);
+                    let on_toggle = on_action.clone();
+                    let model_id = model.id.clone();
+                    let mut label = String::new();
+                    if active {
+                        label.push_str("✓ ");
+                    }
+                    label.push_str(&truncate_chars(model.chip_label(), 28));
+                    if let Some(window) = model.context_window {
+                        label.push_str(" · ");
+                        label.push_str(&format_context_window(window));
+                    }
+                    div()
+                        .id(("discovered-model", idx))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(radius_sm())
+                        .bg(if active {
+                            palette.accent_soft
+                        } else {
+                            palette.code_bg
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.accent
+                        } else {
+                            palette.border_subtle
+                        })
+                        .text_xs()
+                        .text_color(if active {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(|hover| hover.border_color(palette.accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_toggle(
+                                this,
+                                SettingsModalAction::ToggleCustomModelId(model_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(label)
+                })),
+        )
+}
+
+/// Shorten a label to `max` characters, appending an ellipsis when truncated.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// Format a context window as `128k` / `1M` for chip badges.
+fn format_context_window(window: u64) -> String {
+    if window >= 1_000_000 {
+        let millions = window as f64 / 1_000_000.0;
+        if (millions - millions.round()).abs() < 0.05 {
+            format!("{}M", millions.round() as u64)
+        } else {
+            format!("{millions:.1}M")
+        }
+    } else if window >= 1000 {
+        format!("{}k", window / 1000)
+    } else {
+        window.to_string()
+    }
 }
 
 // ============================================================================
