@@ -8,8 +8,14 @@ Native GPU-accelerated desktop client for the [`pi`](https://github.com/badlogic
 
 ```
 src/
-├── main.rs                  # Tracing init, shared Tokio runtime, GPUI Application & Root window
+├── main.rs                  # Tracing init, shared Tokio runtime, GPUI Application & Root window, persisted theme restore
 ├── app.rs                   # PiDesktopApp state, tab/RPC lifecycle, action & event routing
+├── platform/
+│   ├── mod.rs               # Platform helpers without a portable GPUI API
+│   └── clipboard.rs         # System clipboard writer (clip / pbcopy / wl-copy / xclip / xsel)
+├── config/
+│   ├── mod.rs               # Config module exports
+│   └── pi_config.rs         # ~/.pi/agent settings.json, models.json, mcp.json read/write, resource discovery, desktop-ui.json
 ├── rpc/
 │   ├── mod.rs               # Public RPC exports
 │   ├── types.rs             # Serde protocol types matching pi's rpc-types.ts & json-event.ts
@@ -23,18 +29,58 @@ src/
     ├── mod.rs               # UI module exports
     ├── theme.rs             # Semantic PiPalette tokens derived from gpui-kit ActiveTheme
     ├── titlebar.rs          # Session tabs (with streaming dot), workspace badge, search, inspector toggle
-    ├── sidebar.rs           # New Session, search filter, project-grouped sessions, ~/.pi/agent footer
+    ├── sidebar.rs           # New Session, search filter, project-grouped sessions, RPC status footer
     ├── chat_view.rs         # User cards, collapsible Thinking accordion, Tool Call step cards, code blocks
-    ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Abort
-    ├── inspector.rs         # Right collapsible panel: Changes (N) with +add/-del & unified diff, Files tab
+    ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Queue/Abort
+    ├── inspector.rs         # Right panel: Changes (N), Files, and the session branch Tree tab
+    ├── modals.rs            # Command palette (Ctrl+K) + model & thinking pickers
+    ├── settings_modal.rs    # Settings modal: appearance, models/providers, extensions/MCP, runtime/proxy
     └── extension_dialog.rs  # Modal overlay for extension_ui_request (select, confirm, input, editor)
 ```
 
 ### Key Design Points
 
-- **Cold-start session listing (`src/sessions/store.rs`)**: Resolves the agent directory from `PI_CODING_AGENT_DIR` (with `~` expansion) or defaults to `~/.pi/agent`. Scans `<agentDir>/sessions/<encoded-cwd>/*.jsonl` without spawning `pi` processes, grouping sessions by project folder and sorting by most recent activity.
+- **Cold-start session listing (`src/sessions/store.rs`)**: Resolves the agent directory from `PI_CODING_AGENT_DIR` (with `~` expansion) or defaults to `~/.pi/agent` — a single implementation shared with the settings writer via `config::pi_config::resolve_agent_dir()`. Scans `<agentDir>/sessions/<encoded-cwd>/*.jsonl` without spawning `pi` processes, grouping sessions by project folder and sorting by most recent activity. Once the tab's RPC child is up, the local preview is replaced by the authoritative `get_messages` transcript.
 - **RPC transport (`src/rpc/`)**: Spawns `pi --mode rpc` with piped stdio and a dedicated process group (`CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F` on Windows; `setpgid(0, 0)` + `kill(-pid, SIGKILL)` on Unix) so child processes are cleanly terminated on tab close or app exit.
+- **Tool-call streaming**: `toolcall_start` records a `content_index → tool_call_id` slot, so partial `toolcall_delta` chunks and `tool_execution_*` events always land in the exact card they belong to (no "last running" heuristics), even when the final id only arrives on `toolcall_end`.
+- **Resilience**: An unexpected RPC disconnect marks the tab offline and reconnects automatically with capped backoff (3 attempts); a manual retry is always available from the command palette ("重连 RPC") or the sidebar status footer.
 - **Git changes inspector (`src/sessions/git.rs`)**: Runs `git rev-parse --abbrev-ref HEAD`, `git status --porcelain`, `git diff [HEAD] --numstat`, and `git diff [HEAD]` against the active tab's workspace `cwd`.
+
+## Command Palette & Settings
+
+`Ctrl/⌘ + K` opens a single launcher that searches in render order: **commands**, **settings tabs**, **workspaces**, **fork points**, and **sessions**. Keyboard `↑`/`↓`/`Enter` and the mouse act on the same ordered list.
+
+Beyond navigation, the palette wires the less discoverable RPC surfaces:
+
+| Command | RPC |
+| --- | --- |
+| 压缩上下文 | `compact` |
+| 清空排队输入 | `clear_queue` |
+| 新建分支会话 | `new_session` (parent = current session) |
+| 从这里分叉… | `get_fork_messages` + `fork` |
+| 复制最近回复 | `get_last_assistant_text` + OS clipboard |
+| 导出会话为 HTML | `export_html` |
+| 会话分支树 | `get_tree` (rendered in the inspector "分支" tab) |
+| 刷新工作区与会话 | local `git` + `sessions` rescan |
+| 重连 RPC | re-spawn `pi --mode rpc` for the active tab |
+
+Composer shortcuts: `Enter` sends (or steers while streaming), the **转向** button steers, **排队** queues a follow-up, `!cmd` runs a shell command in the workspace via the RPC `bash` command, `/` lists slash commands, and `@` completes workspace files.
+
+## Persisted UI Preferences
+
+Theme, font density, and panel widths are stored in `<agentDir>/desktop-ui.json` — deliberately separate from `settings.json` so the `pi` CLI never sees unknown fields:
+
+```json
+{
+  "darkMode": true,
+  "fontScale": "default",
+  "sidebarWidth": 268,
+  "inspectorWidth": 380
+}
+```
+
+`main.rs` restores the theme before the first frame; `PiDesktopApp::new` restores the font scale and widths; toggling the theme, changing the font scale, or finishing a resize handle drag writes the file back.
+
 
 ## Bundled Node + `pi` Packaging Layout
 

@@ -41,6 +41,8 @@ pub enum SidebarAction {
     OpenSettings,
     RefreshSessions,
     ClearSearch,
+    /// Restart the RPC child process for the active tab (manual recovery).
+    ReconnectRpc,
 }
 
 pub struct SidebarViewProps<'a> {
@@ -81,6 +83,7 @@ pub fn render_sidebar<V: 'static>(
     let on_refresh = on_action.clone();
     let on_settings = on_action.clone();
     let on_clear = on_action.clone();
+    let on_reconnect = on_action.clone();
 
     div()
         .relative()
@@ -473,19 +476,29 @@ pub fn render_sidebar<V: 'static>(
                 .justify_between()
                 .child(
                     div()
+                        .id("sidebar-rpc-status")
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .min_w_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_reconnect(this, SidebarAction::ReconnectRpc, window, cx);
+                        }))
                         .child(
                             div()
                                 .w(px(7.0))
                                 .h(px(7.0))
                                 .rounded_full()
+                                .flex_shrink_0()
                                 .bg(if props.rpc_connected {
                                     palette.streaming_green
                                 } else {
-                                    palette.text_muted
+                                    palette.warning
                                 }),
                         )
                         .child(
@@ -494,6 +507,17 @@ pub fn render_sidebar<V: 'static>(
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(props.agent_dir_label.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .flex_shrink_0()
+                                .child(if props.rpc_connected {
+                                    "重连"
+                                } else {
+                                    "重连 RPC"
+                                }),
                         ),
                 )
                 .child(

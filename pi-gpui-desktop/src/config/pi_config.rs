@@ -15,6 +15,9 @@ const SETTINGS_FILE: &str = "settings.json";
 const AUTH_FILE: &str = "auth.json";
 const MODELS_FILE: &str = "models.json";
 const MCP_FILE: &str = "mcp.json";
+/// Desktop-only UI state (appearance + pane widths). Kept separate from
+/// `settings.json` so the `pi` CLI never sees fields it does not understand.
+const DESKTOP_UI_FILE: &str = "desktop-ui.json";
 
 // ============================================================================
 // Agent Directory Resolution
@@ -160,6 +163,117 @@ pub struct DiscoveredResource {
     pub path: PathBuf,
     pub description: Option<String>,
     pub enabled: bool,
+}
+
+// ============================================================================
+// desktop-ui.json (desktop-only UI preferences)
+// ============================================================================
+
+/// Persisted desktop UI preferences.
+///
+/// `font_scale` mirrors `ui::settings_modal::UiFontScale` as a lowercase string
+/// (`"compact" | "default" | "comfortable"`) to keep this module free of UI
+/// dependencies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiPreferences {
+    pub dark_mode: bool,
+    pub font_scale: String,
+    pub sidebar_width: Option<f32>,
+    pub inspector_width: Option<f32>,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            dark_mode: false,
+            font_scale: "default".to_string(),
+            sidebar_width: None,
+            inspector_width: None,
+        }
+    }
+}
+
+impl UiPreferences {
+    fn from_object(obj: &Map<String, Value>) -> Self {
+        let mut prefs = Self::default();
+        if let Some(dark) = obj.get("darkMode").and_then(|v| v.as_bool()) {
+            prefs.dark_mode = dark;
+        }
+        if let Some(scale) = obj.get("fontScale").and_then(|v| v.as_str()) {
+            let scale = scale.trim().to_ascii_lowercase();
+            if !scale.is_empty() {
+                prefs.font_scale = scale;
+            }
+        }
+        prefs.sidebar_width = read_non_empty_f32(obj, "sidebarWidth");
+        prefs.inspector_width = read_non_empty_f32(obj, "inspectorWidth");
+        prefs
+    }
+
+    fn to_object(&self) -> Map<String, Value> {
+        let mut obj = Map::new();
+        obj.insert("darkMode".to_string(), Value::Bool(self.dark_mode));
+        obj.insert(
+            "fontScale".to_string(),
+            Value::String(self.font_scale.clone()),
+        );
+        if let Some(width) = self.sidebar_width {
+            obj.insert("sidebarWidth".to_string(), json_f32(width));
+        }
+        if let Some(width) = self.inspector_width {
+            obj.insert("inspectorWidth".to_string(), json_f32(width));
+        }
+        obj
+    }
+}
+
+/// Path of the desktop UI preference file: `<agentDir>/desktop-ui.json`.
+pub fn ui_prefs_path() -> PathBuf {
+    resolve_agent_dir().join(DESKTOP_UI_FILE)
+}
+
+/// Load UI preferences, falling back to defaults when the file is missing or unreadable.
+pub fn load_ui_prefs() -> UiPreferences {
+    load_ui_prefs_from(&ui_prefs_path())
+}
+
+/// Load UI preferences from an explicit path.
+pub fn load_ui_prefs_from(path: &Path) -> UiPreferences {
+    match read_json_object_or_empty(path, true) {
+        Ok(obj) => UiPreferences::from_object(&obj),
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "failed to read desktop UI prefs");
+            UiPreferences::default()
+        }
+    }
+}
+
+/// Persist UI preferences to `<agentDir>/desktop-ui.json` atomically.
+pub fn save_ui_prefs(prefs: &UiPreferences) -> Result<()> {
+    save_ui_prefs_to(&ui_prefs_path(), prefs)
+}
+
+/// Persist UI preferences to an explicit path atomically.
+pub fn save_ui_prefs_to(path: &Path, prefs: &UiPreferences) -> Result<()> {
+    write_json_object_atomic(path, &prefs.to_object(), false)
+}
+
+fn read_non_empty_f32(obj: &Map<String, Value>, key: &str) -> Option<f32> {
+    let value = obj.get(key)?;
+    let num = value.as_f64()? as f32;
+    if num.is_finite() && num > 0.0 {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+fn json_f32(value: f32) -> Value {
+    // Round to 0.1px so the JSON file stays stable across rebuilds.
+    let rounded = (value * 10.0).round() / 10.0;
+    serde_json::Number::from_f64(rounded as f64)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 // ============================================================================

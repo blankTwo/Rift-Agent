@@ -56,6 +56,33 @@ impl UiFontScale {
             Self::Comfortable => "宽松",
         }
     }
+
+    /// Root font size in px used for both the window rem size and theme font size.
+    pub fn rem_px(self) -> f32 {
+        match self {
+            Self::Compact => 14.0,
+            Self::Default => 16.0,
+            Self::Comfortable => 18.0,
+        }
+    }
+
+    /// Stable lowercase key used by the persisted desktop UI preferences.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Default => "default",
+            Self::Comfortable => "comfortable",
+        }
+    }
+
+    /// Parse a persisted key, falling back to [`UiFontScale::Default`].
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "comfortable" | "large" => Self::Comfortable,
+            _ => Self::Default,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

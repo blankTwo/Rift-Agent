@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod platform;
 mod rpc;
 mod sessions;
 mod ui;
@@ -32,7 +33,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::component::init(cx);
-            crate::ui::theme::apply_theme_mode(false, cx);
+            // Restore the persisted appearance instead of always starting light.
+            let ui_prefs = crate::config::pi_config::load_ui_prefs();
+            crate::ui::theme::apply_theme_mode(ui_prefs.dark_mode, cx);
 
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {

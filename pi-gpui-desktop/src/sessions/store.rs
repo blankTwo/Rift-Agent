@@ -5,9 +5,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
-const DEFAULT_CONFIG_DIR: &str = ".pi";
-const DEFAULT_AGENT_SUBDIR: &str = "agent";
 const SESSIONS_SUBDIR: &str = "sessions";
 
 /// Metadata for a single pi session parsed from its `.jsonl` file without spawning `pi`.
@@ -49,18 +46,11 @@ pub struct ProjectGroup {
 
 /// Resolve the pi agent directory from `PI_CODING_AGENT_DIR` or `~/.pi/agent`.
 ///
-/// Reads `PI_CODING_AGENT_DIR` on every call (never cached) to match `pi` CLI behavior.
+/// Delegates to [`crate::config::pi_config::resolve_agent_dir`] so the session
+/// store and the settings writer always agree on the same resolution rules
+/// (tilde expansion, empty-variable handling, fallback directory).
 pub fn resolve_agent_dir() -> PathBuf {
-    if let Ok(raw) = std::env::var(ENV_AGENT_DIR) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return expand_tilde(trimmed);
-        }
-    }
-
-    home_dir()
-        .join(DEFAULT_CONFIG_DIR)
-        .join(DEFAULT_AGENT_SUBDIR)
+    crate::config::pi_config::resolve_agent_dir()
 }
 
 /// Returns a display-friendly path for the agent directory (e.g., `~/.pi/agent`).
@@ -311,20 +301,6 @@ pub fn parse_session_file(path: &Path) -> Option<SessionInfo> {
         message_count,
         first_message: first_user_message.unwrap_or_else(|| "(no messages)".to_string()),
     })
-}
-
-fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn expand_tilde(path: &str) -> PathBuf {
-    if path == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(path)
 }
 
 fn derive_project_name(cwd: &str, encoded_dir: &str) -> String {

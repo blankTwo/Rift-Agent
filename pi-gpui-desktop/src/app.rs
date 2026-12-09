@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::Theme;
@@ -14,12 +14,13 @@ use uuid::Uuid;
 
 use crate::config::pi_config::{
     self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
-    PiSettingsPatch, ResourceScope,
+    PiSettingsPatch, ResourceScope, UiPreferences,
 };
+use crate::platform::clipboard;
 use crate::rpc::{
-    AgentEvent, AssistantMessageEvent, ExtensionUiRequest, ExtensionUiResponse, ModelInfo,
-    RpcClient, RpcClientConfig, RpcCommand, RpcNotification, RpcSlashCommand, SpawnOptions,
-    ThinkingLevel,
+    AgentEvent, AssistantMessageEvent, BashResult, ExtensionUiRequest, ExtensionUiResponse,
+    ForkMessagesData, ModelInfo, RpcClient, RpcClientConfig, RpcCommand, RpcNotification,
+    RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel, TreeData,
 };
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
@@ -33,13 +34,14 @@ use crate::ui::extension_dialog::{
     render_extension_dialog, ActiveExtensionDialog, ExtensionDialogAction,
 };
 use crate::ui::inspector::{
-    render_inspector, InspectorAction, InspectorTab, InspectorViewProps,
+    render_inspector, InspectorAction, InspectorTab, InspectorViewProps, TreeRow,
 };
 use crate::ui::modals::{
     command_palette_filtered_items, render_command_palette, render_model_picker_popover,
-    render_thinking_picker_popover, CommandPaletteAction, CommandPaletteProps,
-    CommandPaletteSession, CommandSettingsTab, ModelPickerAction, ModelPickerItem,
-    ModelPickerProps, ThinkingPickerAction, ThinkingPickerProps,
+    render_thinking_picker_popover, CommandPaletteAction, CommandPaletteForkPoint,
+    CommandPaletteProps, CommandPaletteSession, CommandPaletteWorkspace, CommandSettingsTab,
+    ModelPickerAction, ModelPickerItem, ModelPickerProps, ThinkingPickerAction,
+    ThinkingPickerProps,
 };
 use crate::ui::settings_modal::{
     render_settings_modal, CustomProviderFormProps, CustomProviderItem,
@@ -72,6 +74,11 @@ struct TabSession {
     active_extension_dialog: Option<ActiveExtensionDialog>,
     streaming_msg_id: Option<String>,
     thinking_started_at: Option<Instant>,
+    /// Maps a streaming content index to the concrete tool-call id, so partial
+    /// tool-call deltas never need a heuristic "last running" lookup.
+    stream_tool_slots: HashMap<usize, String>,
+    /// Consecutive automatic reconnect attempts for this tab's RPC child.
+    reconnect_attempt: u32,
 }
 
 impl TabSession {
@@ -106,6 +113,8 @@ impl TabSession {
             active_extension_dialog: None,
             streaming_msg_id: None,
             thinking_started_at: None,
+            stream_tool_slots: HashMap::new(),
+            reconnect_attempt: 0,
         }
     }
 
@@ -173,6 +182,12 @@ pub struct PiDesktopApp {
     status_toast: Option<(String, bool)>,
     prism_phase: f32,
     chat_scroll_handle: ScrollHandle,
+    /// Fork candidates for the command palette, refreshed from `get_fork_messages`.
+    fork_points: Vec<CommandPaletteForkPoint>,
+    /// Flattened session branch tree rendered by the inspector "Tree" tab.
+    tree_rows: Vec<TreeRow>,
+    /// Last user interaction; keeps the prism animation ticking for a moment.
+    last_activity: Instant,
 }
 
 impl PiDesktopApp {
@@ -293,15 +308,26 @@ impl PiDesktopApp {
             .to_string_lossy()
             .to_string();
 
+        // Restore the persisted appearance before the first frame so the window
+        // never flashes the wrong theme. The window chrome is already themed in
+        // `main`, this only syncs the in-app state.
+        let ui_prefs = pi_config::load_ui_prefs();
+        let ui_font_scale = UiFontScale::from_key(&ui_prefs.font_scale);
+        apply_font_scale(ui_font_scale, window, cx);
+
         let mut app = Self {
             tokio_rt,
             _subscriptions: subscriptions,
             tabs: vec![live_tab],
             active_tab_id: live_tab_id.clone(),
             sidebar_open: true,
-            sidebar_width: crate::ui::theme::SIDEBAR_WIDTH,
+            sidebar_width: clamp_sidebar_width(
+                ui_prefs.sidebar_width.unwrap_or(crate::ui::theme::SIDEBAR_WIDTH),
+            ),
             inspector_open: false,
-            inspector_width: crate::ui::theme::INSPECTOR_WIDTH,
+            inspector_width: clamp_inspector_width(
+                ui_prefs.inspector_width.unwrap_or(crate::ui::theme::INSPECTOR_WIDTH),
+            ),
             dragging_resize: None,
             inspector_tab: InspectorTab::Changes,
             sidebar_search_input,
@@ -318,7 +344,7 @@ impl PiDesktopApp {
             thinking_picker_open: false,
             settings_modal_open: false,
             settings_active_tab: SettingsTab::Appearance,
-            ui_font_scale: UiFontScale::Default,
+            ui_font_scale,
             custom_providers,
             custom_editing_id: None,
             custom_name_input,
@@ -342,6 +368,9 @@ impl PiDesktopApp {
             default_thinking,
             status_toast: None,
             prism_phase: 0.0,
+            fork_points: Vec::new(),
+            tree_rows: Vec::new(),
+            last_activity: Instant::now(),
         };
 
         app.refresh_sessions(cx);
@@ -357,19 +386,25 @@ impl PiDesktopApp {
             let mut next_delay_ms = 120u64;
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(next_delay_ms))
+                    .timer(Duration::from_millis(next_delay_ms))
                     .await;
                 let res = this.update(cx, |app, cx| {
                     let is_active = app.active_tab().is_streaming
-                        || !app.composer_input.read(cx).value().trim().is_empty();
-                    let (step, delay_ms) = if is_active {
-                        (0.014_f32, 40_u64)
+                        || !app.composer_input.read(cx).value().trim().is_empty()
+                        || app.last_activity.elapsed() < Duration::from_secs(3)
+                        || app.dragging_resize.is_some()
+                        || app.command_palette_open
+                        || app.model_picker_open;
+                    if is_active {
+                        app.prism_phase = (app.prism_phase + 0.014) % 1.0;
+                        cx.notify();
+                        40_u64
                     } else {
-                        (0.008_f32, 120_u64)
-                    };
-                    app.prism_phase = (app.prism_phase + step) % 1.0;
-                    cx.notify();
-                    delay_ms
+                        // Idle: the frozen gradient still looks right, so avoid
+                        // repainting the whole window just to advance the phase.
+                        // Poll slowly only to notice new activity.
+                        400_u64
+                    }
                 });
                 match res {
                     Ok(delay_ms) => next_delay_ms = delay_ms,
@@ -476,6 +511,393 @@ impl PiDesktopApp {
         .detach();
     }
 
+    /// Open a brand-new live session tab in `cwd`.
+    fn open_new_tab(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        let tab = TabSession::new(
+            cwd,
+            "新建会话",
+            None,
+            &self.default_model_label,
+            self.default_thinking,
+        );
+        let id = tab.id.clone();
+        self.tabs.push(tab);
+        self.active_tab_id = id.clone();
+        self.connect_tab_rpc(id.clone(), cx);
+        self.refresh_tab_workspace(id, cx);
+        cx.notify();
+    }
+
+    /// Focus the tab already showing `session_path`, or open it as a new tab.
+    fn open_session_tab(
+        &mut self,
+        cwd: PathBuf,
+        session_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|t| t.session_path.as_ref() == Some(&session_path))
+        {
+            self.active_tab_id = existing.id.clone();
+            cx.notify();
+            return;
+        }
+
+        let title = store::parse_session_file(&session_path)
+            .map(|s| s.display_title().to_string())
+            .unwrap_or_else(|| "历史会话".to_string());
+        let mut tab = TabSession::new(
+            cwd,
+            title,
+            Some(session_path.clone()),
+            &self.default_model_label,
+            self.default_thinking,
+        );
+        // Cheap local preview so the pane is never blank; `connect_tab_rpc` then
+        // replaces it with the authoritative `get_messages` transcript.
+        tab.messages = load_session_preview_messages(&session_path);
+        let id = tab.id.clone();
+        self.tabs.push(tab);
+        self.active_tab_id = id.clone();
+        self.connect_tab_rpc(id.clone(), cx);
+        self.refresh_tab_workspace(id, cx);
+        cx.notify();
+    }
+
+    fn reconnect_active_tab(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id.clone();
+        self.reconnect_tab(tab_id, cx);
+    }
+
+    /// Manual recovery: tear down the current child (if any) and spawn a new one.
+    fn reconnect_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+            tab.reconnect_attempt = 0;
+            tab.stream_tool_slots.clear();
+            if let Some(client) = tab.client.take() {
+                rt.spawn(async move {
+                    let _ = client.shutdown().await;
+                });
+            }
+            tab.messages.push(ChatItem::SystemNotice {
+                id: Uuid::new_v4().to_string(),
+                text: "正在重启 pi --mode rpc…".to_string(),
+                is_error: false,
+            });
+        }
+        self.connect_tab_rpc(tab_id, cx);
+    }
+
+    /// Auto-reconnect with capped exponential backoff after an unexpected drop.
+    fn schedule_reconnect(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        const MAX_ATTEMPTS: u32 = 3;
+
+        let Some(attempt) = self.tab_by_id_mut(&tab_id).map(|tab| {
+            tab.reconnect_attempt = tab.reconnect_attempt.saturating_add(1);
+            tab.reconnect_attempt
+        }) else {
+            return;
+        };
+
+        if attempt > MAX_ATTEMPTS {
+            if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+                tab.reconnect_attempt = 0;
+                tab.messages.push(ChatItem::SystemNotice {
+                    id: Uuid::new_v4().to_string(),
+                    text: "自动重连失败。请在命令面板执行「重连 RPC」，或点击侧边栏底部状态重试。"
+                        .to_string(),
+                    is_error: true,
+                });
+            }
+            self.show_toast("RPC 自动重连失败", true, cx);
+            return;
+        }
+
+        let delay_ms = 800u64 * u64::from(attempt).max(1);
+        self.show_toast(
+            format!(
+                "RPC 已断开，{:?}s 后重连（{}/{}）",
+                delay_ms / 1000,
+                attempt,
+                MAX_ATTEMPTS
+            ),
+            true,
+            cx,
+        );
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let still_offline = app
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == tab_id && t.client.is_none());
+                if still_offline {
+                    app.connect_tab_rpc(tab_id.clone(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-read token / context-usage numbers for `tab_id`.
+    fn refresh_tab_stats(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.client.clone())
+        else {
+            return;
+        };
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.get_session_stats().await.ok());
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(stats)) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                        apply_session_stats(tab, &stats);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Replace the local transcript with the session's authoritative messages.
+    fn reload_tab_messages(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.client.clone())
+        else {
+            return;
+        };
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.get_messages().await.ok());
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(raw)) = rx.await {
+                let items = chat_items_from_rpc_messages(&raw);
+                if items.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                        tab.messages = items;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pull the forkable user messages for the command palette.
+    fn refresh_fork_points(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.fork_points.clear();
+            return;
+        };
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.request(RpcCommand::GetForkMessages).await.ok());
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(resp)) = rx.await else {
+                return;
+            };
+            let Ok(data) = resp.parse_data::<ForkMessagesData>() else {
+                return;
+            };
+            let points: Vec<CommandPaletteForkPoint> = data
+                .messages
+                .into_iter()
+                .rev()
+                .take(12)
+                .enumerate()
+                .map(|(idx, m)| {
+                    let title = preview_text(&m.text, 64);
+                    CommandPaletteForkPoint {
+                        entry_id: m.entry_id,
+                        title: if title.is_empty() {
+                            "（空消息）".to_string()
+                        } else {
+                            title
+                        },
+                        subtitle: format!("分叉点 #{}", idx + 1),
+                    }
+                })
+                .collect();
+            let _ = this.update(cx, |app, cx| {
+                app.fork_points = points;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pull the session branch tree for the inspector "Tree" tab.
+    fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.tree_rows.clear();
+            cx.notify();
+            return;
+        };
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.request(RpcCommand::GetTree).await.ok());
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(resp)) = rx.await else {
+                return;
+            };
+            let Ok(data) = resp.parse_data::<TreeData>() else {
+                return;
+            };
+            let rows = flatten_session_tree(&data.tree, data.leaf_id.as_deref());
+            let _ = this.update(cx, |app, cx| {
+                app.tree_rows = rows;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fork the active session at a specific entry id and reload the transcript.
+    fn fork_from_entry(&mut self, entry_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.show_toast("RPC 未连接，无法分叉会话", true, cx);
+            return;
+        };
+        let tab_id = self.active_tab_id.clone();
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .request(RpcCommand::Fork { entry_id })
+                    .await
+                    .map(|_| ()),
+            );
+        });
+        self.show_toast("正在从该处分叉会话…", false, cx);
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(()) => {
+                        app.reload_tab_messages(tab_id.clone(), cx);
+                        app.refresh_tab_stats(tab_id, cx);
+                        app.show_toast("已从所选条目创建会话分支", false, cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("分叉失败：{}", err), true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Run a `!command` in the tab's workspace via the RPC `bash` command.
+    fn run_bash(&mut self, command: String, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.show_toast("RPC 未连接，无法执行命令", true, cx);
+            return;
+        };
+        let tab_id = self.active_tab_id.clone();
+        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+            tab.messages.push(ChatItem::User {
+                id: Uuid::new_v4().to_string(),
+                text: format!("!{}", command),
+                timestamp: None,
+            });
+        }
+
+        let cmd = command.clone();
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .request_typed::<BashResult>(RpcCommand::Bash {
+                        command,
+                        exclude_from_context: Some(false),
+                    })
+                    .await,
+            );
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(res) => {
+                        let mut text = if res.output.trim().is_empty() {
+                            "(无输出)".to_string()
+                        } else {
+                            res.output
+                        };
+                        if let Some(code) = res.exit_code {
+                            text.push_str(&format!("\n[exit {}]", code));
+                        }
+                        if res.cancelled {
+                            text.push_str("\n[已取消]");
+                        }
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                            tab.messages.push(ChatItem::SystemNotice {
+                                id: Uuid::new_v4().to_string(),
+                                text,
+                                is_error: res.exit_code.map(|c| c != 0).unwrap_or(false),
+                            });
+                        }
+                        app.refresh_tab_stats(tab_id.clone(), cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("命令执行失败：{}", err), true, cx);
+                    }
+                });
+            } else {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_toast(format!("命令未完成：{}", cmd), true, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Persist theme / font scale / panel widths to `desktop-ui.json`.
+    fn persist_ui_prefs(&self, cx: &mut Context<Self>) {
+        let prefs = UiPreferences {
+            dark_mode: is_dark_mode(cx),
+            font_scale: self.ui_font_scale.as_key().to_string(),
+            sidebar_width: Some(self.sidebar_width),
+            inspector_width: Some(self.inspector_width),
+        };
+        if let Err(err) = pi_config::save_ui_prefs(&prefs) {
+            warn!(error = %err, "failed to persist desktop UI preferences");
+        }
+    }
+
     fn connect_tab_rpc(&mut self, tab_id: String, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
@@ -504,8 +926,9 @@ impl PiDesktopApp {
                     let models = client.get_available_models().await.unwrap_or_default();
                     let commands = client.get_commands().await.unwrap_or_default();
                     let stats = client.get_session_stats().await.ok();
+                    let messages = client.get_messages().await.unwrap_or_default();
 
-                    let _ = init_tx.send(Ok((client, state, models, commands, stats)));
+                    let _ = init_tx.send(Ok((client, state, models, commands, stats, messages)));
 
                     loop {
                         match rx.recv().await {
@@ -535,13 +958,15 @@ impl PiDesktopApp {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = init_rx.await {
                 let _ = this.update(cx, |app, cx| match result {
-                    Ok((client, state, models, commands, stats)) => {
+                    Ok((client, state, models, commands, stats, messages)) => {
                         if !models.is_empty() {
                             app.available_models = models;
                         }
                         if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
                             tab.client = Some(client);
                             tab.slash_commands = commands;
+                            tab.reconnect_attempt = 0;
+                            tab.stream_tool_slots.clear();
                             if let Some(st) = state {
                                 tab.is_streaming = st.is_streaming;
                                 tab.thinking_level = st.thinking_level;
@@ -553,13 +978,19 @@ impl PiDesktopApp {
                                         tab.title = name;
                                     }
                                 }
-                            }
-                            if let Some(s) = stats {
-                                if let Some(cu) = s.context_usage {
-                                    if let Some(pct) = cu.percent {
-                                        tab.context_usage_label = format!("{:.0}% ctx", pct);
+                                if let Some(path) = st.session_file {
+                                    if !path.is_empty() {
+                                        tab.session_path = Some(PathBuf::from(path));
                                     }
                                 }
+                            }
+                            if let Some(s) = stats {
+                                apply_session_stats(tab, &s);
+                            }
+                            // Reconnect / cold start: replace any jsonl preview with
+                            // the authoritative transcript from the live session.
+                            if !messages.is_empty() {
+                                tab.messages = chat_items_from_rpc_messages(&messages);
                             }
                         }
                         cx.notify();
@@ -609,11 +1040,16 @@ impl PiDesktopApp {
             RpcNotification::Disconnected => {
                 tab.is_streaming = false;
                 tab.client = None;
+                tab.stream_tool_slots.clear();
+                if let Some(ChatItem::Assistant { is_streaming, .. }) = tab.messages.last_mut() {
+                    *is_streaming = false;
+                }
                 tab.messages.push(ChatItem::SystemNotice {
                     id: Uuid::new_v4().to_string(),
-                    text: "pi RPC process disconnected.".to_string(),
+                    text: "pi RPC 子进程已断开，正在尝试自动重连…".to_string(),
                     is_error: true,
                 });
+                self.schedule_reconnect(tab_id.to_string(), cx);
             }
             RpcNotification::UncorrelatedResponse(_) => {}
             RpcNotification::ExtensionUiRequest(req) => match req {
@@ -671,6 +1107,7 @@ impl PiDesktopApp {
             RpcNotification::Event(event) => match event {
                 AgentEvent::AgentStart { .. } => {
                     tab.is_streaming = true;
+                    tab.stream_tool_slots.clear();
                     let msg_id = Uuid::new_v4().to_string();
                     tab.streaming_msg_id = Some(msg_id.clone());
                     tab.messages.push(ChatItem::Assistant {
@@ -764,6 +1201,9 @@ impl PiDesktopApp {
                         } => {
                             let tc_id = id.unwrap_or_else(|| format!("stream-tc-{content_index}"));
                             let tc_name = tool_name.unwrap_or_else(|| "tool".to_string());
+                            // Record the content-index -> id mapping first so every
+                            // later delta lands in this call deterministically.
+                            tab.stream_tool_slots.insert(content_index, tc_id.clone());
                             if !tool_calls.iter().any(|tc| tc.id == tc_id) {
                                 tool_calls.push(ToolCallItem {
                                     id: tc_id,
@@ -781,24 +1221,39 @@ impl PiDesktopApp {
                             content_index,
                             delta,
                         } => {
-                            let fallback_id = format!("stream-tc-{content_index}");
-                            let idx = tool_calls
-                                .iter()
-                                .position(|tc| tc.id == fallback_id)
-                                .or_else(|| {
-                                    tool_calls
-                                        .iter()
-                                        .rposition(|tc| matches!(tc.status, ToolStatus::Running))
+                            let slot_id = tab
+                                .stream_tool_slots
+                                .get(&content_index)
+                                .cloned()
+                                .unwrap_or_else(|| format!("stream-tc-{content_index}"));
+                            if !tool_calls.iter().any(|tc| tc.id == slot_id) {
+                                // Deltas before a matching start event: create the
+                                // placeholder once, keyed by this content index.
+                                tab.stream_tool_slots.insert(content_index, slot_id.clone());
+                                tool_calls.push(ToolCallItem {
+                                    id: slot_id.clone(),
+                                    name: "tool".to_string(),
+                                    args_summary: String::new(),
+                                    args_pretty: String::new(),
+                                    output: String::new(),
+                                    duration_ms: None,
+                                    status: ToolStatus::Running,
+                                    expanded: false,
                                 });
-                            if let Some(i) = idx {
-                                tool_calls[i].args_pretty.push_str(&delta);
+                            }
+                            if let Some(tc) = tool_calls.iter_mut().find(|tc| tc.id == slot_id) {
+                                tc.args_pretty.push_str(&delta);
                             }
                         }
                         AssistantMessageEvent::ToolcallEnd {
                             content_index,
                             tool_call,
                         } => {
-                            let fallback_id = format!("stream-tc-{content_index}");
+                            let slot_id = tab
+                                .stream_tool_slots
+                                .get(&content_index)
+                                .cloned()
+                                .unwrap_or_else(|| format!("stream-tc-{content_index}"));
                             let real_id = tool_call
                                 .get("id")
                                 .and_then(|v| v.as_str())
@@ -811,33 +1266,53 @@ impl PiDesktopApp {
                                 .get("arguments")
                                 .or_else(|| tool_call.get("args"))
                                 .cloned();
-                            let idx = tool_calls
-                                .iter()
-                                .position(|tc| {
-                                    tc.id == fallback_id
-                                        || real_id
-                                            .as_deref()
-                                            .map(|rid| tc.id == rid)
-                                            .unwrap_or(false)
-                                })
-                                .or_else(|| {
-                                    tool_calls
-                                        .iter()
-                                        .rposition(|tc| matches!(tc.status, ToolStatus::Running))
-                                });
+
+                            let idx = tool_calls.iter().position(|tc| {
+                                tc.id == slot_id
+                                    || real_id
+                                        .as_deref()
+                                        .map(|rid| tc.id == rid)
+                                        .unwrap_or(false)
+                            });
+
                             if let Some(i) = idx {
                                 let tc = &mut tool_calls[i];
-                                if let Some(rid) = real_id {
+                                if let Some(rid) = real_id.clone() {
                                     tc.id = rid;
                                 }
-                                if let Some(rname) = real_name {
+                                if let Some(rname) = real_name.clone() {
                                     tc.name = rname;
                                 }
-                                if let Some(args) = args_val {
+                                if let Some(args) = args_val.clone() {
                                     tc.args_pretty = serde_json::to_string_pretty(&args)
                                         .unwrap_or_else(|_| tc.args_pretty.clone());
                                     tc.args_summary = summarize_args(&args);
                                 }
+                                let final_id = tc.id.clone();
+                                tab.stream_tool_slots.insert(content_index, final_id);
+                            } else {
+                                // No slot at all (e.g. after a reconnect): never drop
+                                // the tool call, materialise it from the end event.
+                                let args_pretty = args_val
+                                    .as_ref()
+                                    .and_then(|a| serde_json::to_string_pretty(a).ok())
+                                    .unwrap_or_default();
+                                let args_summary = args_val
+                                    .as_ref()
+                                    .map(summarize_args)
+                                    .unwrap_or_default();
+                                let final_id = real_id.clone().unwrap_or(slot_id);
+                                tool_calls.push(ToolCallItem {
+                                    id: final_id.clone(),
+                                    name: real_name.unwrap_or_else(|| "tool".to_string()),
+                                    args_summary,
+                                    args_pretty,
+                                    output: String::new(),
+                                    duration_ms: None,
+                                    status: ToolStatus::Running,
+                                    expanded: false,
+                                });
+                                tab.stream_tool_slots.insert(content_index, final_id);
                             }
                         }
                         AssistantMessageEvent::Start
@@ -862,6 +1337,18 @@ impl PiDesktopApp {
                             existing.args_summary = args_summary;
                             existing.args_pretty = args_pretty;
                             existing.status = ToolStatus::Running;
+                        } else if let Some(existing) = tool_calls.iter_mut().find(|tc| {
+                            tc.name == tool_name
+                                && matches!(tc.status, ToolStatus::Running)
+                                && tc.output.is_empty()
+                                && tc.args_summary.is_empty()
+                        }) {
+                            // The streamed placeholder never received the final id
+                            // (e.g. after a dropped tool_call_end): upgrade it in place
+                            // instead of appending a duplicate card.
+                            existing.id = tool_call_id.clone();
+                            existing.args_summary = args_summary;
+                            existing.args_pretty = args_pretty;
                         } else {
                             tool_calls.push(ToolCallItem {
                                 id: tool_call_id,
@@ -912,13 +1399,26 @@ impl PiDesktopApp {
                 AgentEvent::AgentEnd { .. } | AgentEvent::AgentSettled { .. } => {
                     tab.is_streaming = false;
                     tab.streaming_msg_id = None;
+                    tab.stream_tool_slots.clear();
                     if let Some(ChatItem::Assistant { is_streaming, .. }) = tab.messages.last_mut()
                     {
                         *is_streaming = false;
                     }
                     let id = tab.id.clone();
-                    self.refresh_tab_workspace(id, cx);
+                    self.refresh_tab_workspace(id.clone(), cx);
                     self.refresh_sessions(cx);
+                    // Context usage / token counts only move when a turn finishes.
+                    self.refresh_tab_stats(id, cx);
+                }
+                AgentEvent::CompactionStart { .. } => {
+                    tab.is_streaming = true;
+                }
+                AgentEvent::CompactionEnd { .. } => {
+                    tab.is_streaming = false;
+                    let id = tab.id.clone();
+                    self.refresh_tab_stats(id.clone(), cx);
+                    self.reload_tab_messages(id, cx);
+                    self.show_toast("上下文压缩完成", false, cx);
                 }
                 AgentEvent::ThinkingLevelChanged { level } => {
                     tab.thinking_level = level;
@@ -974,19 +1474,7 @@ impl PiDesktopApp {
             }
             TitlebarAction::NewTab => {
                 let cwd = self.active_tab().cwd.clone();
-                let tab = TabSession::new(
-                    cwd,
-                    "新建会话",
-                    None,
-                    &self.default_model_label,
-                    self.default_thinking,
-                );
-                let id = tab.id.clone();
-                self.tabs.push(tab);
-                self.active_tab_id = id.clone();
-                self.connect_tab_rpc(id.clone(), cx);
-                self.refresh_tab_workspace(id, cx);
-                cx.notify();
+                self.open_new_tab(cwd, cx);
             }
             TitlebarAction::OpenCommandSearch | TitlebarAction::PickWorkspace => {
                 self.open_command_palette(window, cx);
@@ -1003,19 +1491,7 @@ impl PiDesktopApp {
         match action {
             SidebarAction::NewSession => {
                 let cwd = self.active_tab().cwd.clone();
-                let tab = TabSession::new(
-                    cwd,
-                    "新建会话",
-                    None,
-                    &self.default_model_label,
-                    self.default_thinking,
-                );
-                let id = tab.id.clone();
-                self.tabs.push(tab);
-                self.active_tab_id = id.clone();
-                self.connect_tab_rpc(id.clone(), cx);
-                self.refresh_tab_workspace(id, cx);
-                cx.notify();
+                self.open_new_tab(cwd, cx);
             }
             SidebarAction::ToggleProject(key) => {
                 if !self.collapsed_projects.remove(&key) {
@@ -1037,37 +1513,13 @@ impl PiDesktopApp {
                 cx.notify();
             }
             SidebarAction::OpenSession { path, cwd } => {
-                let path_buf = PathBuf::from(&path);
-                if let Some(existing) = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.session_path.as_ref() == Some(&path_buf))
-                {
-                    self.active_tab_id = existing.id.clone();
-                    cx.notify();
-                    return;
-                }
-
-                let title = store::parse_session_file(&path_buf)
-                    .map(|s| s.display_title().to_string())
-                    .unwrap_or_else(|| "历史会话".to_string());
-                let mut tab = TabSession::new(
-                    PathBuf::from(cwd),
-                    title,
-                    Some(path_buf.clone()),
-                    &self.default_model_label,
-                    self.default_thinking,
-                );
-                tab.messages = load_session_preview_messages(&path_buf);
-                let id = tab.id.clone();
-                self.tabs.push(tab);
-                self.active_tab_id = id.clone();
-                self.connect_tab_rpc(id.clone(), cx);
-                self.refresh_tab_workspace(id, cx);
-                cx.notify();
+                self.open_session_tab(PathBuf::from(cwd), PathBuf::from(path), cx);
             }
             SidebarAction::RefreshSessions => {
                 self.refresh_sessions(cx);
+            }
+            SidebarAction::ReconnectRpc => {
+                self.reconnect_active_tab(cx);
             }
             SidebarAction::ClearSearch => {
                 self.sidebar_search_input.update(cx, |state, cx| {
@@ -1116,12 +1568,20 @@ impl PiDesktopApp {
                     }
                 }
             }
-            ChatAction::CopyCode(_code) => {
-                self.show_toast("已复制代码到剪贴板", false, cx);
+            ChatAction::CopyCode(code) => {
+                if clipboard::copy_text(&code) {
+                    self.show_toast("已复制代码到剪贴板", false, cx);
+                } else {
+                    self.show_toast("复制失败：无法访问系统剪贴板", true, cx);
+                }
                 return;
             }
-            ChatAction::CopyMessage(_text) => {
-                self.show_toast("已复制消息到剪贴板", false, cx);
+            ChatAction::CopyMessage(text) => {
+                if clipboard::copy_text(&text) {
+                    self.show_toast("已复制消息到剪贴板", false, cx);
+                } else {
+                    self.show_toast("复制失败：无法访问系统剪贴板", true, cx);
+                }
                 return;
             }
             ChatAction::ToggleAllTools(msg_id) => {
@@ -1184,7 +1644,7 @@ impl PiDesktopApp {
                 return;
             }
             ChatAction::QuickPrompt(prompt) => {
-                self.submit_prompt(prompt, false, cx);
+                self.submit_prompt(prompt, PromptDispatch::Prompt, cx);
                 return;
             }
             ChatAction::ScrollToBottom => {
@@ -1201,7 +1661,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         match action {
-            ComposerAction::Send | ComposerAction::Steer => {
+            ComposerAction::Send | ComposerAction::Steer | ComposerAction::FollowUp => {
                 let text = self.composer_input.read(cx).value().to_string();
                 let trimmed = text.trim().to_string();
                 if trimmed.is_empty() {
@@ -1212,8 +1672,12 @@ impl PiDesktopApp {
                     state.set_value("", window, cx);
                 });
 
-                let is_steer = matches!(action, ComposerAction::Steer);
-                self.submit_prompt(trimmed, is_steer, cx);
+                let mode = match action {
+                    ComposerAction::Steer => PromptDispatch::Steer,
+                    ComposerAction::FollowUp => PromptDispatch::FollowUp,
+                    _ => PromptDispatch::Prompt,
+                };
+                self.submit_prompt(trimmed, mode, cx);
             }
             ComposerAction::Abort => {
                 if let Some(client) = self.active_tab().client.clone() {
@@ -1349,6 +1813,9 @@ impl PiDesktopApp {
         match action {
             InspectorAction::SwitchTab(tab) => {
                 self.inspector_tab = tab;
+                if tab == InspectorTab::Tree {
+                    self.refresh_tree(cx);
+                }
                 cx.notify();
             }
             InspectorAction::SelectFile(path) => {
@@ -1371,7 +1838,14 @@ impl PiDesktopApp {
             }
             InspectorAction::Refresh => {
                 let id = self.active_tab_id.clone();
-                self.refresh_tab_workspace(id, cx);
+                self.refresh_tab_workspace(id.clone(), cx);
+                self.refresh_tab_stats(id.clone(), cx);
+                if self.inspector_tab == InspectorTab::Tree {
+                    self.refresh_tree(cx);
+                }
+            }
+            InspectorAction::ForkFromEntry(entry_id) => {
+                self.fork_from_entry(entry_id, cx);
             }
             InspectorAction::ToggleDiffFile(path) => {
                 let tab = self.active_tab_mut();
@@ -1444,7 +1918,20 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    fn submit_prompt(&mut self, trimmed: String, is_steer: bool, cx: &mut Context<Self>) {
+    fn submit_prompt(&mut self, trimmed: String, mode: PromptDispatch, cx: &mut Context<Self>) {
+        // `!cmd` runs a shell command in the workspace instead of prompting the model.
+        if mode == PromptDispatch::Prompt {
+            if let Some(cmd) = trimmed.strip_prefix('!') {
+                let command = cmd.trim().to_string();
+                if command.is_empty() {
+                    self.show_toast("请在 `!` 后输入要执行的命令", true, cx);
+                    return;
+                }
+                self.run_bash(command, cx);
+                return;
+            }
+        }
+
         let rt = self.tokio_rt.clone();
         let tab = self.active_tab_mut();
         tab.messages.push(ChatItem::User {
@@ -1455,13 +1942,15 @@ impl PiDesktopApp {
 
         if let Some(client) = tab.client.clone() {
             rt.spawn(async move {
-                let res = if is_steer {
-                    client.steer(trimmed, None).await.map(|_| ())
-                } else {
-                    client.prompt(trimmed, None, None).await.map(|_| ())
+                let res = match mode {
+                    PromptDispatch::Prompt => client.prompt(trimmed, None, None).await.map(|_| ()),
+                    PromptDispatch::Steer => client.steer(trimmed, None).await.map(|_| ()),
+                    PromptDispatch::FollowUp => {
+                        client.follow_up(trimmed, None).await.map(|_| ())
+                    }
                 };
                 if let Err(e) = res {
-                    warn!(error = %e, "failed to send prompt/steer");
+                    warn!(error = %e, "failed to dispatch prompt");
                 }
             });
         } else {
@@ -1508,13 +1997,15 @@ impl PiDesktopApp {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
+        // Fork candidates come from the live session, so refresh them on open.
+        self.refresh_fork_points(cx);
         cx.notify();
     }
 
     fn handle_composer_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let composer_text = self.composer_input.read(cx).value().to_string();
         if composer_text.starts_with('/') {
-            let prefix = composer_text[1..].to_lowercase();
+            let prefix = composer_text.strip_prefix('/').unwrap_or_default().to_lowercase();
             let matches: Vec<String> = self
                 .active_tab()
                 .slash_commands
@@ -1560,8 +2051,16 @@ impl PiDesktopApp {
         self.composer_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
-        let is_steer = self.active_tab().is_streaming;
-        self.submit_prompt(trimmed, is_steer, cx);
+        // While a turn is running, Enter steers the model; the "排队" button queues
+        // a follow-up instead. `!cmd` always runs as a shell command.
+        let mode = if trimmed.starts_with('!') {
+            PromptDispatch::Prompt
+        } else if self.active_tab().is_streaming {
+            PromptDispatch::Steer
+        } else {
+            PromptDispatch::Prompt
+        };
+        self.submit_prompt(trimmed, mode, cx);
     }
 
     fn handle_command_palette_action(
@@ -1575,47 +2074,23 @@ impl PiDesktopApp {
             CommandPaletteAction::Close => {}
             CommandPaletteAction::NewSession => {
                 let cwd = self.active_tab().cwd.clone();
-                let tab = TabSession::new(
-                    cwd,
-                    "新建会话",
-                    None,
-                    &self.default_model_label,
-                    self.default_thinking,
-                );
-                let id = tab.id.clone();
-                self.tabs.push(tab);
-                self.active_tab_id = id.clone();
-                self.connect_tab_rpc(id.clone(), cx);
-                self.refresh_tab_workspace(id, cx);
+                self.open_new_tab(cwd, cx);
             }
             CommandPaletteAction::OpenSession(path_str) => {
                 let path_buf = PathBuf::from(&path_str);
-                if let Some(existing) = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.session_path.as_ref() == Some(&path_buf))
-                {
-                    self.active_tab_id = existing.id.clone();
-                } else if let Some(info) = store::parse_session_file(&path_buf) {
-                    let title = info.display_title().to_string();
-                    let mut tab = TabSession::new(
-                        PathBuf::from(info.cwd),
-                        title,
-                        Some(path_buf.clone()),
-                        &self.default_model_label,
-                        self.default_thinking,
-                    );
-                    tab.messages = load_session_preview_messages(&path_buf);
-                    let id = tab.id.clone();
-                    self.tabs.push(tab);
-                    self.active_tab_id = id.clone();
-                    self.connect_tab_rpc(id.clone(), cx);
-                    self.refresh_tab_workspace(id, cx);
+                match store::parse_session_file(&path_buf) {
+                    Some(info) => self.open_session_tab(PathBuf::from(info.cwd), path_buf, cx),
+                    None => self.open_session_tab(
+                        self.active_tab().cwd.clone(),
+                        path_buf,
+                        cx,
+                    ),
                 }
             }
             CommandPaletteAction::ToggleTheme => {
                 let next_dark = !is_dark_mode(cx);
                 apply_theme_mode(next_dark, cx);
+                self.persist_ui_prefs(cx);
             }
             CommandPaletteAction::ToggleInspector => {
                 self.inspector_open = !self.inspector_open;
@@ -1637,8 +2112,225 @@ impl PiDesktopApp {
                 self.reload_pi_config(window, cx);
                 self.settings_modal_open = true;
             }
+            CommandPaletteAction::OpenWorkspace(cwd) => {
+                let path = PathBuf::from(&cwd);
+                self.open_new_tab(path, cx);
+                self.show_toast(format!("已在新工作区开启会话：{}", cwd), false, cx);
+            }
+            CommandPaletteAction::CompactContext => {
+                self.compact_active_session(cx);
+            }
+            CommandPaletteAction::ClearQueue => {
+                self.clear_active_queue(cx);
+            }
+            CommandPaletteAction::ExportHtml => {
+                self.export_active_session_html(cx);
+            }
+            CommandPaletteAction::CopyLastAssistantText => {
+                self.copy_last_assistant_text(cx);
+            }
+            CommandPaletteAction::NewBranchSession => {
+                self.branch_active_session(cx);
+            }
+            CommandPaletteAction::RefreshWorkspace => {
+                let id = self.active_tab_id.clone();
+                self.refresh_tab_workspace(id.clone(), cx);
+                self.refresh_tab_stats(id, cx);
+                self.refresh_sessions(cx);
+                self.show_toast("已刷新工作区与会话列表", false, cx);
+            }
+            CommandPaletteAction::ReconnectRpc => {
+                self.reconnect_active_tab(cx);
+            }
+            CommandPaletteAction::OpenTreeTab => {
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Tree;
+                self.refresh_tree(cx);
+            }
+            CommandPaletteAction::ForkFromEntry(entry_id) => {
+                self.fork_from_entry(entry_id, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Compact the active session's context, then refresh stats/transcript.
+    fn compact_active_session(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.show_toast("RPC 未连接，无法压缩上下文", true, cx);
+            return;
+        };
+        let tab_id = self.active_tab_id.clone();
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.compact(None).await);
+        });
+        self.show_toast("正在压缩上下文…", false, cx);
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(res) => {
+                        app.show_toast(
+                            format!("上下文已压缩（压缩前 {} tokens）", res.tokens_before),
+                            false,
+                            cx,
+                        );
+                        app.refresh_tab_stats(tab_id.clone(), cx);
+                        app.reload_tab_messages(tab_id, cx);
+                    }
+                    Err(err) => app.show_toast(format!("压缩失败：{}", err), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Drop any queued follow-up / steer inputs for the active session.
+    fn clear_active_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.show_toast("RPC 未连接，无法清空排队输入", true, cx);
+            return;
+        };
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.request(RpcCommand::ClearQueue).await.map(|_| ()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(()) => app.show_toast("已清空排队输入", false, cx),
+                    Err(err) => app.show_toast(format!("清空失败：{}", err), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Export the active session transcript to a standalone HTML file.
+    fn export_active_session_html(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.show_toast("RPC 未连接，无法导出会话", true, cx);
+            return;
+        };
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .request_typed::<crate::rpc::ExportHtmlData>(RpcCommand::ExportHtml {
+                        output_path: None,
+                    })
+                    .await,
+            );
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(data) => {
+                        let p = data.path;
+                        let copied = clipboard::copy_text(&p);
+                        app.show_toast(
+                            format!(
+                                "会话已导出：{}{}",
+                                p,
+                                if copied { "（路径已复制）" } else { "" }
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => app.show_toast(format!("导出失败：{}", err), true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Copy the last assistant message text via the OS clipboard helper.
+    fn copy_last_assistant_text(&mut self, cx: &mut Context<Self>) {
+        let copy_msg = |app: &mut Self, cx: &mut Context<Self>, text: String| {
+            if clipboard::copy_text(&text) {
+                app.show_toast("已复制最近一条回复", false, cx);
+            } else {
+                app.show_toast("复制失败：无法访问系统剪贴板", true, cx);
+            }
+        };
+
+        if let Some(client) = self.active_tab().client.clone() {
+            let rt = self.tokio_rt.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let _ = tx.send(
+                    client
+                        .request_typed::<crate::rpc::LastAssistantTextData>(
+                            RpcCommand::GetLastAssistantText,
+                        )
+                        .await,
+                );
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(data)) = rx.await {
+                    let text = data.text;
+                    let _ = this.update(cx, |app, cx| match text {
+                        Some(t) if !t.trim().is_empty() => copy_msg(app, cx, t),
+                        _ => app.show_toast("暂无可复制的回复", true, cx),
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        // Offline fallback: use whatever is already in the transcript.
+        let text = self.active_tab().messages.iter().rev().find_map(|m| {
+            if let ChatItem::Assistant { text, .. } = m {
+                if !text.trim().is_empty() {
+                    return Some(text.clone());
+                }
+            }
+            None
+        });
+        match text {
+            Some(t) => copy_msg(self, cx, t),
+            None => self.show_toast("暂无可复制的回复", true, cx),
+        }
+    }
+
+    /// Start a new session branched from the current session id.
+    fn branch_active_session(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.active_tab().client.clone() else {
+            self.show_toast("RPC 未连接，无法创建分支会话", true, cx);
+            return;
+        };
+        let tab_id = self.active_tab_id.clone();
+        let parent = self.active_tab().session_path.as_ref().map(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string()
+        });
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.new_session(parent).await);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(_) => {
+                        app.reload_tab_messages(tab_id.clone(), cx);
+                        app.refresh_tab_stats(tab_id, cx);
+                        app.refresh_sessions(cx);
+                        app.show_toast("已创建分支会话", false, cx);
+                    }
+                    Err(err) => app.show_toast(format!("创建分支失败：{}", err), true, cx),
+                });
+            }
+        })
+        .detach();
     }
 
     fn handle_model_picker_action(
@@ -1713,16 +2405,12 @@ impl PiDesktopApp {
             }
             SettingsModalAction::SetDarkMode(dark) => {
                 apply_theme_mode(dark, cx);
+                self.persist_ui_prefs(cx);
             }
             SettingsModalAction::SetFontScale(scale) => {
                 self.ui_font_scale = scale;
-                let rem_px = match scale {
-                    UiFontScale::Compact => 14.0,
-                    UiFontScale::Default => 16.0,
-                    UiFontScale::Comfortable => 18.0,
-                };
-                window.set_rem_size(px(rem_px));
-                Theme::global_mut(cx).font_size = px(rem_px);
+                apply_font_scale(scale, window, cx);
+                self.persist_ui_prefs(cx);
                 self.show_toast(format!("界面字号密度：{}", scale.label()), false, cx);
                 return;
             }
@@ -2197,12 +2885,22 @@ impl Render for PiDesktopApp {
             .take(12)
             .collect();
 
+        let palette_workspaces: Vec<CommandPaletteWorkspace> = self
+            .project_groups
+            .iter()
+            .map(|g| CommandPaletteWorkspace {
+                cwd: g.cwd.clone(),
+                name: g.project_name.clone(),
+                subtitle: format!("{} 个会话", g.sessions.len()),
+            })
+            .collect();
+
         let search_query = self.sidebar_search_input.read(cx).value().to_string();
         let files_search_query = self.files_search_input.read(cx).value().to_string();
         let composer_text = self.composer_input.read(cx).value().to_string();
 
         let slash_suggestions: Vec<SlashCommandSuggestion> = if composer_text.starts_with('/') {
-            let prefix = composer_text[1..].to_lowercase();
+            let prefix = composer_text.strip_prefix('/').unwrap_or_default().to_lowercase();
             active_tab
                 .slash_commands
                 .iter()
@@ -2239,13 +2937,16 @@ impl Render for PiDesktopApp {
         let thinking_level_str = active_tab.thinking_level.as_str().to_string();
         let context_usage_label = active_tab.context_usage_label.clone();
         let is_streaming = active_tab.is_streaming;
-        let messages = active_tab.messages.clone();
-        let git_changes = active_tab.git_changes.clone();
-        let selected_diff_file = active_tab.selected_diff_file.clone();
-        let collapsed_diff_files = active_tab.collapsed_diff_files.clone();
-        let collapsed_file_dirs = active_tab.collapsed_file_dirs.clone();
-        let workspace_files = active_tab.workspace_files.clone();
-        let active_dialog = active_tab.active_extension_dialog.clone();
+        // Borrow the active tab's collections instead of cloning them on every
+        // frame; `active_tab` is an immutable borrow that lives until the end of
+        // this function and nothing below mutates `self`.
+        let messages = active_tab.messages.as_slice();
+        let git_changes = &active_tab.git_changes;
+        let selected_diff_file = active_tab.selected_diff_file.as_deref();
+        let collapsed_diff_files = &active_tab.collapsed_diff_files;
+        let collapsed_file_dirs = &active_tab.collapsed_file_dirs;
+        let workspace_files = active_tab.workspace_files.as_slice();
+        let active_dialog = active_tab.active_extension_dialog.as_ref();
         let is_dark = is_dark_mode(cx);
         let palette_query = self.command_palette_input.read(cx).value().to_string();
         let model_picker_query = self.model_picker_search_input.read(cx).value().to_string();
@@ -2295,6 +2996,7 @@ impl Render for PiDesktopApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.dragging_resize.take().is_some() {
+                        this.persist_ui_prefs(cx);
                         cx.notify();
                     }
                 }),
@@ -2303,6 +3005,7 @@ impl Render for PiDesktopApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.dragging_resize.take().is_some() {
+                        this.persist_ui_prefs(cx);
                         cx.notify();
                     }
                 }),
@@ -2337,12 +3040,23 @@ impl Render for PiDesktopApp {
                         })
                         .take(12)
                         .collect();
+                    let pworkspaces: Vec<CommandPaletteWorkspace> = this
+                        .project_groups
+                        .iter()
+                        .map(|g| CommandPaletteWorkspace {
+                            cwd: g.cwd.clone(),
+                            name: g.project_name.clone(),
+                            subtitle: format!("{} 个会话", g.sessions.len()),
+                        })
+                        .collect();
                     let items = command_palette_filtered_items(
                         &pq,
                         is_dark_mode(cx),
                         this.inspector_open,
                         this.sidebar_open,
                         &psessions,
+                        &pworkspaces,
+                        &this.fork_points,
                     );
                     if !items.is_empty() {
                         match key {
@@ -2466,7 +3180,7 @@ impl Render for PiDesktopApp {
                             .flex_col()
                             .child(render_chat_view(
                                 ChatViewProps {
-                                    items: &messages,
+                                    items: messages,
                                     workspace_name: &workspace_name,
                                     model_label: &model_label,
                                     scroll_handle: &self.chat_scroll_handle,
@@ -2526,13 +3240,14 @@ impl Render for PiDesktopApp {
                         .child(render_inspector(
                             InspectorViewProps {
                                 active_tab: self.inspector_tab,
-                                git_changes: &git_changes,
-                                selected_diff_file: selected_diff_file.as_deref(),
-                                collapsed_diff_files: &collapsed_diff_files,
-                                workspace_files: &workspace_files,
+                                git_changes,
+                                selected_diff_file,
+                                collapsed_diff_files,
+                                workspace_files,
                                 files_search_input: &self.files_search_input,
                                 files_search_query: &files_search_query,
-                                collapsed_file_dirs: &collapsed_file_dirs,
+                                collapsed_file_dirs,
+                                tree_rows: &self.tree_rows,
                                 width: self.inspector_width,
                             },
                             cx,
@@ -2606,7 +3321,7 @@ impl Render for PiDesktopApp {
                 ))
             })
             // Extension UI Modal Overlay
-            .when_some(active_dialog.as_ref(), |this, dialog| {
+            .when_some(active_dialog, |this, dialog| {
                 this.child(render_extension_dialog(
                     dialog,
                     &self.extension_input,
@@ -2625,6 +3340,8 @@ impl Render for PiDesktopApp {
                         sidebar_open: self.sidebar_open,
                         selected_index: self.command_palette_selected_index,
                         sessions: &palette_sessions,
+                        workspaces: &palette_workspaces,
+                        fork_points: &self.fork_points,
                     },
                     cx,
                     Self::handle_command_palette_action,
@@ -3020,4 +3737,180 @@ fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
         items.drain(..items.len() - 40);
     }
     items
+}
+
+/// How a composer submission should be delivered to `pi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptDispatch {
+    Prompt,
+    Steer,
+    FollowUp,
+}
+
+/// Copy a [`SessionStats`] payload into the tab's header labels.
+fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
+    if let Some(cu) = stats.context_usage.as_ref() {
+        match cu.percent {
+            Some(pct) => tab.context_usage_label = format!("{:.0}% ctx", pct),
+            None => {
+                if let Some(tokens) = cu.tokens {
+                    if cu.context_window > 0 {
+                        let pct = (tokens as f64 / cu.context_window as f64) * 100.0;
+                        tab.context_usage_label = format!("{:.0}% ctx", pct);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path) = stats.session_file.as_ref() {
+        if !path.is_empty() {
+            tab.session_path = Some(PathBuf::from(path));
+        }
+    }
+}
+
+/// Apply the persisted UI font scale to the window rem size and theme font size.
+fn apply_font_scale(
+    scale: UiFontScale,
+    window: &mut Window,
+    cx: &mut Context<PiDesktopApp>,
+) {
+    let rem_px = scale.rem_px();
+    window.set_rem_size(px(rem_px));
+    Theme::global_mut(cx).font_size = px(rem_px);
+}
+
+fn clamp_sidebar_width(width: f32) -> f32 {
+    width.clamp(180.0, 440.0)
+}
+
+fn clamp_inspector_width(width: f32) -> f32 {
+    width.clamp(260.0, 640.0)
+}
+
+/// Flatten an RPC `get_messages` payload into renderable chat items.
+fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem> {
+    let mut items = Vec::new();
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let id = msg
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("msg-{idx}"));
+
+        let text = match msg.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+
+        if text.trim().is_empty() {
+            continue;
+        }
+
+        match role {
+            "user" => items.push(ChatItem::User {
+                id,
+                text,
+                timestamp: None,
+            }),
+            "assistant" => items.push(ChatItem::Assistant {
+                id,
+                thinking: None,
+                tool_calls: Vec::new(),
+                text,
+                is_streaming: false,
+            }),
+            _ => {}
+        }
+    }
+
+    items
+}
+
+/// First line of `text`, truncated to `max_chars` characters.
+fn preview_text(text: &str, max_chars: usize) -> String {
+    let first_line = text
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.chars().count() <= max_chars {
+        return first_line.to_string();
+    }
+    let mut out: String = first_line.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// Flatten the `get_tree` payload into depth-ordered inspector rows.
+fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Vec<TreeRow> {
+    const MAX_ROWS: usize = 400;
+
+    fn walk(
+        nodes: &[serde_json::Value],
+        depth: usize,
+        leaf_id: Option<&str>,
+        out: &mut Vec<TreeRow>,
+    ) {
+        for node in nodes {
+            if out.len() >= MAX_ROWS {
+                return;
+            }
+            let entry_id = node
+                .get("id")
+                .or_else(|| node.get("entryId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let kind = node
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("entry")
+                .to_string();
+            let detail = node
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .map(|content| match content {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| entry_id.chars().take(8).collect());
+            let children = node
+                .get("children")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            out.push(TreeRow {
+                is_current: leaf_id == Some(entry_id.as_str()),
+                entry_id,
+                depth,
+                label: kind,
+                detail: preview_text(&detail, 70),
+                is_leaf: children.is_empty(),
+            });
+
+            if !children.is_empty() {
+                walk(&children, depth + 1, leaf_id, out);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(tree, 0, leaf_id, &mut out);
+    out
 }

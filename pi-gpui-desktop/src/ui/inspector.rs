@@ -10,12 +10,24 @@ use gpui_kit::*;
 
 use crate::sessions::git::{FileChangeStatus, GitChanges};
 
-use super::theme::{radius_lg, radius_md, PiPalette};
+use super::theme::{radius_lg, radius_md, radius_sm, PiPalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorTab {
     Changes,
     Files,
+    Tree,
+}
+
+/// One row of the session branch tree (`get_tree`).
+#[derive(Clone, Debug)]
+pub struct TreeRow {
+    pub entry_id: String,
+    pub depth: usize,
+    pub label: String,
+    pub detail: String,
+    pub is_leaf: bool,
+    pub is_current: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +40,8 @@ pub enum InspectorAction {
     ClearFilesSearch,
     InsertFileRef(String),
     Refresh,
+    /// Fork the active session from a session entry picked in the tree.
+    ForkFromEntry(String),
 }
 
 pub struct InspectorViewProps<'a> {
@@ -39,6 +53,7 @@ pub struct InspectorViewProps<'a> {
     pub files_search_input: &'a Entity<InputState>,
     pub files_search_query: &'a str,
     pub collapsed_file_dirs: &'a HashSet<String>,
+    pub tree_rows: &'a [TreeRow],
     pub width: f32,
 }
 
@@ -52,6 +67,7 @@ pub fn render_inspector<V: 'static>(
 
     let on_tab_changes = on_action.clone();
     let on_tab_files = on_action.clone();
+    let on_tab_tree = on_action.clone();
     let on_refresh = on_action.clone();
 
     div()
@@ -120,6 +136,20 @@ pub fn render_inspector<V: 'static>(
                                     cx,
                                 );
                             }),
+                        ))
+                        .child(render_tab_pill(
+                            "tab-tree",
+                            "分支",
+                            props.active_tab == InspectorTab::Tree,
+                            &palette,
+                            cx.listener(move |this, _, window, cx| {
+                                on_tab_tree(
+                                    this,
+                                    InspectorAction::SwitchTab(InspectorTab::Tree),
+                                    window,
+                                    cx,
+                                );
+                            }),
                         )),
                 )
                 .child(
@@ -167,6 +197,8 @@ pub fn render_inspector<V: 'static>(
                 on_action,
             )
             .into_any_element(),
+            InspectorTab::Tree => render_tree_tab(props.tree_rows, &palette, cx, on_action)
+                .into_any_element(),
         })
 }
 
@@ -214,8 +246,145 @@ fn render_tab_pill(
         .child(label.to_string())
 }
 
-fn status_badge_colors(status: FileChangeStatus, palette: &PiPalette) -> (Hsla, Hsla) {
-    match status {
+fn render_tree_tab<V: 'static>(
+    rows: &[TreeRow],
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, InspectorAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    if rows.is_empty() {
+        return div()
+            .flex_1()
+            .p_4()
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child("暂无会话分支数据（在命令面板选择「会话分支树」可重新拉取）")
+            .into_any_element();
+    }
+
+    let total = rows.len();
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .child(
+                    div()
+                        .text_color(palette.text_muted)
+                        .child(format!("{} 个会话条目", total)),
+                )
+                .child(
+                    div()
+                        .text_color(palette.text_muted)
+                        .child("点击任意条目从该处分叉"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(rows.iter().enumerate().map(|(idx, row)| {
+                    let entry_id = row.entry_id.clone();
+                    let on_pick = on_action.clone();
+                    let indent = 8.0 + row.depth as f32 * 12.0;
+                    let accent = if row.is_current {
+                        palette.accent
+                    } else if row.is_leaf {
+                        palette.prism_cyan
+                    } else {
+                        palette.text_muted
+                    };
+
+                    div()
+                        .id(("inspector-tree-row", idx))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(px(indent))
+                        .pr_2()
+                        .py_1()
+                        .rounded(radius_sm())
+                        .cursor_pointer()
+                        .when(row.is_current, |s| s.bg(palette.accent_soft))
+                        .hover(|s| s.bg(palette.hover_bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_pick(
+                                this,
+                                InspectorAction::ForkFromEntry(entry_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if row.is_current {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .truncate()
+                                        .child(row.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(row.detail.clone()),
+                                ),
+                        )
+                        .when(row.is_leaf, |s| {
+                            s.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(palette.lg_pill)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_xs()
+                                    .text_color(palette.prism_cyan)
+                                    .child("叶子"),
+                            )
+                        })
+                })),
+        )
+        .into_any_element()
+}
+
+fn status_badge_colors(status: FileChangeStatus, palette: &PiPalette) -> (Hsla, Hsla) {    match status {
         FileChangeStatus::Added | FileChangeStatus::Untracked => {
             (palette.diff_add_bg, palette.diff_add_fg)
         }

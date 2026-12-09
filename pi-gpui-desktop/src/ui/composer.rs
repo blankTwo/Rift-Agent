@@ -25,6 +25,8 @@ pub struct FileRefSuggestion {
 pub enum ComposerAction {
     Send,
     Steer,
+    /// Queue the text as a follow-up message handled after the current turn.
+    FollowUp,
     Abort,
     ToggleModelPicker,
     ToggleThinkingPicker,
@@ -564,8 +566,24 @@ pub fn render_composer<V: 'static>(
                                                             &palette,
                                                         )),
                                                 )
-                                                // Right: Polished Prism-Indigo Send / Steer / Abort CTA
+                                                // Right: Polished Prism-Indigo Send / Steer / Queue / Abort CTA
                                                 .child({
+                                                    let mut buttons: Vec<AnyElement> = Vec::new();
+                                                    if props.is_streaming && has_text {
+                                                        buttons.push(
+                                                            render_cta_button(
+                                                                "composer-follow-up",
+                                                                "排队",
+                                                                palette.lg_pill,
+                                                                palette.text_secondary,
+                                                                ComposerAction::FollowUp,
+                                                                &palette,
+                                                                cx,
+                                                                on_primary.clone(),
+                                                            )
+                                                            .into_any_element(),
+                                                        );
+                                                    }
                                                     let (btn_id, label, bg, action) =
                                                         if props.is_streaming && !has_text {
                                                             (
@@ -589,35 +607,67 @@ pub fn render_composer<V: 'static>(
                                                                 ComposerAction::Send,
                                                             )
                                                         };
+                                                    buttons.push(
+                                                        render_cta_button(
+                                                            btn_id,
+                                                            label,
+                                                            bg,
+                                                            gpui_kit::white(),
+                                                            action,
+                                                            &palette,
+                                                            cx,
+                                                            on_primary,
+                                                        )
+                                                        .into_any_element(),
+                                                    );
                                                     div()
-                                                        .id(btn_id)
                                                         .flex()
                                                         .items_center()
                                                         .gap_1p5()
-                                                        .px_3p5()
-                                                        .py_1()
-                                                        .rounded_full()
-                                                        .bg(bg)
-                                                        .border_1()
-                                                        .border_color(palette.lg_specular_top)
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(gpui_kit::white())
-                                                        .cursor_pointer()
-                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                        })
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            on_primary(this, action.clone(), window, cx);
-                                                        }))
-                                                        .child(label)
+                                                        .children(buttons)
                                                 }),
                                         ),
                                 ),
                         ),
                 ),
         )
+}
+
+/// Floating Liquid Glass CTA button used by the composer action bar.
+fn render_cta_button<V: 'static>(
+    id: &'static str,
+    label: &'static str,
+    bg: Hsla,
+    fg: Hsla,
+    action: ComposerAction,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_primary: impl Fn(&mut V, ComposerAction, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .px_3p5()
+        .py_1()
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(palette.lg_specular_top)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .hover(|s| s.opacity(0.9))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_primary(this, action.clone(), window, cx);
+        }))
+        .child(label)
 }
 
 /// Faceted crystal accent glyph inspired by `obsidian-prism-main/model-glyph-crystal.js`.

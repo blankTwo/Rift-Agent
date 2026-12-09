@@ -30,6 +30,22 @@ pub struct CommandPaletteSession {
     pub subtitle: String,
 }
 
+/// A project workspace (one session directory) that a new tab can be opened in.
+#[derive(Clone, Debug)]
+pub struct CommandPaletteWorkspace {
+    pub cwd: String,
+    pub name: String,
+    pub subtitle: String,
+}
+
+/// A session entry that can be used as a conversation fork point.
+#[derive(Clone, Debug)]
+pub struct CommandPaletteForkPoint {
+    pub entry_id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum CommandPaletteAction {
     Close,
@@ -40,6 +56,48 @@ pub enum CommandPaletteAction {
     ToggleSidebar,
     OpenSettings,
     OpenSettingsTab(CommandSettingsTab),
+    /// Open a new tab rooted at the given project `cwd`.
+    OpenWorkspace(String),
+    /// Compact the active session's context window.
+    CompactContext,
+    /// Drop queued (not yet dispatched) steer/follow-up messages.
+    ClearQueue,
+    /// Export the active session as a standalone HTML file.
+    ExportHtml,
+    /// Copy the last assistant reply to the system clipboard.
+    CopyLastAssistantText,
+    /// Create a new session that continues from the active one (fork).
+    NewBranchSession,
+    /// Re-read Git status and the workspace file list.
+    RefreshWorkspace,
+    /// Restart the `pi --mode rpc` child process for the active tab.
+    ReconnectRpc,
+    /// Show the session branch tree in the inspector.
+    OpenTreeTab,
+    /// Fork the active session from a specific session entry.
+    ForkFromEntry(String),
+}
+
+/// A fully rendered palette row. Static commands carry `&'static str` labels,
+/// while workspaces and fork points are discovered at runtime, so rows always
+/// own their strings.
+#[derive(Clone, Debug)]
+struct PaletteRow {
+    title: String,
+    desc: String,
+    category: String,
+    action: CommandPaletteAction,
+}
+
+impl From<PaletteCommandEntry> for PaletteRow {
+    fn from(entry: PaletteCommandEntry) -> Self {
+        Self {
+            title: entry.title.to_string(),
+            desc: entry.desc.to_string(),
+            category: entry.category.to_string(),
+            action: entry.action,
+        }
+    }
 }
 
 pub struct CommandPaletteProps<'a> {
@@ -50,6 +108,8 @@ pub struct CommandPaletteProps<'a> {
     pub sidebar_open: bool,
     pub selected_index: usize,
     pub sessions: &'a [CommandPaletteSession],
+    pub workspaces: &'a [CommandPaletteWorkspace],
+    pub fork_points: &'a [CommandPaletteForkPoint],
 }
 
 struct PaletteCommandEntry {
@@ -80,7 +140,7 @@ fn static_commands(
         "显示左侧边栏"
     };
 
-    vec![
+    let mut commands = vec![
         PaletteCommandEntry {
             title: "新建会话",
             desc: "创建一个新的 Agent 会话",
@@ -110,6 +170,62 @@ fn static_commands(
             desc: "配置外观、模型服务商、扩展与代理",
             category: "偏好",
             action: CommandPaletteAction::OpenSettings,
+        },
+    ];
+    commands.extend(session_ops_commands());
+    commands
+}
+
+/// Session-level RPC capabilities that were previously unreachable from the UI.
+fn session_ops_commands() -> Vec<PaletteCommandEntry> {
+    vec![
+        PaletteCommandEntry {
+            title: "新建分支会话",
+            desc: "以当前会话为父级继续一个分支",
+            category: "会话",
+            action: CommandPaletteAction::NewBranchSession,
+        },
+        PaletteCommandEntry {
+            title: "压缩上下文",
+            desc: "对当前会话执行上下文压缩 (compact)",
+            category: "会话",
+            action: CommandPaletteAction::CompactContext,
+        },
+        PaletteCommandEntry {
+            title: "清空排队输入",
+            desc: "丢弃尚未派发的转向 / 追问消息",
+            category: "会话",
+            action: CommandPaletteAction::ClearQueue,
+        },
+        PaletteCommandEntry {
+            title: "复制最近回复",
+            desc: "将最后一条助手消息复制到剪贴板",
+            category: "会话",
+            action: CommandPaletteAction::CopyLastAssistantText,
+        },
+        PaletteCommandEntry {
+            title: "导出会话为 HTML",
+            desc: "导出当前会话并显示生成的文件路径",
+            category: "导出",
+            action: CommandPaletteAction::ExportHtml,
+        },
+        PaletteCommandEntry {
+            title: "会话分支树",
+            desc: "在右侧检查器中查看并可跳转历史分支",
+            category: "分支",
+            action: CommandPaletteAction::OpenTreeTab,
+        },
+        PaletteCommandEntry {
+            title: "刷新工作区与会话",
+            desc: "重新读取 Git 变更、工作区文件与会话列表",
+            category: "刷新",
+            action: CommandPaletteAction::RefreshWorkspace,
+        },
+        PaletteCommandEntry {
+            title: "重连 RPC",
+            desc: "重启当前标签页的 pi --mode rpc 子进程",
+            category: "运行时",
+            action: CommandPaletteAction::ReconnectRpc,
         },
     ]
 }
@@ -150,40 +266,121 @@ fn matches_entry(entry: &PaletteCommandEntry, q: &str) -> bool {
         || entry.category.to_ascii_lowercase().contains(q)
 }
 
+fn workspace_matches(workspace: &CommandPaletteWorkspace, q: &str) -> bool {
+    q.is_empty()
+        || workspace.name.to_ascii_lowercase().contains(q)
+        || workspace.subtitle.to_ascii_lowercase().contains(q)
+        || workspace.cwd.to_ascii_lowercase().contains(q)
+}
+
+fn fork_point_matches(point: &CommandPaletteForkPoint, q: &str) -> bool {
+    q.is_empty()
+        || point.title.to_ascii_lowercase().contains(q)
+        || point.subtitle.to_ascii_lowercase().contains(q)
+}
+
+/// Ordered palette sections: commands, settings tabs, workspaces, fork points,
+/// and the matching sessions (which keep their richer render shape).
+type PaletteSections<'a> = (
+    Vec<PaletteRow>,
+    Vec<PaletteRow>,
+    Vec<PaletteRow>,
+    Vec<PaletteRow>,
+    Vec<&'a CommandPaletteSession>,
+);
+
+/// Builds the palette rows in render order so `Up`/`Down`/`Enter` navigation and
+/// the visible list can never drift apart.
+fn palette_rows<'a>(
+    q: &str,
+    is_dark: bool,
+    inspector_open: bool,
+    sidebar_open: bool,
+    sessions: &'a [CommandPaletteSession],
+    workspaces: &'a [CommandPaletteWorkspace],
+    fork_points: &'a [CommandPaletteForkPoint],
+) -> PaletteSections<'a> {
+    let commands: Vec<PaletteRow> = static_commands(is_dark, inspector_open, sidebar_open)
+        .into_iter()
+        .filter(|c| matches_entry(c, q))
+        .map(PaletteRow::from)
+        .collect();
+
+    let settings: Vec<PaletteRow> = settings_tab_commands()
+        .into_iter()
+        .filter(|c| matches_entry(c, q))
+        .map(PaletteRow::from)
+        .collect();
+
+    let workspaces: Vec<PaletteRow> = workspaces
+        .iter()
+        .filter(|w| workspace_matches(w, q))
+        .take(8)
+        .map(|w| PaletteRow {
+            title: format!("切换到工作区：{}", w.name),
+            desc: w.subtitle.clone(),
+            category: "工作区".to_string(),
+            action: CommandPaletteAction::OpenWorkspace(w.cwd.clone()),
+        })
+        .collect();
+
+    let forks: Vec<PaletteRow> = fork_points
+        .iter()
+        .filter(|f| fork_point_matches(f, q))
+        .take(8)
+        .map(|f| PaletteRow {
+            title: format!("从这里分叉：{}", f.title),
+            desc: f.subtitle.clone(),
+            category: "分支".to_string(),
+            action: CommandPaletteAction::ForkFromEntry(f.entry_id.clone()),
+        })
+        .collect();
+
+    let sessions: Vec<&CommandPaletteSession> = sessions
+        .iter()
+        .filter(|s| {
+            q.is_empty()
+                || s.title.to_ascii_lowercase().contains(q)
+                || s.subtitle.to_ascii_lowercase().contains(q)
+        })
+        .take(8)
+        .collect();
+
+    (commands, settings, workspaces, forks, sessions)
+}
+
 /// Returns the ordered list of actions currently visible in the Command Palette,
-/// matching the exact render order so `Up`/`Down`/`Enter` keyboard navigation stays in sync.
+/// matching the exact render order so keyboard navigation stays in sync.
 pub fn command_palette_filtered_items(
     query: &str,
     is_dark: bool,
     inspector_open: bool,
     sidebar_open: bool,
     sessions: &[CommandPaletteSession],
+    workspaces: &[CommandPaletteWorkspace],
+    fork_points: &[CommandPaletteForkPoint],
 ) -> Vec<CommandPaletteAction> {
     let q = query.trim().to_ascii_lowercase();
+    let (commands, settings, workspaces, forks, sessions) = palette_rows(
+        &q,
+        is_dark,
+        inspector_open,
+        sidebar_open,
+        sessions,
+        workspaces,
+        fork_points,
+    );
+
     let mut actions = Vec::new();
-
-    for cmd in static_commands(is_dark, inspector_open, sidebar_open) {
-        if matches_entry(&cmd, &q) {
-            actions.push(cmd.action);
-        }
-    }
-    for tab in settings_tab_commands() {
-        if matches_entry(&tab, &q) {
-            actions.push(tab.action);
-        }
-    }
-    for sess in sessions
-        .iter()
-        .filter(|s| {
-            q.is_empty()
-                || s.title.to_ascii_lowercase().contains(&q)
-                || s.subtitle.to_ascii_lowercase().contains(&q)
-        })
-        .take(8)
-    {
-        actions.push(CommandPaletteAction::OpenSession(sess.id.clone()));
-    }
-
+    actions.extend(commands.into_iter().map(|row| row.action));
+    actions.extend(settings.into_iter().map(|row| row.action));
+    actions.extend(workspaces.into_iter().map(|row| row.action));
+    actions.extend(forks.into_iter().map(|row| row.action));
+    actions.extend(
+        sessions
+            .into_iter()
+            .map(|s| CommandPaletteAction::OpenSession(s.id.clone())),
+    );
     actions
 }
 
@@ -195,29 +392,22 @@ pub fn render_command_palette<V: 'static>(
     let palette = PiPalette::from_app(cx);
     let q = props.query.trim().to_ascii_lowercase();
 
-    let filtered_commands: Vec<_> =
-        static_commands(props.is_dark, props.inspector_open, props.sidebar_open)
-            .into_iter()
-            .filter(|c| matches_entry(c, &q))
-            .collect();
+    let (filtered_commands, filtered_settings, filtered_workspaces, filtered_forks, filtered_sessions) =
+        palette_rows(
+            &q,
+            props.is_dark,
+            props.inspector_open,
+            props.sidebar_open,
+            props.sessions,
+            props.workspaces,
+            props.fork_points,
+        );
 
-    let filtered_settings: Vec<_> = settings_tab_commands()
-        .into_iter()
-        .filter(|c| matches_entry(c, &q))
-        .collect();
-
-    let filtered_sessions: Vec<_> = props
-        .sessions
-        .iter()
-        .filter(|s| {
-            q.is_empty()
-                || s.title.to_ascii_lowercase().contains(&q)
-                || s.subtitle.to_ascii_lowercase().contains(&q)
-        })
-        .take(8)
-        .collect();
-
-    let total_items = filtered_commands.len() + filtered_settings.len() + filtered_sessions.len();
+    let total_items = filtered_commands.len()
+        + filtered_settings.len()
+        + filtered_workspaces.len()
+        + filtered_forks.len()
+        + filtered_sessions.len();
     let active_idx = if total_items == 0 {
         0
     } else {
@@ -226,7 +416,9 @@ pub fn render_command_palette<V: 'static>(
 
     let cmd_offset = 0;
     let settings_offset = filtered_commands.len();
-    let session_offset = filtered_commands.len() + filtered_settings.len();
+    let workspace_offset = settings_offset + filtered_settings.len();
+    let fork_offset = workspace_offset + filtered_workspaces.len();
+    let session_offset = fork_offset + filtered_forks.len();
 
     let on_close_backdrop = on_action.clone();
     let on_close_esc = on_action.clone();
@@ -329,7 +521,7 @@ pub fn render_command_palette<V: 'static>(
                                             |(idx, entry)| {
                                                 let is_selected =
                                                     total_items > 0 && (cmd_offset + idx) == active_idx;
-                                                render_command_row(
+                                                render_palette_row(
                                                     ("palette-cmd", idx),
                                                     entry,
                                                     is_selected,
@@ -346,8 +538,42 @@ pub fn render_command_palette<V: 'static>(
                                             |(idx, entry)| {
                                                 let is_selected =
                                                     total_items > 0 && (settings_offset + idx) == active_idx;
-                                                render_command_row(
+                                                render_palette_row(
                                                     ("palette-settings", idx),
+                                                    entry,
+                                                    is_selected,
+                                                    &palette,
+                                                    cx,
+                                                    on_action.clone(),
+                                                )
+                                            },
+                                        ))
+                                })
+                                .when(!filtered_workspaces.is_empty(), |this| {
+                                    this.child(section_header("工作区", &palette))
+                                        .children(filtered_workspaces.into_iter().enumerate().map(
+                                            |(idx, entry)| {
+                                                let is_selected =
+                                                    total_items > 0 && (workspace_offset + idx) == active_idx;
+                                                render_palette_row(
+                                                    ("palette-workspace", idx),
+                                                    entry,
+                                                    is_selected,
+                                                    &palette,
+                                                    cx,
+                                                    on_action.clone(),
+                                                )
+                                            },
+                                        ))
+                                })
+                                .when(!filtered_forks.is_empty(), |this| {
+                                    this.child(section_header("分支点", &palette))
+                                        .children(filtered_forks.into_iter().enumerate().map(
+                                            |(idx, entry)| {
+                                                let is_selected =
+                                                    total_items > 0 && (fork_offset + idx) == active_idx;
+                                                render_palette_row(
+                                                    ("palette-fork", idx),
                                                     entry,
                                                     is_selected,
                                                     &palette,
@@ -424,7 +650,7 @@ pub fn render_command_palette<V: 'static>(
                                             .text_center()
                                             .text_xs()
                                             .text_color(palette.text_muted)
-                                            .child("没有匹配的命令、设置或会话"),
+                                            .child("没有匹配的命令、设置、工作区、分支或会话"),
                                     )
                                 }),
                         )
@@ -460,9 +686,9 @@ fn section_header(label: &str, palette: &PiPalette) -> impl IntoElement {
         .child(label.to_string())
 }
 
-fn render_command_row<V: 'static>(
+fn render_palette_row<V: 'static>(
     id: (&'static str, usize),
-    entry: PaletteCommandEntry,
+    entry: PaletteRow,
     is_selected: bool,
     palette: &PiPalette,
     cx: &mut Context<V>,
