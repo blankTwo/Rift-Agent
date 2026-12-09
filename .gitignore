@@ -1,0 +1,14 @@
+# 参考 / 第三方仓库（不纳入本仓库）
+/pi/
+/pi-agent-desktop/
+/obsidian-prism-main/
+
+# Rust 构建产物
+target/
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

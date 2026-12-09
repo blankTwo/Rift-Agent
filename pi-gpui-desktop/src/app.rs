@@ -1,0 +1,3023 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::Theme;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use tokio::runtime::Runtime;
+use tokio::sync::broadcast;
+use tracing::{error, warn};
+use uuid::Uuid;
+
+use crate::config::pi_config::{
+    self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
+    PiSettingsPatch, ResourceScope,
+};
+use crate::rpc::{
+    AgentEvent, AssistantMessageEvent, ExtensionUiRequest, ExtensionUiResponse, ModelInfo,
+    RpcClient, RpcClientConfig, RpcCommand, RpcNotification, RpcSlashCommand, SpawnOptions,
+    ThinkingLevel,
+};
+use crate::sessions::git::{self, GitChanges};
+use crate::sessions::store::{self, ProjectGroup};
+use crate::ui::chat_view::{
+    render_chat_view, ChatAction, ChatItem, ChatViewProps, ThinkingBlock, ToolCallItem, ToolStatus,
+};
+use crate::ui::composer::{
+    render_composer, ComposerAction, ComposerViewProps, FileRefSuggestion, SlashCommandSuggestion,
+};
+use crate::ui::extension_dialog::{
+    render_extension_dialog, ActiveExtensionDialog, ExtensionDialogAction,
+};
+use crate::ui::inspector::{
+    render_inspector, InspectorAction, InspectorTab, InspectorViewProps,
+};
+use crate::ui::modals::{
+    command_palette_filtered_items, render_command_palette, render_model_picker_popover,
+    render_thinking_picker_popover, CommandPaletteAction, CommandPaletteProps,
+    CommandPaletteSession, CommandSettingsTab, ModelPickerAction, ModelPickerItem,
+    ModelPickerProps, ThinkingPickerAction, ThinkingPickerProps,
+};
+use crate::ui::settings_modal::{
+    render_settings_modal, CustomProviderFormProps, CustomProviderItem,
+    ExtensionMcpItem, ExtensionMcpKind, McpServerFormProps, ProviderProtocol, SettingsModalAction,
+    SettingsModalProps, SettingsTab, UiFontScale,
+};
+use crate::ui::sidebar::{
+    render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
+};
+use crate::ui::theme::{apply_theme_mode, is_dark_mode, PiPalette};
+use crate::ui::titlebar::{render_titlebar, SessionTabItem, TitlebarAction, TitlebarViewProps};
+
+struct TabSession {
+    id: String,
+    title: String,
+    cwd: PathBuf,
+    session_path: Option<PathBuf>,
+    client: Option<Arc<RpcClient>>,
+    is_streaming: bool,
+    model_label: String,
+    thinking_level: ThinkingLevel,
+    context_usage_label: String,
+    messages: Vec<ChatItem>,
+    slash_commands: Vec<RpcSlashCommand>,
+    git_changes: GitChanges,
+    workspace_files: Vec<String>,
+    selected_diff_file: Option<String>,
+    collapsed_diff_files: HashSet<String>,
+    collapsed_file_dirs: HashSet<String>,
+    active_extension_dialog: Option<ActiveExtensionDialog>,
+    streaming_msg_id: Option<String>,
+    thinking_started_at: Option<Instant>,
+}
+
+impl TabSession {
+    fn new(
+        cwd: PathBuf,
+        title: impl Into<String>,
+        session_path: Option<PathBuf>,
+        default_model: &str,
+        default_thinking: ThinkingLevel,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            cwd,
+            session_path,
+            client: None,
+            is_streaming: false,
+            model_label: if default_model.is_empty() {
+                "未配置模型".to_string()
+            } else {
+                default_model.to_string()
+            },
+            thinking_level: default_thinking,
+            context_usage_label: "0% ctx".to_string(),
+            messages: Vec::new(),
+            slash_commands: Vec::new(),
+            git_changes: GitChanges::default(),
+            workspace_files: Vec::new(),
+            selected_diff_file: None,
+            collapsed_diff_files: HashSet::new(),
+            collapsed_file_dirs: HashSet::new(),
+            active_extension_dialog: None,
+            streaming_msg_id: None,
+            thinking_started_at: None,
+        }
+    }
+
+    fn workspace_name(&self) -> String {
+        self.cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.cwd.to_string_lossy().to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResizeTarget {
+    Sidebar { start_x: f32, start_width: f32 },
+    Inspector { start_x: f32, start_width: f32 },
+}
+
+pub struct PiDesktopApp {
+    tokio_rt: Arc<Runtime>,
+    _subscriptions: Vec<Subscription>,
+    tabs: Vec<TabSession>,
+    active_tab_id: String,
+    sidebar_open: bool,
+    sidebar_width: f32,
+    inspector_open: bool,
+    inspector_width: f32,
+    dragging_resize: Option<ResizeTarget>,
+    inspector_tab: InspectorTab,
+    sidebar_search_input: Entity<InputState>,
+    files_search_input: Entity<InputState>,
+    composer_input: Entity<TextareaState>,
+    composer_suggestion_index: usize,
+    extension_input: Entity<InputState>,
+    command_palette_open: bool,
+    command_palette_input: Entity<InputState>,
+    command_palette_selected_index: usize,
+    model_picker_open: bool,
+    model_picker_search_input: Entity<InputState>,
+    thinking_picker_open: bool,
+    settings_modal_open: bool,
+    settings_active_tab: SettingsTab,
+    ui_font_scale: UiFontScale,
+    custom_providers: Vec<CustomProviderItem>,
+    custom_editing_id: Option<String>,
+    custom_name_input: Entity<InputState>,
+    custom_base_url_input: Entity<InputState>,
+    custom_api_key_input: Entity<InputState>,
+    custom_model_ids_input: Entity<InputState>,
+    custom_context_window_input: Entity<InputState>,
+    custom_protocol: ProviderProtocol,
+    custom_reasoning: bool,
+    custom_test_status: Option<(String, bool)>,
+    extensions_mcp: Vec<ExtensionMcpItem>,
+    mcp_name_input: Entity<InputState>,
+    mcp_endpoint_input: Entity<InputState>,
+    proxy_enabled: bool,
+    proxy_url_input: Entity<InputState>,
+    project_groups: Vec<ProjectGroup>,
+    collapsed_projects: HashSet<String>,
+    agent_dir_label: String,
+    available_models: Vec<ModelInfo>,
+    default_model_label: String,
+    default_thinking: ThinkingLevel,
+    status_toast: Option<(String, bool)>,
+    prism_phase: f32,
+    chat_scroll_handle: ScrollHandle,
+}
+
+impl PiDesktopApp {
+    pub fn new(tokio_rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        let pi_settings = pi_config::load_pi_settings().unwrap_or_default();
+        let default_model_label = format_settings_default_model(&pi_settings);
+        let default_thinking = parse_thinking_level(pi_settings.default_thinking_level.as_deref());
+        let initial_proxy = pi_settings.http_proxy.clone().unwrap_or_default();
+        let proxy_enabled = !initial_proxy.is_empty();
+
+        let live_tab = TabSession::new(
+            cwd.clone(),
+            "新建会话",
+            None,
+            &default_model_label,
+            default_thinking,
+        );
+        let live_tab_id = live_tab.id.clone();
+
+        let sidebar_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话..."));
+        let files_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索工作区文件..."));
+        let composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("输入指令或问题…（Enter 发送，Shift+Enter 换行，/ 命令，@ 文件）")
+                .soft_wrap(true)
+                .auto_grow(2, 8)
+                .submit_on_enter(true)
+        });
+        let extension_input = cx.new(|cx| InputState::new(window, cx));
+        let command_palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索命令、设置或会话...")
+        });
+        let model_picker_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型或服务商..."));
+
+        let custom_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 openrouter / deepseek"));
+        let custom_base_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1"));
+        let custom_api_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("sk-...（编辑时留空保留原 Key）"));
+        let custom_model_ids_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("model-1, model-2")
+        });
+        let custom_context_window_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("128000");
+            s.set_value("128000", window, cx);
+            s
+        });
+        let mcp_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 github-mcp"));
+        let mcp_endpoint_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("命令或 URL，例如 npx -y @modelcontextprotocol/server-github")
+        });
+        let proxy_url_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("http://127.0.0.1:7890");
+            if !initial_proxy.is_empty() {
+                s.set_value(initial_proxy, window, cx);
+            }
+            s
+        });
+
+        let mut subscriptions = Vec::new();
+        let watched_inputs = vec![
+            sidebar_search_input.clone(),
+            files_search_input.clone(),
+            model_picker_search_input.clone(),
+            custom_name_input.clone(),
+            custom_base_url_input.clone(),
+            custom_api_key_input.clone(),
+            custom_model_ids_input.clone(),
+            custom_context_window_input.clone(),
+            mcp_name_input.clone(),
+            mcp_endpoint_input.clone(),
+            proxy_url_input.clone(),
+        ];
+
+        subscriptions.push(cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.composer_suggestion_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } if !shift => {
+                    this.handle_composer_enter(window, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &command_palette_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.command_palette_selected_index = 0;
+                    cx.notify();
+                }
+            },
+        ));
+
+        for entity in &watched_inputs {
+            subscriptions.push(cx.subscribe(entity, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+
+        let custom_providers = load_custom_provider_items();
+        let extensions_mcp = load_extensions_and_mcp_items(&cwd);
+        let agent_dir_label = pi_config::resolve_agent_dir()
+            .to_string_lossy()
+            .to_string();
+
+        let mut app = Self {
+            tokio_rt,
+            _subscriptions: subscriptions,
+            tabs: vec![live_tab],
+            active_tab_id: live_tab_id.clone(),
+            sidebar_open: true,
+            sidebar_width: crate::ui::theme::SIDEBAR_WIDTH,
+            inspector_open: false,
+            inspector_width: crate::ui::theme::INSPECTOR_WIDTH,
+            dragging_resize: None,
+            inspector_tab: InspectorTab::Changes,
+            sidebar_search_input,
+            files_search_input,
+            composer_input,
+            composer_suggestion_index: 0,
+            chat_scroll_handle: ScrollHandle::new(),
+            extension_input,
+            command_palette_open: false,
+            command_palette_input,
+            command_palette_selected_index: 0,
+            model_picker_open: false,
+            model_picker_search_input,
+            thinking_picker_open: false,
+            settings_modal_open: false,
+            settings_active_tab: SettingsTab::Appearance,
+            ui_font_scale: UiFontScale::Default,
+            custom_providers,
+            custom_editing_id: None,
+            custom_name_input,
+            custom_base_url_input,
+            custom_api_key_input,
+            custom_model_ids_input,
+            custom_context_window_input,
+            custom_protocol: ProviderProtocol::OpenAiCompletions,
+            custom_reasoning: true,
+            custom_test_status: None,
+            extensions_mcp,
+            mcp_name_input,
+            mcp_endpoint_input,
+            proxy_enabled,
+            proxy_url_input,
+            project_groups: Vec::new(),
+            collapsed_projects: HashSet::new(),
+            agent_dir_label,
+            available_models: Vec::new(),
+            default_model_label,
+            default_thinking,
+            status_toast: None,
+            prism_phase: 0.0,
+        };
+
+        app.refresh_sessions(cx);
+        app.connect_tab_rpc(live_tab_id.clone(), cx);
+        app.refresh_tab_workspace(live_tab_id, cx);
+        app.start_prism_animation(cx);
+
+        app
+    }
+
+    fn start_prism_animation(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut next_delay_ms = 120u64;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(next_delay_ms))
+                    .await;
+                let res = this.update(cx, |app, cx| {
+                    let is_active = app.active_tab().is_streaming
+                        || !app.composer_input.read(cx).value().trim().is_empty();
+                    let (step, delay_ms) = if is_active {
+                        (0.014_f32, 40_u64)
+                    } else {
+                        (0.008_f32, 120_u64)
+                    };
+                    app.prism_phase = (app.prism_phase + step) % 1.0;
+                    cx.notify();
+                    delay_ms
+                });
+                match res {
+                    Ok(delay_ms) => next_delay_ms = delay_ms,
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reload_pi_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_dir_label = pi_config::resolve_agent_dir()
+            .to_string_lossy()
+            .to_string();
+
+        if let Ok(settings) = pi_config::load_pi_settings() {
+            let model_label = format_settings_default_model(&settings);
+            if !model_label.is_empty() {
+                self.default_model_label = model_label;
+            }
+            self.default_thinking =
+                parse_thinking_level(settings.default_thinking_level.as_deref());
+            let proxy = settings.http_proxy.unwrap_or_default();
+            self.proxy_enabled = !proxy.is_empty();
+            self.proxy_url_input.update(cx, |s, cx| {
+                s.set_value(proxy, window, cx);
+            });
+        }
+
+        self.custom_providers = load_custom_provider_items();
+        let cwd = self.active_tab().cwd.clone();
+        self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+    }
+
+    fn active_tab(&self) -> &TabSession {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .unwrap_or(&self.tabs[0])
+    }
+
+    fn active_tab_mut(&mut self) -> &mut TabSession {
+        let id = self.active_tab_id.clone();
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+            .unwrap_or(0);
+        &mut self.tabs[idx]
+    }
+
+    fn tab_by_id_mut(&mut self, tab_id: &str) -> Option<&mut TabSession> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let groups = store::list_all_sessions().await;
+            let _ = tx.send(groups);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(groups) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.project_groups = groups;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_tab_workspace(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        let Some(cwd) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.cwd.clone())
+        else {
+            return;
+        };
+
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let git_changes = git::inspect_changes(&cwd).await;
+            let files = collect_workspace_files(&cwd, 300);
+            let _ = tx.send((git_changes, files));
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok((git_changes, files)) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                        tab.git_changes = git_changes;
+                        tab.workspace_files = files;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn connect_tab_rpc(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let cwd = tab.cwd.clone();
+        let session_path = tab.session_path.clone();
+
+        let rt = self.tokio_rt.clone();
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+        let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel::<RpcNotification>();
+
+        rt.spawn(async move {
+            let options = SpawnOptions {
+                cwd: Some(cwd),
+                session_path,
+                extra_args: Vec::new(),
+                runtime: None,
+            };
+
+            match RpcClient::spawn(options, RpcClientConfig::default()) {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    let mut rx = client.subscribe();
+
+                    let state = client.get_state().await.ok();
+                    let models = client.get_available_models().await.unwrap_or_default();
+                    let commands = client.get_commands().await.unwrap_or_default();
+                    let stats = client.get_session_stats().await.ok();
+
+                    let _ = init_tx.send(Ok((client, state, models, commands, stats)));
+
+                    loop {
+                        match rx.recv().await {
+                            Ok(notif) => {
+                                let is_disc = matches!(notif, RpcNotification::Disconnected);
+                                if notif_tx.send(notif).is_err() || is_disc {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(skipped, "RPC notification receiver lagged");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                let _ = notif_tx.send(RpcNotification::Disconnected);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err.to_string()));
+                }
+            }
+        });
+
+        let tab_id_init = tab_id.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = init_rx.await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok((client, state, models, commands, stats)) => {
+                        if !models.is_empty() {
+                            app.available_models = models;
+                        }
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
+                            tab.client = Some(client);
+                            tab.slash_commands = commands;
+                            if let Some(st) = state {
+                                tab.is_streaming = st.is_streaming;
+                                tab.thinking_level = st.thinking_level;
+                                if let Some(m) = st.model {
+                                    tab.model_label = format!("{}/{}", m.provider, m.id);
+                                }
+                                if let Some(name) = st.session_name {
+                                    if !name.is_empty() {
+                                        tab.title = name;
+                                    }
+                                }
+                            }
+                            if let Some(s) = stats {
+                                if let Some(cu) = s.context_usage {
+                                    if let Some(pct) = cu.percent {
+                                        tab.context_usage_label = format!("{:.0}% ctx", pct);
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        error!(error = %err, "failed to spawn pi --mode rpc");
+                        app.status_toast = Some((format!("RPC error: {}", err), true));
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
+                            tab.messages.push(ChatItem::SystemNotice {
+                                id: Uuid::new_v4().to_string(),
+                                text: format!("Could not start pi --mode rpc: {}", err),
+                                is_error: true,
+                            });
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(notif) = std::future::poll_fn(|cx| notif_rx.poll_recv(cx)).await {
+                let updated = this.update(cx, |app, cx| {
+                    app.handle_rpc_notification(&tab_id, notif, cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_rpc_notification(
+        &mut self,
+        tab_id: &str,
+        notif: RpcNotification,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+
+        match notif {
+            RpcNotification::Disconnected => {
+                tab.is_streaming = false;
+                tab.client = None;
+                tab.messages.push(ChatItem::SystemNotice {
+                    id: Uuid::new_v4().to_string(),
+                    text: "pi RPC process disconnected.".to_string(),
+                    is_error: true,
+                });
+            }
+            RpcNotification::UncorrelatedResponse(_) => {}
+            RpcNotification::ExtensionUiRequest(req) => match req {
+                ExtensionUiRequest::Select {
+                    id, title, options, ..
+                } => {
+                    tab.active_extension_dialog =
+                        Some(ActiveExtensionDialog::Select { id, title, options });
+                }
+                ExtensionUiRequest::Confirm {
+                    id, title, message, ..
+                } => {
+                    tab.active_extension_dialog =
+                        Some(ActiveExtensionDialog::Confirm { id, title, message });
+                }
+                ExtensionUiRequest::Input {
+                    id,
+                    title,
+                    placeholder,
+                    ..
+                } => {
+                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Input {
+                        id,
+                        title,
+                        placeholder,
+                    });
+                }
+                ExtensionUiRequest::Editor { id, title, prefill } => {
+                    tab.active_extension_dialog =
+                        Some(ActiveExtensionDialog::Editor { id, title, prefill });
+                }
+                ExtensionUiRequest::Notify {
+                    message,
+                    notify_type,
+                    ..
+                } => {
+                    let is_err = matches!(notify_type, Some(crate::rpc::NotifyType::Error));
+                    self.status_toast = Some((message, is_err));
+                }
+                ExtensionUiRequest::SetTitle { title, .. } => {
+                    tab.title = title;
+                }
+                ExtensionUiRequest::SetStatus {
+                    status_key,
+                    status_text,
+                    ..
+                } => {
+                    if let Some(txt) = status_text {
+                        self.status_toast = Some((format!("{}: {}", status_key, txt), false));
+                    }
+                }
+                ExtensionUiRequest::SetWidget { .. }
+                | ExtensionUiRequest::SetEditorText { .. } => {}
+            },
+            RpcNotification::Event(event) => match event {
+                AgentEvent::AgentStart { .. } => {
+                    tab.is_streaming = true;
+                    let msg_id = Uuid::new_v4().to_string();
+                    tab.streaming_msg_id = Some(msg_id.clone());
+                    tab.messages.push(ChatItem::Assistant {
+                        id: msg_id,
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        text: String::new(),
+                        is_streaming: true,
+                    });
+                }
+                AgentEvent::MessageUpdate {
+                    assistant_message_event,
+                    ..
+                } => {
+                    if let AssistantMessageEvent::Error { reason, .. } = assistant_message_event {
+                        tab.messages.push(ChatItem::SystemNotice {
+                            id: Uuid::new_v4().to_string(),
+                            text: format!("Model error: {}", reason),
+                            is_error: true,
+                        });
+                        return;
+                    }
+
+                    ensure_streaming_assistant(tab);
+                    let Some(ChatItem::Assistant {
+                        thinking,
+                        tool_calls,
+                        text,
+                        ..
+                    }) = tab.messages.last_mut()
+                    else {
+                        return;
+                    };
+
+                    match assistant_message_event {
+                        AssistantMessageEvent::ThinkingStart { .. } => {
+                            tab.thinking_started_at = Some(Instant::now());
+                            if thinking.is_none() {
+                                *thinking = Some(ThinkingBlock {
+                                    text: String::new(),
+                                    duration_secs: None,
+                                    is_streaming: true,
+                                    expanded: false,
+                                });
+                            }
+                        }
+                        AssistantMessageEvent::ThinkingDelta { delta, .. } => {
+                            if thinking.is_none() {
+                                tab.thinking_started_at = Some(Instant::now());
+                                *thinking = Some(ThinkingBlock {
+                                    text: String::new(),
+                                    duration_secs: None,
+                                    is_streaming: true,
+                                    expanded: false,
+                                });
+                            }
+                            if let Some(tb) = thinking.as_mut() {
+                                tb.text.push_str(&delta);
+                            }
+                        }
+                        AssistantMessageEvent::ThinkingEnd { content, .. } => {
+                            let elapsed = tab
+                                .thinking_started_at
+                                .take()
+                                .map(|t| t.elapsed().as_secs_f32());
+                            if let Some(tb) = thinking.as_mut() {
+                                if tb.text.is_empty() && !content.is_empty() {
+                                    tb.text = content;
+                                }
+                                tb.is_streaming = false;
+                                tb.duration_secs = elapsed;
+                            }
+                        }
+                        AssistantMessageEvent::TextStart { .. } => {
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                text.push_str("\n\n");
+                            }
+                        }
+                        AssistantMessageEvent::TextDelta { delta, .. } => {
+                            text.push_str(&delta);
+                        }
+                        AssistantMessageEvent::TextEnd { content, .. } => {
+                            if text.is_empty() && !content.is_empty() {
+                                *text = content;
+                            }
+                        }
+                        AssistantMessageEvent::ToolcallStart {
+                            content_index,
+                            id,
+                            tool_name,
+                        } => {
+                            let tc_id = id.unwrap_or_else(|| format!("stream-tc-{content_index}"));
+                            let tc_name = tool_name.unwrap_or_else(|| "tool".to_string());
+                            if !tool_calls.iter().any(|tc| tc.id == tc_id) {
+                                tool_calls.push(ToolCallItem {
+                                    id: tc_id,
+                                    name: tc_name,
+                                    args_summary: String::new(),
+                                    args_pretty: String::new(),
+                                    output: String::new(),
+                                    duration_ms: None,
+                                    status: ToolStatus::Running,
+                                    expanded: false,
+                                });
+                            }
+                        }
+                        AssistantMessageEvent::ToolcallDelta {
+                            content_index,
+                            delta,
+                        } => {
+                            let fallback_id = format!("stream-tc-{content_index}");
+                            let idx = tool_calls
+                                .iter()
+                                .position(|tc| tc.id == fallback_id)
+                                .or_else(|| {
+                                    tool_calls
+                                        .iter()
+                                        .rposition(|tc| matches!(tc.status, ToolStatus::Running))
+                                });
+                            if let Some(i) = idx {
+                                tool_calls[i].args_pretty.push_str(&delta);
+                            }
+                        }
+                        AssistantMessageEvent::ToolcallEnd {
+                            content_index,
+                            tool_call,
+                        } => {
+                            let fallback_id = format!("stream-tc-{content_index}");
+                            let real_id = tool_call
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            let real_name = tool_call
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            let args_val = tool_call
+                                .get("arguments")
+                                .or_else(|| tool_call.get("args"))
+                                .cloned();
+                            let idx = tool_calls
+                                .iter()
+                                .position(|tc| {
+                                    tc.id == fallback_id
+                                        || real_id
+                                            .as_deref()
+                                            .map(|rid| tc.id == rid)
+                                            .unwrap_or(false)
+                                })
+                                .or_else(|| {
+                                    tool_calls
+                                        .iter()
+                                        .rposition(|tc| matches!(tc.status, ToolStatus::Running))
+                                });
+                            if let Some(i) = idx {
+                                let tc = &mut tool_calls[i];
+                                if let Some(rid) = real_id {
+                                    tc.id = rid;
+                                }
+                                if let Some(rname) = real_name {
+                                    tc.name = rname;
+                                }
+                                if let Some(args) = args_val {
+                                    tc.args_pretty = serde_json::to_string_pretty(&args)
+                                        .unwrap_or_else(|_| tc.args_pretty.clone());
+                                    tc.args_summary = summarize_args(&args);
+                                }
+                            }
+                        }
+                        AssistantMessageEvent::Start
+                        | AssistantMessageEvent::Done { .. }
+                        | AssistantMessageEvent::Error { .. } => {}
+                    }
+                }
+                AgentEvent::ToolExecutionStart {
+                    tool_call_id,
+                    tool_name,
+                    args,
+                    ..
+                } => {
+                    ensure_streaming_assistant(tab);
+                    if let Some(ChatItem::Assistant { tool_calls, .. }) = tab.messages.last_mut() {
+                        let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
+                        let args_summary = summarize_args(&args);
+                        if let Some(existing) =
+                            tool_calls.iter_mut().find(|tc| tc.id == tool_call_id)
+                        {
+                            existing.name = tool_name;
+                            existing.args_summary = args_summary;
+                            existing.args_pretty = args_pretty;
+                            existing.status = ToolStatus::Running;
+                        } else {
+                            tool_calls.push(ToolCallItem {
+                                id: tool_call_id,
+                                name: tool_name,
+                                args_summary,
+                                args_pretty,
+                                output: String::new(),
+                                duration_ms: None,
+                                status: ToolStatus::Running,
+                                expanded: false,
+                            });
+                        }
+                    }
+                }
+                AgentEvent::ToolExecutionUpdate {
+                    tool_call_id,
+                    partial_result,
+                    ..
+                } => {
+                    if let Some(ChatItem::Assistant { tool_calls, .. }) = tab.messages.last_mut() {
+                        if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_call_id) {
+                            tc.output = format_tool_result(&partial_result);
+                        }
+                    }
+                }
+                AgentEvent::ToolExecutionEnd {
+                    tool_call_id,
+                    result,
+                    is_error,
+                    duration_ms,
+                    ..
+                } => {
+                    if let Some(ChatItem::Assistant { tool_calls, .. }) = tab.messages.last_mut() {
+                        if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_call_id) {
+                            tc.status = if is_error {
+                                ToolStatus::Error
+                            } else {
+                                ToolStatus::Done
+                            };
+                            tc.duration_ms = duration_ms;
+                            let formatted = format_tool_result(&result);
+                            if !formatted.is_empty() {
+                                tc.output = formatted;
+                            }
+                        }
+                    }
+                }
+                AgentEvent::AgentEnd { .. } | AgentEvent::AgentSettled { .. } => {
+                    tab.is_streaming = false;
+                    tab.streaming_msg_id = None;
+                    if let Some(ChatItem::Assistant { is_streaming, .. }) = tab.messages.last_mut()
+                    {
+                        *is_streaming = false;
+                    }
+                    let id = tab.id.clone();
+                    self.refresh_tab_workspace(id, cx);
+                    self.refresh_sessions(cx);
+                }
+                AgentEvent::ThinkingLevelChanged { level } => {
+                    tab.thinking_level = level;
+                }
+                AgentEvent::SessionInfoChanged { name } => {
+                    if let Some(n) = name {
+                        if !n.is_empty() {
+                            tab.title = n;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn handle_titlebar_action(
+        &mut self,
+        action: TitlebarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TitlebarAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            TitlebarAction::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                cx.notify();
+            }
+            TitlebarAction::SelectTab(id) => {
+                self.active_tab_id = id;
+                cx.notify();
+            }
+            TitlebarAction::CloseTab(id) => {
+                if self.tabs.len() <= 1 {
+                    return;
+                }
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+                    let removed = self.tabs.remove(pos);
+                    if let Some(client) = removed.client {
+                        self.tokio_rt.spawn(async move {
+                            let _ = client.shutdown().await;
+                        });
+                    }
+                    if self.active_tab_id == id {
+                        let next_idx = pos.min(self.tabs.len() - 1);
+                        self.active_tab_id = self.tabs[next_idx].id.clone();
+                    }
+                    cx.notify();
+                }
+            }
+            TitlebarAction::NewTab => {
+                let cwd = self.active_tab().cwd.clone();
+                let tab = TabSession::new(
+                    cwd,
+                    "新建会话",
+                    None,
+                    &self.default_model_label,
+                    self.default_thinking,
+                );
+                let id = tab.id.clone();
+                self.tabs.push(tab);
+                self.active_tab_id = id.clone();
+                self.connect_tab_rpc(id.clone(), cx);
+                self.refresh_tab_workspace(id, cx);
+                cx.notify();
+            }
+            TitlebarAction::OpenCommandSearch | TitlebarAction::PickWorkspace => {
+                self.open_command_palette(window, cx);
+            }
+        }
+    }
+
+    fn handle_sidebar_action(
+        &mut self,
+        action: SidebarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SidebarAction::NewSession => {
+                let cwd = self.active_tab().cwd.clone();
+                let tab = TabSession::new(
+                    cwd,
+                    "新建会话",
+                    None,
+                    &self.default_model_label,
+                    self.default_thinking,
+                );
+                let id = tab.id.clone();
+                self.tabs.push(tab);
+                self.active_tab_id = id.clone();
+                self.connect_tab_rpc(id.clone(), cx);
+                self.refresh_tab_workspace(id, cx);
+                cx.notify();
+            }
+            SidebarAction::ToggleProject(key) => {
+                if !self.collapsed_projects.remove(&key) {
+                    self.collapsed_projects.insert(key);
+                }
+                cx.notify();
+            }
+            SidebarAction::ToggleAllProjects => {
+                let all_keys: Vec<String> = self
+                    .project_groups
+                    .iter()
+                    .map(project_group_key)
+                    .collect();
+                if self.collapsed_projects.len() < all_keys.len() {
+                    self.collapsed_projects.extend(all_keys);
+                } else {
+                    self.collapsed_projects.clear();
+                }
+                cx.notify();
+            }
+            SidebarAction::OpenSession { path, cwd } => {
+                let path_buf = PathBuf::from(&path);
+                if let Some(existing) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.session_path.as_ref() == Some(&path_buf))
+                {
+                    self.active_tab_id = existing.id.clone();
+                    cx.notify();
+                    return;
+                }
+
+                let title = store::parse_session_file(&path_buf)
+                    .map(|s| s.display_title().to_string())
+                    .unwrap_or_else(|| "历史会话".to_string());
+                let mut tab = TabSession::new(
+                    PathBuf::from(cwd),
+                    title,
+                    Some(path_buf.clone()),
+                    &self.default_model_label,
+                    self.default_thinking,
+                );
+                tab.messages = load_session_preview_messages(&path_buf);
+                let id = tab.id.clone();
+                self.tabs.push(tab);
+                self.active_tab_id = id.clone();
+                self.connect_tab_rpc(id.clone(), cx);
+                self.refresh_tab_workspace(id, cx);
+                cx.notify();
+            }
+            SidebarAction::RefreshSessions => {
+                self.refresh_sessions(cx);
+            }
+            SidebarAction::ClearSearch => {
+                self.sidebar_search_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                cx.notify();
+            }
+            SidebarAction::OpenSettings => {
+                self.command_palette_open = false;
+                self.reload_pi_config(window, cx);
+                self.settings_modal_open = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_chat_action(
+        &mut self,
+        action: ChatAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ChatAction::ToggleThinking(msg_id) => {
+                let tab = self.active_tab_mut();
+                if let Some(ChatItem::Assistant {
+                    thinking: Some(tb),
+                    ..
+                }) = tab.messages.iter_mut().find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
+                {
+                    tb.expanded = !tb.expanded;
+                }
+            }
+            ChatAction::ToggleToolCall {
+                message_id,
+                tool_id,
+            } => {
+                let tab = self.active_tab_mut();
+                if let Some(ChatItem::Assistant { tool_calls, .. }) = tab
+                    .messages
+                    .iter_mut()
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &message_id))
+                {
+                    if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_id) {
+                        tc.expanded = !tc.expanded;
+                    }
+                }
+            }
+            ChatAction::CopyCode(_code) => {
+                self.show_toast("已复制代码到剪贴板", false, cx);
+                return;
+            }
+            ChatAction::CopyMessage(_text) => {
+                self.show_toast("已复制消息到剪贴板", false, cx);
+                return;
+            }
+            ChatAction::ToggleAllTools(msg_id) => {
+                let tab = self.active_tab_mut();
+                if let Some(ChatItem::Assistant { tool_calls, .. }) = tab
+                    .messages
+                    .iter_mut()
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
+                {
+                    let any_collapsed = tool_calls.iter().any(|t| !t.expanded);
+                    for tc in tool_calls.iter_mut() {
+                        tc.expanded = any_collapsed;
+                    }
+                }
+            }
+            ChatAction::ForkFromMessage(msg_id) => {
+                let rt = self.tokio_rt.clone();
+                let forked_tab = {
+                    let tab = self.active_tab();
+                    if let Some(client) = tab.client.clone() {
+                        let fork_id = msg_id.clone();
+                        rt.spawn(async move {
+                            let _ = client
+                                .request(RpcCommand::Fork { entry_id: fork_id })
+                                .await;
+                        });
+                    }
+                    let cutoff = tab
+                        .messages
+                        .iter()
+                        .position(|m| match m {
+                            ChatItem::User { id, .. }
+                            | ChatItem::Assistant { id, .. }
+                            | ChatItem::SystemNotice { id, .. } => id == &msg_id,
+                        })
+                        .map(|idx| idx + 1)
+                        .unwrap_or(tab.messages.len());
+
+                    let mut forked = TabSession::new(
+                        tab.cwd.clone(),
+                        format!("{} (分支)", tab.title),
+                        None,
+                        &tab.model_label,
+                        tab.thinking_level,
+                    );
+                    forked.context_usage_label = tab.context_usage_label.clone();
+                    forked.messages = tab.messages[..cutoff].to_vec();
+                    forked.slash_commands = tab.slash_commands.clone();
+                    forked.git_changes = tab.git_changes.clone();
+                    forked.workspace_files = tab.workspace_files.clone();
+                    forked.selected_diff_file = tab.selected_diff_file.clone();
+                    forked
+                };
+                let forked_id = forked_tab.id.clone();
+                self.tabs.push(forked_tab);
+                self.active_tab_id = forked_id.clone();
+                self.connect_tab_rpc(forked_id.clone(), cx);
+                self.refresh_tab_workspace(forked_id, cx);
+                self.show_toast("已从该消息创建分支会话", false, cx);
+                return;
+            }
+            ChatAction::QuickPrompt(prompt) => {
+                self.submit_prompt(prompt, false, cx);
+                return;
+            }
+            ChatAction::ScrollToBottom => {
+                self.chat_scroll_handle.scroll_to_bottom();
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_composer_action(
+        &mut self,
+        action: ComposerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ComposerAction::Send | ComposerAction::Steer => {
+                let text = self.composer_input.read(cx).value().to_string();
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+
+                self.composer_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+
+                let is_steer = matches!(action, ComposerAction::Steer);
+                self.submit_prompt(trimmed, is_steer, cx);
+            }
+            ComposerAction::Abort => {
+                if let Some(client) = self.active_tab().client.clone() {
+                    self.tokio_rt.spawn(async move {
+                        let _ = client.abort().await;
+                    });
+                }
+            }
+            ComposerAction::ToggleModelPicker => {
+                self.model_picker_open = !self.model_picker_open;
+                self.thinking_picker_open = false;
+                if self.model_picker_open {
+                    self.model_picker_search_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                        state.focus(window, cx);
+                    });
+                }
+                cx.notify();
+            }
+            ComposerAction::ToggleThinkingPicker => {
+                self.thinking_picker_open = !self.thinking_picker_open;
+                self.model_picker_open = false;
+                cx.notify();
+            }
+            ComposerAction::CycleModel => {
+                let tab_id = self.active_tab_id.clone();
+                if let Some(client) = self.active_tab().client.clone() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.tokio_rt.spawn(async move {
+                        let res = client.request(RpcCommand::CycleModel).await;
+                        let _ = tx.send(res);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(resp)) = rx.await {
+                            if let Some(data) = resp.data {
+                                if let Ok(parsed) =
+                                    serde_json::from_value::<crate::rpc::CycleModelData>(data)
+                                {
+                                    let _ = this.update(cx, |app, cx| {
+                                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                                            tab.model_label = format!(
+                                                "{}/{}",
+                                                parsed.model.provider, parsed.model.id
+                                            );
+                                            tab.thinking_level = parsed.thinking_level;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                } else {
+                    let models = self.available_models.clone();
+                    if !models.is_empty() {
+                        let tab = self.active_tab_mut();
+                        let next_idx = models
+                            .iter()
+                            .position(|m| format!("{}/{}", m.provider, m.id) == tab.model_label)
+                            .map(|i| (i + 1) % models.len())
+                            .unwrap_or(0);
+                        let m = &models[next_idx];
+                        tab.model_label = format!("{}/{}", m.provider, m.id);
+                        cx.notify();
+                    }
+                }
+            }
+            ComposerAction::CycleThinkingLevel => {
+                let tab_id = self.active_tab_id.clone();
+                if let Some(client) = self.active_tab().client.clone() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.tokio_rt.spawn(async move {
+                        let res = client.request(RpcCommand::CycleThinkingLevel).await;
+                        let _ = tx.send(res);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(resp)) = rx.await {
+                            if let Some(data) = resp.data {
+                                if let Ok(parsed) = serde_json::from_value::<
+                                    crate::rpc::CycleThinkingLevelData,
+                                >(data)
+                                {
+                                    let _ = this.update(cx, |app, cx| {
+                                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                                            tab.thinking_level = parsed.level;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                } else {
+                    let tab = self.active_tab_mut();
+                    tab.thinking_level = next_thinking_level(tab.thinking_level);
+                    cx.notify();
+                }
+            }
+            ComposerAction::InsertSlashCommand(cmd) => {
+                self.composer_input.update(cx, |state, cx| {
+                    state.set_value(format!("/{} ", cmd), window, cx);
+                });
+                cx.notify();
+            }
+            ComposerAction::InsertFileRef(path) => {
+                let current = self.composer_input.read(cx).value().to_string();
+                let updated = if let Some(idx) = current.rfind('@') {
+                    format!("{}@{} ", &current[..idx], path)
+                } else {
+                    format!("{} @{} ", current, path)
+                };
+                self.composer_input.update(cx, |state, cx| {
+                    state.set_value(updated, window, cx);
+                });
+                cx.notify();
+            }
+            ComposerAction::ReviewChanges => {
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Changes;
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_inspector_action(
+        &mut self,
+        action: InspectorAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            InspectorAction::SwitchTab(tab) => {
+                self.inspector_tab = tab;
+                cx.notify();
+            }
+            InspectorAction::SelectFile(path) => {
+                let tab = self.active_tab_mut();
+                tab.collapsed_diff_files.remove(&path);
+                tab.selected_diff_file = Some(path);
+                cx.notify();
+            }
+            InspectorAction::InsertFileRef(path) => {
+                let current = self.composer_input.read(cx).value().to_string();
+                let next = if current.trim().is_empty() {
+                    format!("@{} ", path)
+                } else {
+                    format!("{} @{} ", current.trim_end(), path)
+                };
+                self.composer_input.update(cx, |state, cx| {
+                    state.set_value(next, window, cx);
+                });
+                cx.notify();
+            }
+            InspectorAction::Refresh => {
+                let id = self.active_tab_id.clone();
+                self.refresh_tab_workspace(id, cx);
+            }
+            InspectorAction::ToggleDiffFile(path) => {
+                let tab = self.active_tab_mut();
+                if !tab.collapsed_diff_files.remove(&path) {
+                    tab.collapsed_diff_files.insert(path);
+                }
+                cx.notify();
+            }
+            InspectorAction::ToggleAllDiffs => {
+                let tab = self.active_tab_mut();
+                let all_paths: Vec<String> = tab
+                    .git_changes
+                    .files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+                if tab.collapsed_diff_files.len() < all_paths.len() {
+                    tab.collapsed_diff_files.extend(all_paths);
+                } else {
+                    tab.collapsed_diff_files.clear();
+                }
+                cx.notify();
+            }
+            InspectorAction::ToggleFileDir(dir) => {
+                let tab = self.active_tab_mut();
+                if !tab.collapsed_file_dirs.remove(&dir) {
+                    tab.collapsed_file_dirs.insert(dir);
+                }
+                cx.notify();
+            }
+            InspectorAction::ClearFilesSearch => {
+                self.files_search_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_extension_dialog_action(
+        &mut self,
+        action: ExtensionDialogAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resp = match action {
+            ExtensionDialogAction::SelectOption { id, value } => {
+                ExtensionUiResponse::value(id, value)
+            }
+            ExtensionDialogAction::ConfirmResult { id, confirmed } => {
+                ExtensionUiResponse::confirm(id, confirmed)
+            }
+            ExtensionDialogAction::SubmitInput { id } => {
+                let val = self.extension_input.read(cx).value().to_string();
+                self.extension_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                ExtensionUiResponse::value(id, val)
+            }
+            ExtensionDialogAction::Cancel { id } => ExtensionUiResponse::cancel(id),
+        };
+
+        let tab = self.active_tab_mut();
+        tab.active_extension_dialog = None;
+        if let Some(client) = tab.client.clone() {
+            self.tokio_rt.spawn(async move {
+                let _ = client.send_extension_ui_response(resp).await;
+            });
+        }
+        cx.notify();
+    }
+
+    fn submit_prompt(&mut self, trimmed: String, is_steer: bool, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let tab = self.active_tab_mut();
+        tab.messages.push(ChatItem::User {
+            id: Uuid::new_v4().to_string(),
+            text: trimmed.clone(),
+            timestamp: None,
+        });
+
+        if let Some(client) = tab.client.clone() {
+            rt.spawn(async move {
+                let res = if is_steer {
+                    client.steer(trimmed, None).await.map(|_| ())
+                } else {
+                    client.prompt(trimmed, None, None).await.map(|_| ())
+                };
+                if let Err(e) = res {
+                    warn!(error = %e, "failed to send prompt/steer");
+                }
+            });
+        } else {
+            tab.messages.push(ChatItem::SystemNotice {
+                id: Uuid::new_v4().to_string(),
+                text: "pi RPC 客户端尚未连接，请确认已安装 `pi` CLI。".to_string(),
+                is_error: true,
+            });
+        }
+        self.chat_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let text = msg.into();
+        self.status_toast = Some((text.clone(), is_error));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2400))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .status_toast
+                    .as_ref()
+                    .map(|(m, _)| m == &text)
+                    .unwrap_or(false)
+                {
+                    app.status_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette_open = true;
+        self.settings_modal_open = false;
+        self.model_picker_open = false;
+        self.thinking_picker_open = false;
+        self.command_palette_selected_index = 0;
+        self.command_palette_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn handle_composer_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer_text = self.composer_input.read(cx).value().to_string();
+        if composer_text.starts_with('/') {
+            let prefix = composer_text[1..].to_lowercase();
+            let matches: Vec<String> = self
+                .active_tab()
+                .slash_commands
+                .iter()
+                .filter(|c| prefix.is_empty() || c.name.to_lowercase().contains(&prefix))
+                .map(|c| c.name.clone())
+                .collect();
+            if !matches.is_empty() {
+                let idx = self.composer_suggestion_index.min(matches.len() - 1);
+                let cmd = matches[idx].clone();
+                self.composer_input.update(cx, |state, cx| {
+                    state.set_value(format!("/{cmd} "), window, cx);
+                });
+                cx.notify();
+                return;
+            }
+        } else if let Some(at_idx) = composer_text.rfind('@') {
+            let needle = composer_text[at_idx + 1..].to_lowercase();
+            let matches: Vec<String> = self
+                .active_tab()
+                .workspace_files
+                .iter()
+                .filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle))
+                .take(8)
+                .cloned()
+                .collect();
+            if !matches.is_empty() {
+                let idx = self.composer_suggestion_index.min(matches.len() - 1);
+                let path = matches[idx].clone();
+                let updated = format!("{}@{} ", &composer_text[..at_idx], path);
+                self.composer_input.update(cx, |state, cx| {
+                    state.set_value(updated, window, cx);
+                });
+                cx.notify();
+                return;
+            }
+        }
+
+        let trimmed = composer_text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.composer_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        let is_steer = self.active_tab().is_streaming;
+        self.submit_prompt(trimmed, is_steer, cx);
+    }
+
+    fn handle_command_palette_action(
+        &mut self,
+        action: CommandPaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette_open = false;
+        match action {
+            CommandPaletteAction::Close => {}
+            CommandPaletteAction::NewSession => {
+                let cwd = self.active_tab().cwd.clone();
+                let tab = TabSession::new(
+                    cwd,
+                    "新建会话",
+                    None,
+                    &self.default_model_label,
+                    self.default_thinking,
+                );
+                let id = tab.id.clone();
+                self.tabs.push(tab);
+                self.active_tab_id = id.clone();
+                self.connect_tab_rpc(id.clone(), cx);
+                self.refresh_tab_workspace(id, cx);
+            }
+            CommandPaletteAction::OpenSession(path_str) => {
+                let path_buf = PathBuf::from(&path_str);
+                if let Some(existing) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.session_path.as_ref() == Some(&path_buf))
+                {
+                    self.active_tab_id = existing.id.clone();
+                } else if let Some(info) = store::parse_session_file(&path_buf) {
+                    let title = info.display_title().to_string();
+                    let mut tab = TabSession::new(
+                        PathBuf::from(info.cwd),
+                        title,
+                        Some(path_buf.clone()),
+                        &self.default_model_label,
+                        self.default_thinking,
+                    );
+                    tab.messages = load_session_preview_messages(&path_buf);
+                    let id = tab.id.clone();
+                    self.tabs.push(tab);
+                    self.active_tab_id = id.clone();
+                    self.connect_tab_rpc(id.clone(), cx);
+                    self.refresh_tab_workspace(id, cx);
+                }
+            }
+            CommandPaletteAction::ToggleTheme => {
+                let next_dark = !is_dark_mode(cx);
+                apply_theme_mode(next_dark, cx);
+            }
+            CommandPaletteAction::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+            }
+            CommandPaletteAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            CommandPaletteAction::OpenSettings => {
+                self.reload_pi_config(window, cx);
+                self.settings_modal_open = true;
+            }
+            CommandPaletteAction::OpenSettingsTab(tab) => {
+                self.settings_active_tab = match tab {
+                    CommandSettingsTab::Appearance => SettingsTab::Appearance,
+                    CommandSettingsTab::ModelsProviders => SettingsTab::ModelsProviders,
+                    CommandSettingsTab::ExtensionsMcp => SettingsTab::ExtensionsMcp,
+                    CommandSettingsTab::RuntimeProxy => SettingsTab::RuntimeProxy,
+                };
+                self.reload_pi_config(window, cx);
+                self.settings_modal_open = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_model_picker_action(
+        &mut self,
+        action: ModelPickerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ModelPickerAction::Close => {
+                self.model_picker_open = false;
+            }
+            ModelPickerAction::SelectModel { provider, model_id } => {
+                self.model_picker_open = false;
+                let label = format!("{provider}/{model_id}");
+                let rt = self.tokio_rt.clone();
+                let tab = self.active_tab_mut();
+                tab.model_label = label;
+                if let Some(client) = tab.client.clone() {
+                    rt.spawn(async move {
+                        let _ = client.set_model(provider, model_id).await;
+                    });
+                }
+            }
+            ModelPickerAction::OpenThirdPartySetup => {
+                self.model_picker_open = false;
+                self.settings_active_tab = SettingsTab::ModelsProviders;
+                self.reload_pi_config(window, cx);
+                self.settings_modal_open = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_thinking_picker_action(
+        &mut self,
+        action: ThinkingPickerAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ThinkingPickerAction::Close => {
+                self.thinking_picker_open = false;
+            }
+            ThinkingPickerAction::SelectLevel(level) => {
+                self.thinking_picker_open = false;
+                let rt = self.tokio_rt.clone();
+                let tab = self.active_tab_mut();
+                tab.thinking_level = level;
+                if let Some(client) = tab.client.clone() {
+                    rt.spawn(async move {
+                        let _ = client.set_thinking_level(level).await;
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_settings_modal_action(
+        &mut self,
+        action: SettingsModalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SettingsModalAction::Close => {
+                self.settings_modal_open = false;
+            }
+            SettingsModalAction::SelectTab(tab) => {
+                self.settings_active_tab = tab;
+            }
+            SettingsModalAction::SetDarkMode(dark) => {
+                apply_theme_mode(dark, cx);
+            }
+            SettingsModalAction::SetFontScale(scale) => {
+                self.ui_font_scale = scale;
+                let rem_px = match scale {
+                    UiFontScale::Compact => 14.0,
+                    UiFontScale::Default => 16.0,
+                    UiFontScale::Comfortable => 18.0,
+                };
+                window.set_rem_size(px(rem_px));
+                Theme::global_mut(cx).font_size = px(rem_px);
+                self.show_toast(format!("界面字号密度：{}", scale.label()), false, cx);
+                return;
+            }
+            SettingsModalAction::CycleDefaultModel => {
+                let mut candidates: Vec<(String, String)> = Vec::new();
+                for cp in &self.custom_providers {
+                    for mid in cp
+                        .model_ids
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        candidates.push((cp.name.clone(), mid.to_string()));
+                    }
+                }
+                if candidates.is_empty() {
+                    self.show_toast("暂无已配置模型（请先在 models.json 添加自定义服务商）", true, cx);
+                    return;
+                }
+                let next_idx = candidates
+                    .iter()
+                    .position(|(p, id)| format!("{p}/{id}") == self.default_model_label)
+                    .map(|i| (i + 1) % candidates.len())
+                    .unwrap_or(0);
+                let (provider, model_id) = candidates[next_idx].clone();
+                let patch = PiSettingsPatch {
+                    default_provider: Some(Some(provider.clone())),
+                    default_model: Some(Some(model_id.clone())),
+                    ..Default::default()
+                };
+                match pi_config::save_pi_settings_patch(&patch) {
+                    Ok(_) => {
+                        self.default_model_label = format!("{provider}/{model_id}");
+                        self.show_toast(
+                            format!("已保存默认模型：{}", self.default_model_label),
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("保存默认模型失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::CycleDefaultThinking => {
+                let next = next_thinking_level(self.default_thinking);
+                let patch = PiSettingsPatch {
+                    default_thinking_level: Some(Some(next.as_str().to_string())),
+                    ..Default::default()
+                };
+                match pi_config::save_pi_settings_patch(&patch) {
+                    Ok(_) => {
+                        self.default_thinking = next;
+                        self.show_toast(
+                            format!("已保存默认思考深度：{}", next.as_str()),
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("保存思考深度失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::EditCustomProvider(id) => {
+                if let Some(p) = self.custom_providers.iter().find(|p| p.id == id).cloned() {
+                    self.custom_editing_id = Some(p.id);
+                    self.custom_protocol = p.protocol;
+                    self.custom_reasoning = p.reasoning;
+                    self.custom_test_status = None;
+                    self.custom_name_input
+                        .update(cx, |s, cx| s.set_value(p.name, window, cx));
+                    self.custom_base_url_input
+                        .update(cx, |s, cx| s.set_value(p.base_url, window, cx));
+                    self.custom_api_key_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    self.custom_model_ids_input
+                        .update(cx, |s, cx| s.set_value(p.model_ids, window, cx));
+                    self.custom_context_window_input
+                        .update(cx, |s, cx| s.set_value(p.context_window, window, cx));
+                }
+            }
+            SettingsModalAction::DeleteCustomProvider(name) => {
+                match pi_config::delete_custom_provider(&name) {
+                    Ok(_) => {
+                        self.custom_providers = load_custom_provider_items();
+                        if self.custom_editing_id.as_deref() == Some(name.as_str()) {
+                            self.custom_editing_id = None;
+                        }
+                        self.show_toast(format!("已删除服务商 {name}"), false, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("删除服务商失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::SetCustomProtocol(proto) => {
+                self.custom_protocol = proto;
+            }
+            SettingsModalAction::ToggleCustomReasoning => {
+                self.custom_reasoning = !self.custom_reasoning;
+            }
+            SettingsModalAction::TestCustomProvider => {
+                let url = self
+                    .custom_base_url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    self.custom_test_status = Some((
+                        "Base URL 必须以 http:// 或 https:// 开头".to_string(),
+                        false,
+                    ));
+                    cx.notify();
+                    return;
+                }
+                self.custom_test_status = Some(("正在测试 TCP 连通性...".to_string(), true));
+                cx.notify();
+
+                let rt = self.tokio_rt.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = pi_config::test_endpoint_reachability(&url).await;
+                    let _ = tx.send(res);
+                });
+
+                cx.spawn(async move |this, cx| {
+                    if let Ok(result) = rx.await {
+                        let _ = this.update(cx, |app, cx| {
+                            app.custom_test_status = match result {
+                                Ok(ms) => Some((format!("连接成功 · {ms} ms"), true)),
+                                Err(err) => Some((format!("连接失败 · {err}"), false)),
+                            };
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+            SettingsModalAction::SaveCustomProvider => {
+                let name = self.custom_name_input.read(cx).value().trim().to_string();
+                let base_url = self
+                    .custom_base_url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let api_key_raw = self
+                    .custom_api_key_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let model_ids = self
+                    .custom_model_ids_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let context_window_str = self
+                    .custom_context_window_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+
+                if name.is_empty() || base_url.is_empty() || model_ids.is_empty() {
+                    self.custom_test_status = Some((
+                        "服务商名称、Base URL 与模型 ID 不能为空".to_string(),
+                        false,
+                    ));
+                    cx.notify();
+                    return;
+                }
+
+                let ctx_num = context_window_str.parse::<u64>().ok().or(Some(128000));
+                let models: Vec<CustomModelConfig> = model_ids
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|mid| CustomModelConfig {
+                        id: mid.to_string(),
+                        name: Some(mid.to_string()),
+                        reasoning: self.custom_reasoning,
+                        context_window: ctx_num,
+                    })
+                    .collect();
+
+                if models.is_empty() {
+                    self.custom_test_status =
+                        Some(("请至少填写一个有效的模型 ID".to_string(), false));
+                    cx.notify();
+                    return;
+                }
+
+                let prev_edit = self.custom_editing_id.clone();
+                let cfg = CustomProviderConfig {
+                    name: name.clone(),
+                    base_url: Some(base_url),
+                    has_api_key: !api_key_raw.is_empty(),
+                    api_key: if api_key_raw.is_empty() {
+                        None
+                    } else {
+                        Some(api_key_raw)
+                    },
+                    api: Some(self.custom_protocol.api_str().to_string()),
+                    models,
+                };
+
+                match pi_config::upsert_custom_provider(&cfg) {
+                    Ok(()) => {
+                        if let Some(old_name) = prev_edit {
+                            if old_name != name {
+                                let _ = pi_config::delete_custom_provider(&old_name);
+                            }
+                        }
+                        self.custom_editing_id = None;
+                        self.custom_providers = load_custom_provider_items();
+                        self.custom_test_status =
+                            Some(("已保存到 models.json".to_string(), true));
+                        self.custom_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.custom_base_url_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.custom_api_key_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.custom_model_ids_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.show_toast(format!("已保存服务商 {name}"), false, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        self.custom_test_status = Some((format!("保存失败：{err}"), false));
+                    }
+                }
+            }
+            SettingsModalAction::ResetCustomProviderForm => {
+                self.custom_editing_id = None;
+                self.custom_test_status = None;
+                self.custom_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.custom_base_url_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.custom_api_key_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.custom_model_ids_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.custom_context_window_input
+                    .update(cx, |s, cx| s.set_value("128000", window, cx));
+            }
+            SettingsModalAction::ToggleExtensionMcp(id) => {
+                if let Some(mcp_name) = id.strip_prefix("mcp:") {
+                    let next_enabled = self
+                        .extensions_mcp
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(|e| !e.enabled)
+                        .unwrap_or(true);
+                    match pi_config::toggle_mcp_server(mcp_name, next_enabled) {
+                        Ok(_) => {
+                            let cwd = self.active_tab().cwd.clone();
+                            self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                            self.show_toast(
+                                format!(
+                                    "MCP 服务 {} 已{}",
+                                    mcp_name,
+                                    if next_enabled { "启用" } else { "禁用" }
+                                ),
+                                false,
+                                cx,
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("切换 MCP 状态失败：{err}"), true, cx);
+                            return;
+                        }
+                    }
+                }
+            }
+            SettingsModalAction::AddMcpServer => {
+                let name = self.mcp_name_input.read(cx).value().trim().to_string();
+                let endpoint = self
+                    .mcp_endpoint_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if name.is_empty() || endpoint.is_empty() {
+                    self.show_toast("请填写 MCP 名称与命令/URL", true, cx);
+                    return;
+                }
+                let entry = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                    McpServerEntry {
+                        name: name.clone(),
+                        command: None,
+                        args: Vec::new(),
+                        url: Some(endpoint),
+                        description: None,
+                        enabled: true,
+                    }
+                } else {
+                    let mut parts = endpoint.split_whitespace();
+                    let cmd = parts.next().map(|s| s.to_string());
+                    let args = parts.map(|s| s.to_string()).collect();
+                    McpServerEntry {
+                        name: name.clone(),
+                        command: cmd,
+                        args,
+                        url: None,
+                        description: None,
+                        enabled: true,
+                    }
+                };
+                match pi_config::upsert_mcp_server(&entry) {
+                    Ok(()) => {
+                        let cwd = self.active_tab().cwd.clone();
+                        self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                        self.mcp_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.mcp_endpoint_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.show_toast(format!("已添加 MCP 服务 {name} 到 mcp.json"), false, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("添加 MCP 服务失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::DeleteMcpServer(name) => {
+                match pi_config::delete_mcp_server(&name) {
+                    Ok(_) => {
+                        let cwd = self.active_tab().cwd.clone();
+                        self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                        self.show_toast(format!("已删除 MCP 服务 {name}"), false, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("删除 MCP 服务失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::ToggleProxyEnabled => {
+                self.proxy_enabled = !self.proxy_enabled;
+                if !self.proxy_enabled {
+                    let patch = PiSettingsPatch {
+                        http_proxy: Some(None),
+                        ..Default::default()
+                    };
+                    match pi_config::save_pi_settings_patch(&patch) {
+                        Ok(_) => {
+                            self.show_toast("已关闭 HTTP 代理并写入 settings.json", false, cx);
+                            return;
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("保存代理配置失败：{err}"), true, cx);
+                            return;
+                        }
+                    }
+                } else {
+                    let url = self.proxy_url_input.read(cx).value().trim().to_string();
+                    if !url.is_empty() {
+                        let patch = PiSettingsPatch {
+                            http_proxy: Some(Some(url)),
+                            ..Default::default()
+                        };
+                        let _ = pi_config::save_pi_settings_patch(&patch);
+                    }
+                }
+            }
+            SettingsModalAction::SaveProxySettings => {
+                let url = self.proxy_url_input.read(cx).value().trim().to_string();
+                let patch = PiSettingsPatch {
+                    http_proxy: Some(if url.is_empty() { None } else { Some(url.clone()) }),
+                    ..Default::default()
+                };
+                match pi_config::save_pi_settings_patch(&patch) {
+                    Ok(_) => {
+                        self.proxy_enabled = !url.is_empty();
+                        self.show_toast("已保存 HTTP 代理到 settings.json", false, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("保存代理失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::ReloadConfig => {
+                self.reload_pi_config(window, cx);
+                self.show_toast("已从磁盘重新加载 Pi 配置", false, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for PiDesktopApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = PiPalette::from_app(cx);
+        let active_tab = self.active_tab();
+        let active_session_path = active_tab
+            .session_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+
+        let tab_items: Vec<SessionTabItem> = self
+            .tabs
+            .iter()
+            .map(|t| SessionTabItem {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                is_active: t.id == self.active_tab_id,
+                is_streaming: t.is_streaming,
+            })
+            .collect();
+
+        let sidebar_groups: Vec<SidebarProjectGroup> = self
+            .project_groups
+            .iter()
+            .map(|g| SidebarProjectGroup {
+                key: project_group_key(g),
+                cwd: g.cwd.clone(),
+                name: g.project_name.clone(),
+                sessions: g
+                    .sessions
+                    .iter()
+                    .map(|s| {
+                        let path_str = s.path.to_string_lossy().to_string();
+                        let is_streaming = self.tabs.iter().any(|t| {
+                            t.is_streaming
+                                && t.session_path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy() == path_str.as_str())
+                                    .unwrap_or(false)
+                        });
+                        SidebarSessionItem {
+                            is_active: active_session_path.as_deref() == Some(path_str.as_str()),
+                            is_streaming,
+                            path: path_str,
+                            id: s.id.clone(),
+                            title: s.display_title().to_string(),
+                            updated_label: format_relative_ms(s.modified_ms),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let palette_sessions: Vec<CommandPaletteSession> = self
+            .project_groups
+            .iter()
+            .flat_map(|g| {
+                g.sessions.iter().map(move |s| CommandPaletteSession {
+                    id: s.path.to_string_lossy().to_string(),
+                    title: s.display_title().to_string(),
+                    subtitle: g.project_name.clone(),
+                })
+            })
+            .take(12)
+            .collect();
+
+        let search_query = self.sidebar_search_input.read(cx).value().to_string();
+        let files_search_query = self.files_search_input.read(cx).value().to_string();
+        let composer_text = self.composer_input.read(cx).value().to_string();
+
+        let slash_suggestions: Vec<SlashCommandSuggestion> = if composer_text.starts_with('/') {
+            let prefix = composer_text[1..].to_lowercase();
+            active_tab
+                .slash_commands
+                .iter()
+                .filter(|c| prefix.is_empty() || c.name.to_lowercase().contains(&prefix))
+                .map(|c| SlashCommandSuggestion {
+                    name: c.name.clone(),
+                    description: c.description.clone(),
+                    source: format!("{:?}", c.source).to_lowercase(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let file_suggestions: Vec<FileRefSuggestion> = if let Some(at_idx) = composer_text.rfind('@')
+        {
+            let needle = composer_text[at_idx + 1..].to_lowercase();
+            active_tab
+                .workspace_files
+                .iter()
+                .filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle))
+                .take(8)
+                .map(|f| FileRefSuggestion { path: f.clone() })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let workspace_name = active_tab.workspace_name();
+        let git_branch = active_tab.git_changes.branch.clone();
+        let changes_count = active_tab.git_changes.files.len();
+        let rpc_connected = active_tab.client.is_some();
+        let model_label = active_tab.model_label.clone();
+        let thinking_level_str = active_tab.thinking_level.as_str().to_string();
+        let context_usage_label = active_tab.context_usage_label.clone();
+        let is_streaming = active_tab.is_streaming;
+        let messages = active_tab.messages.clone();
+        let git_changes = active_tab.git_changes.clone();
+        let selected_diff_file = active_tab.selected_diff_file.clone();
+        let collapsed_diff_files = active_tab.collapsed_diff_files.clone();
+        let collapsed_file_dirs = active_tab.collapsed_file_dirs.clone();
+        let workspace_files = active_tab.workspace_files.clone();
+        let active_dialog = active_tab.active_extension_dialog.clone();
+        let is_dark = is_dark_mode(cx);
+        let palette_query = self.command_palette_input.read(cx).value().to_string();
+        let model_picker_query = self.model_picker_search_input.read(cx).value().to_string();
+        let (active_provider, active_model_id) = split_model_label(&model_label);
+        let active_thinking_level = active_tab.thinking_level;
+        let slash_count = slash_suggestions.len();
+        let file_count = file_suggestions.len();
+        let runtime_status = if rpc_connected {
+            "已连接 (pi --mode rpc)"
+        } else {
+            "未连接（请检查 pi CLI）"
+        };
+
+        let is_resizing_sidebar = matches!(self.dragging_resize, Some(ResizeTarget::Sidebar { .. }));
+        let is_resizing_inspector = matches!(self.dragging_resize, Some(ResizeTarget::Inspector { .. }));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(palette.app_bg)
+            .text_color(palette.text_primary)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some(target) = this.dragging_resize {
+                    let x = f32::from(event.position.x);
+                    match target {
+                        ResizeTarget::Sidebar {
+                            start_x,
+                            start_width,
+                        } => {
+                            this.sidebar_width = (start_width + (x - start_x)).clamp(180.0, 440.0);
+                            cx.notify();
+                        }
+                        ResizeTarget::Inspector {
+                            start_x,
+                            start_width,
+                        } => {
+                            this.inspector_width =
+                                (start_width + (start_x - x)).clamp(260.0, 640.0);
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" {
+                    if this.command_palette_open {
+                        this.command_palette_open = false;
+                        cx.notify();
+                    } else if this.settings_modal_open {
+                        this.settings_modal_open = false;
+                        cx.notify();
+                    } else if this.model_picker_open {
+                        this.model_picker_open = false;
+                        cx.notify();
+                    } else if this.thinking_picker_open {
+                        this.thinking_picker_open = false;
+                        cx.notify();
+                    }
+                } else if this.command_palette_open {
+                    let pq = this.command_palette_input.read(cx).value().to_string();
+                    let psessions: Vec<CommandPaletteSession> = this
+                        .project_groups
+                        .iter()
+                        .flat_map(|g| {
+                            g.sessions.iter().map(move |s| CommandPaletteSession {
+                                id: s.path.to_string_lossy().to_string(),
+                                title: s.display_title().to_string(),
+                                subtitle: g.project_name.clone(),
+                            })
+                        })
+                        .take(12)
+                        .collect();
+                    let items = command_palette_filtered_items(
+                        &pq,
+                        is_dark_mode(cx),
+                        this.inspector_open,
+                        this.sidebar_open,
+                        &psessions,
+                    );
+                    if !items.is_empty() {
+                        match key {
+                            "down" => {
+                                this.command_palette_selected_index =
+                                    (this.command_palette_selected_index + 1) % items.len();
+                                cx.notify();
+                            }
+                            "up" => {
+                                this.command_palette_selected_index =
+                                    if this.command_palette_selected_index == 0 {
+                                        items.len() - 1
+                                    } else {
+                                        this.command_palette_selected_index - 1
+                                    };
+                                cx.notify();
+                            }
+                            "enter" => {
+                                let idx = this.command_palette_selected_index.min(items.len() - 1);
+                                let act = items[idx].clone();
+                                this.handle_command_palette_action(act, window, cx);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !this.settings_modal_open
+                    && !this.model_picker_open
+                    && !this.thinking_picker_open
+                {
+                    let total = if slash_count > 0 {
+                        slash_count
+                    } else {
+                        file_count
+                    };
+                    if total > 0 {
+                        match key {
+                            "down" => {
+                                this.composer_suggestion_index =
+                                    (this.composer_suggestion_index + 1) % total;
+                                cx.notify();
+                            }
+                            "up" => {
+                                this.composer_suggestion_index =
+                                    if this.composer_suggestion_index == 0 {
+                                        total - 1
+                                    } else {
+                                        this.composer_suggestion_index - 1
+                                    };
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }))
+            // Top Titlebar
+            .child(render_titlebar(
+                TitlebarViewProps {
+                    tabs: &tab_items,
+                    workspace_name: &workspace_name,
+                    git_branch: git_branch.as_deref(),
+                    sidebar_open: self.sidebar_open,
+                    inspector_open: self.inspector_open,
+                    changes_count,
+                },
+                cx,
+                Self::handle_titlebar_action,
+            ))
+            // Main 3-Pane Body
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .when(self.sidebar_open, |this| {
+                        this.child(render_sidebar(
+                            SidebarViewProps {
+                                search_input: &self.sidebar_search_input,
+                                groups: &sidebar_groups,
+                                collapsed_projects: &self.collapsed_projects,
+                                search_query: &search_query,
+                                agent_dir_label: &self.agent_dir_label,
+                                rpc_connected,
+                                width: self.sidebar_width,
+                            },
+                            cx,
+                            Self::handle_sidebar_action,
+                        ))
+                        .child(
+                            div()
+                                .id("sidebar-resize-handle")
+                                .w(px(4.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .bg(if is_resizing_sidebar {
+                                    palette.accent
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .hover(|s| s.bg(palette.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                        this.dragging_resize = Some(ResizeTarget::Sidebar {
+                                            start_x: f32::from(event.position.x),
+                                            start_width: this.sidebar_width,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(render_chat_view(
+                                ChatViewProps {
+                                    items: &messages,
+                                    workspace_name: &workspace_name,
+                                    model_label: &model_label,
+                                    scroll_handle: &self.chat_scroll_handle,
+                                },
+                                cx,
+                                Self::handle_chat_action,
+                            ))
+                            .child(render_composer(
+                                ComposerViewProps {
+                                    input_state: &self.composer_input,
+                                    input_text: &composer_text,
+                                    is_streaming,
+                                    model_label: &model_label,
+                                    thinking_level: &thinking_level_str,
+                                    context_usage_label: &context_usage_label,
+                                    slash_suggestions: &slash_suggestions,
+                                    file_suggestions: &file_suggestions,
+                                    selected_suggestion_index: self.composer_suggestion_index,
+                                    model_picker_open: self.model_picker_open,
+                                    thinking_picker_open: self.thinking_picker_open,
+                                    changed_files_count: git_changes.files.len(),
+                                    changed_added: git_changes.total_added,
+                                    changed_removed: git_changes.total_removed,
+                                    inspector_open: self.inspector_open,
+                                    prism_phase: self.prism_phase,
+                                },
+                                cx,
+                                Self::handle_composer_action,
+                            )),
+                    )
+                    .when(self.inspector_open, |this| {
+                        this.child(
+                            div()
+                                .id("inspector-resize-handle")
+                                .w(px(4.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .bg(if is_resizing_inspector {
+                                    palette.accent
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .hover(|s| s.bg(palette.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                        this.dragging_resize = Some(ResizeTarget::Inspector {
+                                            start_x: f32::from(event.position.x),
+                                            start_width: this.inspector_width,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(render_inspector(
+                            InspectorViewProps {
+                                active_tab: self.inspector_tab,
+                                git_changes: &git_changes,
+                                selected_diff_file: selected_diff_file.as_deref(),
+                                collapsed_diff_files: &collapsed_diff_files,
+                                workspace_files: &workspace_files,
+                                files_search_input: &self.files_search_input,
+                                files_search_query: &files_search_query,
+                                collapsed_file_dirs: &collapsed_file_dirs,
+                                width: self.inspector_width,
+                            },
+                            cx,
+                            Self::handle_inspector_action,
+                        ))
+                    }),
+            )
+            // Floating Toast Pill (top-right, auto-dismissed)
+            .when_some(self.status_toast.as_ref(), |this, (msg, is_err)| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(52.0))
+                        .right(px(16.0))
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.0))
+                        .bg(palette.panel_bg)
+                        .border_1()
+                        .border_color(if *is_err {
+                            palette.danger
+                        } else {
+                            palette.border
+                        })
+                        .shadow_md()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if *is_err {
+                            palette.danger
+                        } else {
+                            palette.text_primary
+                        })
+                        .child(msg.clone()),
+                )
+            })
+            // Model Picker Popover (configured models.json providers only)
+            .when(self.model_picker_open, |this| {
+                let mut picker_models: Vec<ModelPickerItem> = Vec::new();
+                for cp in &self.custom_providers {
+                    let ctx_win = cp.context_window.trim().parse::<u64>().ok();
+                    for mid in cp.model_ids.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        picker_models.push(ModelPickerItem {
+                            id: mid.to_string(),
+                            name: mid.to_string(),
+                            provider: cp.name.clone(),
+                            context_window: ctx_win,
+                            supports_thinking: cp.reasoning,
+                        });
+                    }
+                }
+                this.child(render_model_picker_popover(
+                    ModelPickerProps {
+                        search_input: &self.model_picker_search_input,
+                        query: &model_picker_query,
+                        models: &picker_models,
+                        active_provider: &active_provider,
+                        active_model_id: &active_model_id,
+                    },
+                    cx,
+                    Self::handle_model_picker_action,
+                ))
+            })
+            // Thinking Level Picker Popover
+            .when(self.thinking_picker_open, |this| {
+                this.child(render_thinking_picker_popover(
+                    ThinkingPickerProps {
+                        active_level: active_thinking_level,
+                    },
+                    cx,
+                    Self::handle_thinking_picker_action,
+                ))
+            })
+            // Extension UI Modal Overlay
+            .when_some(active_dialog.as_ref(), |this, dialog| {
+                this.child(render_extension_dialog(
+                    dialog,
+                    &self.extension_input,
+                    cx,
+                    Self::handle_extension_dialog_action,
+                ))
+            })
+            // Command Palette Overlay (Ctrl+K / ⌘K)
+            .when(self.command_palette_open, |this| {
+                this.child(render_command_palette(
+                    CommandPaletteProps {
+                        search_input: &self.command_palette_input,
+                        query: &palette_query,
+                        is_dark,
+                        inspector_open: self.inspector_open,
+                        sidebar_open: self.sidebar_open,
+                        selected_index: self.command_palette_selected_index,
+                        sessions: &palette_sessions,
+                    },
+                    cx,
+                    Self::handle_command_palette_action,
+                ))
+            })
+            // Settings Modal Overlay
+            .when(self.settings_modal_open, |this| {
+                let default_thinking_str = self.default_thinking.as_str().to_string();
+                let test_status_ref = self
+                    .custom_test_status
+                    .as_ref()
+                    .map(|(s, ok)| (s.as_str(), *ok));
+                let default_model_display = if self.default_model_label.is_empty() {
+                    "未配置"
+                } else {
+                    self.default_model_label.as_str()
+                };
+                this.child(render_settings_modal(
+                    SettingsModalProps {
+                        active_tab: self.settings_active_tab,
+                        is_dark,
+                        font_scale: self.ui_font_scale,
+                        default_model: default_model_display,
+                        default_thinking: &default_thinking_str,
+                        custom_providers: &self.custom_providers,
+                        custom_form: CustomProviderFormProps {
+                            editing_id: self.custom_editing_id.as_deref(),
+                            name_input: &self.custom_name_input,
+                            base_url_input: &self.custom_base_url_input,
+                            api_key_input: &self.custom_api_key_input,
+                            model_ids_input: &self.custom_model_ids_input,
+                            context_window_input: &self.custom_context_window_input,
+                            protocol: self.custom_protocol,
+                            reasoning: self.custom_reasoning,
+                            test_status: test_status_ref,
+                        },
+                        extensions_mcp: &self.extensions_mcp,
+                        mcp_form: McpServerFormProps {
+                            name_input: &self.mcp_name_input,
+                            endpoint_input: &self.mcp_endpoint_input,
+                        },
+                        proxy_enabled: self.proxy_enabled,
+                        proxy_url_input: &self.proxy_url_input,
+                        agent_dir: &self.agent_dir_label,
+                        runtime_status,
+                        runtime_ok: rpc_connected,
+                    },
+                    cx,
+                    Self::handle_settings_modal_action,
+                ))
+            })
+    }
+}
+
+fn format_settings_default_model(settings: &pi_config::PiSettings) -> String {
+    match (&settings.default_provider, &settings.default_model) {
+        (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => format!("{p}/{m}"),
+        (None, Some(m)) if !m.is_empty() => m.clone(),
+        _ => String::new(),
+    }
+}
+
+fn parse_thinking_level(raw: Option<&str>) -> ThinkingLevel {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") => ThinkingLevel::Off,
+        Some("minimal") => ThinkingLevel::Minimal,
+        Some("low") => ThinkingLevel::Low,
+        Some("medium") => ThinkingLevel::Medium,
+        Some("high") => ThinkingLevel::High,
+        Some("xhigh") => ThinkingLevel::Xhigh,
+        Some("max") => ThinkingLevel::Max,
+        _ => ThinkingLevel::Medium,
+    }
+}
+
+fn format_auth_status(status: Option<&pi_config::AuthStatus>) -> (String, bool) {
+    match status {
+        Some(s) if s.has_key => {
+            let label = if s.auth_type == "oauth" {
+                "OAuth 已登录".to_string()
+            } else {
+                format!("已配置 ({})", s.auth_type)
+            };
+            (label, true)
+        }
+        _ => ("未配置".to_string(), false),
+    }
+}
+
+fn load_custom_provider_items() -> Vec<CustomProviderItem> {
+    pi_config::load_custom_providers()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|cp| {
+            let model_ids = cp
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ctx = cp
+                .models
+                .iter()
+                .find_map(|m| m.context_window)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "128000".to_string());
+            let reasoning = cp.models.iter().any(|m| m.reasoning);
+            CustomProviderItem {
+                id: cp.name.clone(),
+                name: cp.name,
+                base_url: cp.base_url.unwrap_or_default(),
+                has_api_key: cp.has_api_key,
+                model_ids,
+                context_window: ctx,
+                protocol: ProviderProtocol::from_api_str(cp.api.as_deref()),
+                reasoning,
+            }
+        })
+        .collect()
+}
+
+fn load_extensions_and_mcp_items(cwd: &Path) -> Vec<ExtensionMcpItem> {
+    let mut items = Vec::new();
+
+    for mcp in pi_config::load_mcp_servers().unwrap_or_default() {
+        let desc = if let Some(d) = mcp.description.filter(|s| !s.trim().is_empty()) {
+            d
+        } else if let Some(url) = mcp.url {
+            url
+        } else if let Some(cmd) = mcp.command {
+            if mcp.args.is_empty() {
+                cmd
+            } else {
+                format!("{} {}", cmd, mcp.args.join(" "))
+            }
+        } else {
+            "MCP 服务".to_string()
+        };
+        items.push(ExtensionMcpItem {
+            id: format!("mcp:{}", mcp.name),
+            name: mcp.name,
+            kind: ExtensionMcpKind::McpServer,
+            scope_label: Some("mcp.json".to_string()),
+            description: desc,
+            enabled: mcp.enabled,
+            can_toggle: true,
+            can_delete: true,
+        });
+    }
+
+    for res in pi_config::discover_extensions_and_skills(cwd) {
+        let kind = match res.kind {
+            DiscoveredResourceKind::Extension => ExtensionMcpKind::Extension,
+            DiscoveredResourceKind::Skill => ExtensionMcpKind::Skill,
+            DiscoveredResourceKind::Agent => ExtensionMcpKind::Agent,
+            DiscoveredResourceKind::NpmPackage => ExtensionMcpKind::NpmPackage,
+        };
+        let scope_label = match res.scope {
+            ResourceScope::Global => Some("全局".to_string()),
+            ResourceScope::Project => Some("项目".to_string()),
+        };
+        let description = res
+            .description
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| res.path.to_string_lossy().to_string());
+        items.push(ExtensionMcpItem {
+            id: format!("res:{}", res.path.to_string_lossy()),
+            name: res.name,
+            kind,
+            scope_label,
+            description,
+            enabled: res.enabled,
+            can_toggle: false,
+            can_delete: false,
+        });
+    }
+
+    items
+}
+
+fn project_group_key(g: &ProjectGroup) -> String {
+    if !g.encoded_dir.is_empty() {
+        g.encoded_dir.clone()
+    } else if !g.cwd.is_empty() {
+        g.cwd.clone()
+    } else {
+        g.project_name.clone()
+    }
+}
+
+fn split_model_label(label: &str) -> (String, String) {
+    if let Some((provider, model_id)) = label.split_once('/') {
+        (provider.to_string(), model_id.to_string())
+    } else {
+        (String::new(), label.to_string())
+    }
+}
+
+fn next_thinking_level(level: ThinkingLevel) -> ThinkingLevel {
+    match level {
+        ThinkingLevel::Off => ThinkingLevel::Minimal,
+        ThinkingLevel::Minimal => ThinkingLevel::Low,
+        ThinkingLevel::Low => ThinkingLevel::Medium,
+        ThinkingLevel::Medium => ThinkingLevel::High,
+        ThinkingLevel::High => ThinkingLevel::Xhigh,
+        ThinkingLevel::Xhigh => ThinkingLevel::Max,
+        ThinkingLevel::Max => ThinkingLevel::Off,
+    }
+}
+
+fn ensure_streaming_assistant(tab: &mut TabSession) {
+    let needs_new = !matches!(tab.messages.last(), Some(ChatItem::Assistant { .. }));
+    if needs_new {
+        let msg_id = Uuid::new_v4().to_string();
+        tab.streaming_msg_id = Some(msg_id.clone());
+        tab.messages.push(ChatItem::Assistant {
+            id: msg_id,
+            thinking: None,
+            tool_calls: Vec::new(),
+            text: String::new(),
+            is_streaming: true,
+        });
+    }
+}
+
+fn summarize_args(args: &serde_json::Value) -> String {
+    match args {
+        serde_json::Value::Object(map) => {
+            if let Some(path) = map.get("path").and_then(|v| v.as_str()) {
+                return path.to_string();
+            }
+            if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
+                return cmd.lines().next().unwrap_or(cmd).to_string();
+            }
+            if let Some(query) = map.get("query").and_then(|v| v.as_str()) {
+                return query.to_string();
+            }
+            serde_json::to_string(args).unwrap_or_default()
+        }
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn format_tool_result(val: &serde_json::Value) -> String {
+    if val.is_null() {
+        return String::new();
+    }
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
+        let texts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect();
+        if !texts.is_empty() {
+            return texts.join("\n");
+        }
+    }
+    serde_json::to_string_pretty(val).unwrap_or_default()
+}
+
+fn format_relative_ms(modified_ms: u64) -> String {
+    if modified_ms == 0 {
+        return "unknown".to_string();
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now_ms <= modified_ms {
+        return "just now".to_string();
+    }
+    let secs = (now_ms - modified_ms) / 1000;
+    if secs < 60 {
+        format!("{}秒前", secs)
+    } else if secs < 3600 {
+        format!("{}分钟前", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}小时前", secs / 3600)
+    } else {
+        format!("{}天前", secs / 86_400)
+    }
+}
+
+fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.')
+                || name_str == "node_modules"
+                || name_str == "target"
+                || name_str == "dist"
+            {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+                if out.len() >= limit {
+                    out.sort();
+                    return out;
+                }
+            }
+        }
+    }
+
+    out.sort();
+    out
+}
+
+fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
+    use std::io::{BufRead, BufReader};
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut items = Vec::new();
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let id = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let text = match msg.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|part| {
+                    if part.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        part.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+
+        if text.trim().is_empty() {
+            continue;
+        }
+
+        match role {
+            "user" => items.push(ChatItem::User {
+                id,
+                text,
+                timestamp: None,
+            }),
+            "assistant" => items.push(ChatItem::Assistant {
+                id,
+                thinking: None,
+                tool_calls: Vec::new(),
+                text,
+                is_streaming: false,
+            }),
+            _ => {}
+        }
+    }
+
+    if items.len() > 40 {
+        items.drain(..items.len() - 40);
+    }
+    items
+}

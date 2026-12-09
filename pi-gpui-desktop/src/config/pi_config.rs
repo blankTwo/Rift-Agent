@@ -1,0 +1,1783 @@
+use anyhow::{anyhow, Context, Result};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
+const DEFAULT_CONFIG_DIR: &str = ".pi";
+const DEFAULT_AGENT_SUBDIR: &str = "agent";
+
+const SETTINGS_FILE: &str = "settings.json";
+const AUTH_FILE: &str = "auth.json";
+const MODELS_FILE: &str = "models.json";
+const MCP_FILE: &str = "mcp.json";
+
+// ============================================================================
+// Agent Directory Resolution
+// ============================================================================
+
+/// Resolve the pi agent directory from `PI_CODING_AGENT_DIR` or `~/.pi/agent`.
+///
+/// Reads `PI_CODING_AGENT_DIR` on every call (never cached) to match `pi` CLI behavior.
+pub fn resolve_agent_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var(ENV_AGENT_DIR) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
+
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(DEFAULT_CONFIG_DIR)
+        .join(DEFAULT_AGENT_SUBDIR)
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+// ============================================================================
+// Public Data Types
+// ============================================================================
+
+/// Subset of `<agentDir>/settings.json` managed by the desktop settings UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PiSettings {
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_thinking_level: Option<String>,
+    pub http_proxy: Option<String>,
+}
+
+/// Partial update for `<agentDir>/settings.json`.
+///
+/// - `None`: leave field unchanged in `settings.json`.
+/// - `Some(None)`: remove the key from `settings.json`.
+/// - `Some(Some(value))`: set the key to `value` (empty/whitespace-only removes the key).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PiSettingsPatch {
+    pub default_provider: Option<Option<String>>,
+    pub default_model: Option<Option<String>>,
+    pub default_thinking_level: Option<Option<String>>,
+    pub http_proxy: Option<Option<String>>,
+}
+
+/// Non-secret credential status for one provider in `<agentDir>/auth.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthStatus {
+    pub provider: String,
+    pub has_key: bool,
+    pub auth_type: String,
+}
+
+/// One model definition inside a custom provider entry in `<agentDir>/models.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomModelConfig {
+    pub id: String,
+    pub name: Option<String>,
+    pub reasoning: bool,
+    pub context_window: Option<u64>,
+}
+
+/// One custom provider entry inside `<agentDir>/models.json`'s `providers` map.
+///
+/// `api_key` is intentionally omitted (`None`) when loaded from disk so literal
+/// secrets are never casually exposed; `has_api_key` reports whether one is stored.
+/// When upserting:
+/// - `api_key: None` preserves any existing `apiKey` stored in `models.json`.
+/// - `api_key: Some("")` removes `apiKey`.
+/// - `api_key: Some(non_empty)` sets `apiKey`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustomProviderConfig {
+    pub name: String,
+    pub base_url: Option<String>,
+    pub has_api_key: bool,
+    pub api_key: Option<String>,
+    pub api: Option<String>,
+    pub models: Vec<CustomModelConfig>,
+}
+
+impl fmt::Debug for CustomProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomProviderConfig")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("has_api_key", &self.has_api_key)
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("api", &self.api)
+            .field("models", &self.models)
+            .finish()
+    }
+}
+
+/// One MCP server entry from `<agentDir>/mcp.json`'s `mcpServers` map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerEntry {
+    pub name: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiscoveredResourceKind {
+    Extension,
+    Skill,
+    Agent,
+    NpmPackage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceScope {
+    Global,
+    Project,
+}
+
+/// A discovered extension, skill, agent, or npm package from `<agentDir>` or `<cwd>/.pi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredResource {
+    pub name: String,
+    pub kind: DiscoveredResourceKind,
+    pub scope: ResourceScope,
+    pub path: PathBuf,
+    pub description: Option<String>,
+    pub enabled: bool,
+}
+
+// ============================================================================
+// settings.json
+// ============================================================================
+
+/// Load settings from `<agentDir>/settings.json`. Returns defaults if the file does not exist.
+pub fn load_pi_settings() -> Result<PiSettings> {
+    load_pi_settings_in(&resolve_agent_dir())
+}
+
+/// Load settings from `<dir>/settings.json`.
+pub fn load_pi_settings_in(agent_dir: &Path) -> Result<PiSettings> {
+    let path = agent_dir.join(SETTINGS_FILE);
+    let obj = read_json_object_or_empty(&path, false)?;
+    Ok(extract_pi_settings(&obj))
+}
+
+/// Patch `<agentDir>/settings.json`, preserving all unknown JSON fields.
+pub fn save_pi_settings_patch(patch: &PiSettingsPatch) -> Result<PiSettings> {
+    save_pi_settings_patch_in(&resolve_agent_dir(), patch)
+}
+
+/// Patch `<dir>/settings.json`, preserving all unknown JSON fields.
+pub fn save_pi_settings_patch_in(agent_dir: &Path, patch: &PiSettingsPatch) -> Result<PiSettings> {
+    let path = agent_dir.join(SETTINGS_FILE);
+    let mut obj = read_json_object_or_empty(&path, false)?;
+
+    apply_optional_string_patch(&mut obj, "defaultProvider", &patch.default_provider);
+    apply_optional_string_patch(&mut obj, "defaultModel", &patch.default_model);
+    apply_optional_string_patch(&mut obj, "defaultThinkingLevel", &patch.default_thinking_level);
+    apply_optional_string_patch(&mut obj, "httpProxy", &patch.http_proxy);
+
+    write_json_object_atomic(&path, &obj, false)?;
+    Ok(extract_pi_settings(&obj))
+}
+
+fn extract_pi_settings(obj: &Map<String, Value>) -> PiSettings {
+    PiSettings {
+        default_provider: read_non_empty_str(obj, "defaultProvider"),
+        default_model: read_non_empty_str(obj, "defaultModel"),
+        default_thinking_level: read_non_empty_str(obj, "defaultThinkingLevel"),
+        http_proxy: read_non_empty_str(obj, "httpProxy"),
+    }
+}
+
+fn apply_optional_string_patch(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    patch: &Option<Option<String>>,
+) {
+    if let Some(opt_val) = patch {
+        match opt_val.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => {
+                obj.insert(key.to_string(), Value::String(v.to_string()));
+            }
+            _ => {
+                obj.remove(key);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// auth.json (NEVER logs or exposes secrets)
+// ============================================================================
+
+/// Load masked credential statuses from `<agentDir>/auth.json`.
+///
+/// Never returns or logs secret values.
+pub fn load_auth_statuses() -> Result<BTreeMap<String, AuthStatus>> {
+    load_auth_statuses_in(&resolve_agent_dir())
+}
+
+/// Load masked credential statuses from `<dir>/auth.json`.
+pub fn load_auth_statuses_in(agent_dir: &Path) -> Result<BTreeMap<String, AuthStatus>> {
+    let path = agent_dir.join(AUTH_FILE);
+    let obj = read_json_object_or_empty(&path, false)?;
+    let mut statuses = BTreeMap::new();
+
+    for (provider, entry) in &obj {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let auth_type = entry_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+
+        let has_key = match auth_type.as_str() {
+            "api_key" => entry_obj
+                .get("key")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+            "oauth" => {
+                let has_access = entry_obj
+                    .get("access")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_refresh = entry_obj
+                    .get("refresh")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                has_access || has_refresh
+            }
+            _ => false,
+        };
+
+        statuses.insert(
+            provider.clone(),
+            AuthStatus {
+                provider: provider.clone(),
+                has_key,
+                auth_type,
+            },
+        );
+    }
+
+    Ok(statuses)
+}
+
+/// Save (or clear if empty) an API key for `provider` in `<agentDir>/auth.json`.
+///
+/// Preserves all other provider entries (including OAuth credentials) and any
+/// extra fields on an existing `api_key` entry (such as `env`). Never logs the key.
+pub fn save_provider_api_key(provider: &str, api_key: &str) -> Result<()> {
+    save_provider_api_key_in(&resolve_agent_dir(), provider, api_key)
+}
+
+/// Save (or clear if empty) an API key for `provider` in `<dir>/auth.json`.
+pub fn save_provider_api_key_in(agent_dir: &Path, provider: &str, api_key: &str) -> Result<()> {
+    let provider_id = provider.trim();
+    if provider_id.is_empty() {
+        return Err(anyhow!("Provider name cannot be empty"));
+    }
+
+    let path = agent_dir.join(AUTH_FILE);
+    let mut obj = read_json_object_or_empty(&path, false)?;
+    let trimmed_key = api_key.trim();
+
+    if trimmed_key.is_empty() {
+        // Only remove if it's an api_key entry or missing type; do not silently wipe an OAuth entry.
+        let should_remove = obj
+            .get(provider_id)
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            .map(|t| t != "oauth")
+            .unwrap_or(true);
+        if should_remove {
+            obj.remove(provider_id);
+        }
+    } else {
+        let mut entry_obj = obj
+            .get(provider_id)
+            .and_then(Value::as_object)
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("api_key"))
+            .cloned()
+            .unwrap_or_default();
+        entry_obj.insert("type".to_string(), Value::String("api_key".to_string()));
+        entry_obj.insert("key".to_string(), Value::String(trimmed_key.to_string()));
+        obj.insert(provider_id.to_string(), Value::Object(entry_obj));
+    }
+
+    write_json_object_atomic(&path, &obj, true)?;
+    Ok(())
+}
+
+// ============================================================================
+// models.json
+// ============================================================================
+
+/// Load custom providers from `<agentDir>/models.json`.
+pub fn load_custom_providers() -> Result<Vec<CustomProviderConfig>> {
+    load_custom_providers_in(&resolve_agent_dir())
+}
+
+/// Load custom providers from `<dir>/models.json`.
+pub fn load_custom_providers_in(agent_dir: &Path) -> Result<Vec<CustomProviderConfig>> {
+    let path = agent_dir.join(MODELS_FILE);
+    let obj = read_json_object_or_empty(&path, true)?;
+
+    let Some(providers_obj) = obj.get("providers").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+
+    let mut providers = Vec::with_capacity(providers_obj.len());
+    for (name, raw_provider) in providers_obj {
+        let Some(p_obj) = raw_provider.as_object() else {
+            continue;
+        };
+
+        let has_api_key = p_obj
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        let models = p_obj
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let m = item.as_object()?;
+                        let id = m.get("id").and_then(Value::as_str)?.trim().to_string();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let name = read_non_empty_str(m, "name");
+                        let reasoning = m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
+                        let context_window = m.get("contextWindow").and_then(Value::as_u64);
+                        Some(CustomModelConfig {
+                            id,
+                            name,
+                            reasoning,
+                            context_window,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        providers.push(CustomProviderConfig {
+            name: name.clone(),
+            base_url: read_non_empty_str(p_obj, "baseUrl"),
+            has_api_key,
+            api_key: None,
+            api: read_non_empty_str(p_obj, "api"),
+            models,
+        });
+    }
+
+    Ok(providers)
+}
+
+/// Insert or update a custom provider in `<agentDir>/models.json`, preserving unknown keys.
+pub fn upsert_custom_provider(provider: &CustomProviderConfig) -> Result<()> {
+    upsert_custom_provider_in(&resolve_agent_dir(), provider)
+}
+
+/// Insert or update a custom provider in `<dir>/models.json`, preserving unknown keys.
+pub fn upsert_custom_provider_in(agent_dir: &Path, provider: &CustomProviderConfig) -> Result<()> {
+    let provider_name = provider.name.trim();
+    if provider_name.is_empty() {
+        return Err(anyhow!("Custom provider name cannot be empty"));
+    }
+
+    let path = agent_dir.join(MODELS_FILE);
+    let mut root = read_json_object_or_empty(&path, true)?;
+
+    let providers_val = root
+        .entry("providers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !providers_val.is_object() {
+        *providers_val = Value::Object(Map::new());
+    }
+    let providers_map = providers_val
+        .as_object_mut()
+        .expect("providers was just ensured to be an object");
+
+    let mut existing_provider = providers_map
+        .get(provider_name)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Index existing model objects by id so unknown fields on models are preserved.
+    let mut existing_models_by_id: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    if let Some(arr) = existing_provider.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(m) = item.as_object() {
+                if let Some(id) = m.get("id").and_then(Value::as_str) {
+                    existing_models_by_id.insert(id.to_string(), m.clone());
+                }
+            }
+        }
+    }
+
+    match provider.base_url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => {
+            existing_provider.insert("baseUrl".to_string(), Value::String(url.to_string()));
+        }
+        _ => {
+            existing_provider.remove("baseUrl");
+        }
+    }
+
+    if let Some(raw_key) = provider.api_key.as_deref() {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            existing_provider.remove("apiKey");
+        } else {
+            existing_provider.insert("apiKey".to_string(), Value::String(trimmed.to_string()));
+        }
+    }
+
+    match provider.api.as_deref().map(str::trim) {
+        Some(api) if !api.is_empty() => {
+            existing_provider.insert("api".to_string(), Value::String(api.to_string()));
+        }
+        _ => {
+            existing_provider.remove("api");
+        }
+    }
+
+    let mut next_models = Vec::with_capacity(provider.models.len());
+    for model in &provider.models {
+        let id = model.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let mut m_obj = existing_models_by_id.remove(id).unwrap_or_default();
+        m_obj.insert("id".to_string(), Value::String(id.to_string()));
+        match model.name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => {
+                m_obj.insert("name".to_string(), Value::String(n.to_string()));
+            }
+            _ => {
+                m_obj.remove("name");
+            }
+        }
+        m_obj.insert("reasoning".to_string(), Value::Bool(model.reasoning));
+        match model.context_window {
+            Some(cw) if cw > 0 => {
+                m_obj.insert("contextWindow".to_string(), Value::from(cw));
+            }
+            _ => {
+                m_obj.remove("contextWindow");
+            }
+        }
+        next_models.push(Value::Object(m_obj));
+    }
+    existing_provider.insert("models".to_string(), Value::Array(next_models));
+
+    providers_map.insert(provider_name.to_string(), Value::Object(existing_provider));
+    write_json_object_atomic(&path, &root, true)?;
+    Ok(())
+}
+
+/// Delete a custom provider by name from `<agentDir>/models.json`, preserving all other keys.
+///
+/// Returns `Ok(true)` if the provider existed and was removed, `Ok(false)` otherwise.
+pub fn delete_custom_provider(name: &str) -> Result<bool> {
+    delete_custom_provider_in(&resolve_agent_dir(), name)
+}
+
+/// Delete a custom provider by name from `<dir>/models.json`.
+pub fn delete_custom_provider_in(agent_dir: &Path, name: &str) -> Result<bool> {
+    let path = agent_dir.join(MODELS_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root = read_json_object_or_empty(&path, true)?;
+    let removed = root
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .and_then(|providers| providers.remove(name))
+        .is_some();
+
+    if removed {
+        write_json_object_atomic(&path, &root, true)?;
+    }
+    Ok(removed)
+}
+
+// ============================================================================
+// mcp.json
+// ============================================================================
+
+/// Load MCP servers from `<agentDir>/mcp.json`.
+pub fn load_mcp_servers() -> Result<Vec<McpServerEntry>> {
+    load_mcp_servers_in(&resolve_agent_dir())
+}
+
+/// Load MCP servers from `<dir>/mcp.json`.
+pub fn load_mcp_servers_in(agent_dir: &Path) -> Result<Vec<McpServerEntry>> {
+    let path = agent_dir.join(MCP_FILE);
+    let obj = read_json_object_or_empty(&path, false)?;
+
+    let Some(servers_obj) = obj.get("mcpServers").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+
+    let mut servers = Vec::with_capacity(servers_obj.len());
+    for (name, raw_entry) in servers_obj {
+        let Some(entry_obj) = raw_entry.as_object() else {
+            continue;
+        };
+
+        let command = read_non_empty_str(entry_obj, "command");
+        let args = entry_obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let url = read_non_empty_str(entry_obj, "url");
+        let description = read_non_empty_str(entry_obj, "description");
+        // Matches Pi SDK semantics: absent `enabled` means enabled (`enabled !== false`).
+        let enabled = entry_obj
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        servers.push(McpServerEntry {
+            name: name.clone(),
+            command,
+            args,
+            url,
+            description,
+            enabled,
+        });
+    }
+
+    Ok(servers)
+}
+
+/// Insert or update an MCP server in `<agentDir>/mcp.json`, preserving unknown keys.
+pub fn upsert_mcp_server(server: &McpServerEntry) -> Result<()> {
+    upsert_mcp_server_in(&resolve_agent_dir(), server)
+}
+
+/// Insert or update an MCP server in `<dir>/mcp.json`, preserving unknown keys.
+pub fn upsert_mcp_server_in(agent_dir: &Path, server: &McpServerEntry) -> Result<()> {
+    let server_name = server.name.trim();
+    if server_name.is_empty() {
+        return Err(anyhow!("MCP server name cannot be empty"));
+    }
+
+    let path = agent_dir.join(MCP_FILE);
+    let mut root = read_json_object_or_empty(&path, false)?;
+
+    let servers_val = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !servers_val.is_object() {
+        *servers_val = Value::Object(Map::new());
+    }
+    let servers_map = servers_val
+        .as_object_mut()
+        .expect("mcpServers was just ensured to be an object");
+
+    let mut entry = servers_map
+        .get(server_name)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    match server.url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => {
+            entry.insert("url".to_string(), Value::String(url.to_string()));
+        }
+        _ => {
+            entry.remove("url");
+        }
+    }
+
+    match server.command.as_deref().map(str::trim) {
+        Some(cmd) if !cmd.is_empty() => {
+            entry.insert("command".to_string(), Value::String(cmd.to_string()));
+        }
+        _ => {
+            entry.remove("command");
+        }
+    }
+
+    if !server.args.is_empty() {
+        entry.insert(
+            "args".to_string(),
+            Value::Array(server.args.iter().cloned().map(Value::String).collect()),
+        );
+    } else {
+        entry.remove("args");
+    }
+
+    match server.description.as_deref().map(str::trim) {
+        Some(desc) if !desc.is_empty() => {
+            entry.insert("description".to_string(), Value::String(desc.to_string()));
+        }
+        _ => {
+            entry.remove("description");
+        }
+    }
+
+    // Matches Pi SDK semantics: `enabled: true` omits the key, `enabled: false` writes it.
+    if server.enabled {
+        entry.remove("enabled");
+    } else {
+        entry.insert("enabled".to_string(), Value::Bool(false));
+    }
+
+    servers_map.insert(server_name.to_string(), Value::Object(entry));
+    write_json_object_atomic(&path, &root, true)?;
+    Ok(())
+}
+
+/// Enable or disable an existing MCP server in `<agentDir>/mcp.json`, preserving all other keys.
+///
+/// Returns `Ok(true)` if the server existed and was updated, `Ok(false)` if not found.
+pub fn toggle_mcp_server(name: &str, enabled: bool) -> Result<bool> {
+    toggle_mcp_server_in(&resolve_agent_dir(), name, enabled)
+}
+
+/// Enable or disable an existing MCP server in `<dir>/mcp.json`.
+pub fn toggle_mcp_server_in(agent_dir: &Path, name: &str, enabled: bool) -> Result<bool> {
+    let path = agent_dir.join(MCP_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root = read_json_object_or_empty(&path, false)?;
+    let Some(entry) = root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.get_mut(name))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(false);
+    };
+
+    if enabled {
+        entry.remove("enabled");
+    } else {
+        entry.insert("enabled".to_string(), Value::Bool(false));
+    }
+
+    write_json_object_atomic(&path, &root, true)?;
+    Ok(true)
+}
+
+/// Delete an MCP server by name from `<agentDir>/mcp.json`, preserving all other keys.
+///
+/// Returns `Ok(true)` if the server existed and was removed, `Ok(false)` otherwise.
+pub fn delete_mcp_server(name: &str) -> Result<bool> {
+    delete_mcp_server_in(&resolve_agent_dir(), name)
+}
+
+/// Delete an MCP server by name from `<dir>/mcp.json`.
+pub fn delete_mcp_server_in(agent_dir: &Path, name: &str) -> Result<bool> {
+    let path = agent_dir.join(MCP_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root = read_json_object_or_empty(&path, false)?;
+    let removed = root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.remove(name))
+        .is_some();
+
+    if removed {
+        write_json_object_atomic(&path, &root, true)?;
+    }
+    Ok(removed)
+}
+
+// ============================================================================
+// Extension / Skill / Agent / NPM Discovery
+// ============================================================================
+
+/// Discover extensions, skills, agents, and npm packages from:
+/// - `<agentDir>/{extensions,skills,agents,npm}`
+/// - `<cwd>/.pi/{extensions,skills}`
+pub fn discover_extensions_and_skills(cwd: &Path) -> Vec<DiscoveredResource> {
+    discover_extensions_and_skills_in(&resolve_agent_dir(), cwd)
+}
+
+/// Discover extensions, skills, agents, and npm packages using an explicit `agent_dir` and `cwd`.
+pub fn discover_extensions_and_skills_in(
+    agent_dir: &Path,
+    cwd: &Path,
+) -> Vec<DiscoveredResource> {
+    let mut results = Vec::new();
+
+    // Global resources under <agentDir>
+    scan_extensions_dir(
+        &agent_dir.join("extensions"),
+        ResourceScope::Global,
+        &mut results,
+    );
+    scan_skills_dir(
+        &agent_dir.join("skills"),
+        ResourceScope::Global,
+        &mut results,
+    );
+    scan_agents_dir(
+        &agent_dir.join("agents"),
+        ResourceScope::Global,
+        &mut results,
+    );
+    scan_npm_dir(&agent_dir.join("npm"), ResourceScope::Global, &mut results);
+
+    // Project resources under <cwd>/.pi
+    let project_pi = cwd.join(DEFAULT_CONFIG_DIR);
+    scan_extensions_dir(
+        &project_pi.join("extensions"),
+        ResourceScope::Project,
+        &mut results,
+    );
+    scan_skills_dir(
+        &project_pi.join("skills"),
+        ResourceScope::Project,
+        &mut results,
+    );
+
+    results.sort_by(|a, b| {
+        a.scope
+            .cmp(&b.scope)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    results
+}
+
+fn scan_extensions_dir(dir: &Path, scope: ResourceScope, out: &mut Vec<DiscoveredResource>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let pkg_meta = read_package_json_meta(&path.join("package.json"));
+            let has_index = path.join("index.ts").is_file()
+                || path.join("index.js").is_file()
+                || path.join("index.mjs").is_file()
+                || pkg_meta.is_some();
+            if has_index {
+                let (name, description) = match pkg_meta {
+                    Some((pkg_name, pkg_desc)) => (pkg_name.unwrap_or(file_name), pkg_desc),
+                    None => (file_name, None),
+                };
+                out.push(DiscoveredResource {
+                    name,
+                    kind: DiscoveredResourceKind::Extension,
+                    scope,
+                    path,
+                    description,
+                    enabled: true,
+                });
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "ts" | "js" | "mjs" | "cjs") {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                out.push(DiscoveredResource {
+                    name: stem,
+                    kind: DiscoveredResourceKind::Extension,
+                    scope,
+                    path,
+                    description: None,
+                    enabled: true,
+                });
+            }
+        }
+    }
+}
+
+fn scan_skills_dir(dir: &Path, scope: ResourceScope, out: &mut Vec<DiscoveredResource>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let skill_md = path.join("SKILL.md");
+            let skill_md_lower = path.join("skill.md");
+            let target = if skill_md.is_file() {
+                Some(skill_md)
+            } else if skill_md_lower.is_file() {
+                Some(skill_md_lower)
+            } else {
+                None
+            };
+            if let Some(md_path) = target {
+                let fm = parse_markdown_frontmatter(&md_path);
+                out.push(DiscoveredResource {
+                    name: fm.name.unwrap_or(file_name),
+                    kind: DiscoveredResourceKind::Skill,
+                    scope,
+                    path: md_path,
+                    description: fm.description,
+                    enabled: !fm.disable_model_invocation,
+                });
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "md" {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                let fm = parse_markdown_frontmatter(&path);
+                out.push(DiscoveredResource {
+                    name: fm.name.unwrap_or(stem),
+                    kind: DiscoveredResourceKind::Skill,
+                    scope,
+                    path,
+                    description: fm.description,
+                    enabled: !fm.disable_model_invocation,
+                });
+            }
+        }
+    }
+}
+
+fn scan_agents_dir(dir: &Path, scope: ResourceScope, out: &mut Vec<DiscoveredResource>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "md" | "json" | "yaml" | "yml") {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                let fm = if ext == "md" {
+                    parse_markdown_frontmatter(&path)
+                } else {
+                    FrontmatterInfo::default()
+                };
+                out.push(DiscoveredResource {
+                    name: fm.name.unwrap_or(stem),
+                    kind: DiscoveredResourceKind::Agent,
+                    scope,
+                    path,
+                    description: fm.description,
+                    enabled: true,
+                });
+            }
+        } else if path.is_dir() {
+            let agent_md = path.join("AGENT.md");
+            let fm = if agent_md.is_file() {
+                parse_markdown_frontmatter(&agent_md)
+            } else {
+                FrontmatterInfo::default()
+            };
+            out.push(DiscoveredResource {
+                name: fm.name.unwrap_or(file_name),
+                kind: DiscoveredResourceKind::Agent,
+                scope,
+                path,
+                description: fm.description,
+                enabled: true,
+            });
+        }
+    }
+}
+
+fn scan_npm_dir(dir: &Path, scope: ResourceScope, out: &mut Vec<DiscoveredResource>) {
+    if !dir.is_dir() {
+        return;
+    }
+
+    // Pi installs npm packages into `<agentDir>/npm/node_modules/...` (or direct subdirs).
+    let node_modules = dir.join("node_modules");
+    let scan_root = if node_modules.is_dir() {
+        node_modules
+    } else {
+        dir.to_path_buf()
+    };
+
+    let Ok(entries) = fs::read_dir(&scan_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') || !path.is_dir() {
+            continue;
+        }
+        if file_name.starts_with('@') {
+            // Scoped npm packages: `@scope/<pkg>`
+            let Ok(scoped_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for scoped in scoped_entries.flatten() {
+                let pkg_path = scoped.path();
+                if !pkg_path.is_dir() {
+                    continue;
+                }
+                let pkg_dir_name = scoped.file_name().to_string_lossy().into_owned();
+                let fallback_name = format!("{file_name}/{pkg_dir_name}");
+                if let Some((pkg_name, pkg_desc)) =
+                    read_package_json_meta(&pkg_path.join("package.json"))
+                {
+                    out.push(DiscoveredResource {
+                        name: pkg_name.unwrap_or(fallback_name),
+                        kind: DiscoveredResourceKind::NpmPackage,
+                        scope,
+                        path: pkg_path,
+                        description: pkg_desc,
+                        enabled: true,
+                    });
+                }
+            }
+        } else if let Some((pkg_name, pkg_desc)) =
+            read_package_json_meta(&path.join("package.json"))
+        {
+            out.push(DiscoveredResource {
+                name: pkg_name.unwrap_or(file_name),
+                kind: DiscoveredResourceKind::NpmPackage,
+                scope,
+                path,
+                description: pkg_desc,
+                enabled: true,
+            });
+        }
+    }
+}
+
+fn read_package_json_meta(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(strip_bom(&raw)).ok()?;
+    let obj = val.as_object()?;
+    Some((
+        read_non_empty_str(obj, "name"),
+        read_non_empty_str(obj, "description"),
+    ))
+}
+
+#[derive(Default)]
+struct FrontmatterInfo {
+    name: Option<String>,
+    description: Option<String>,
+    disable_model_invocation: bool,
+}
+
+fn parse_markdown_frontmatter(path: &Path) -> FrontmatterInfo {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return FrontmatterInfo::default();
+    };
+    let text = strip_bom(&raw);
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return FrontmatterInfo::default();
+    };
+    if first.trim() != "---" {
+        return FrontmatterInfo::default();
+    }
+
+    let mut info = FrontmatterInfo::default();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            match key {
+                "name" if !val.is_empty() => info.name = Some(val.to_string()),
+                "description" if !val.is_empty() => info.description = Some(val.to_string()),
+                "disable-model-invocation" => {
+                    info.disable_model_invocation = val.eq_ignore_ascii_case("true");
+                }
+                _ => {}
+            }
+        }
+    }
+    info
+}
+
+// ============================================================================
+// Endpoint Reachability Check
+// ============================================================================
+
+/// Test TCP reachability of a base URL (e.g. `https://api.openai.com/v1` or `http://127.0.0.1:11434/v1`)
+/// with a 3-second timeout using `std::net::TcpStream::connect_timeout` inside `tokio::task::spawn_blocking`.
+///
+/// Returns `Ok(latency_ms)` on success or `Err(reason)` on failure/timeout.
+pub async fn test_endpoint_reachability(base_url: &str) -> Result<u128, String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let addr = parse_host_port(base_url)?;
+    let addr_for_err = addr.clone();
+    let timeout_dur = Duration::from_secs(3);
+
+    let join_fut = tokio::task::spawn_blocking(move || -> Result<u128, String> {
+        let start = Instant::now();
+        let mut addrs = addr
+            .to_socket_addrs()
+            .map_err(|err| format!("DNS resolution failed ({addr}): {err}"))?;
+        let Some(first) = addrs.next() else {
+            return Err(format!("No socket addresses resolved for {addr}"));
+        };
+
+        let mut last_err = None;
+        for sock_addr in std::iter::once(first).chain(addrs) {
+            let remaining = timeout_dur.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(format!("Connection timed out after 3s ({addr})"));
+            }
+            match TcpStream::connect_timeout(&sock_addr, remaining) {
+                Ok(_stream) => return Ok(start.elapsed().as_millis()),
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        let err = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string());
+        Err(format!("Connection failed ({addr}): {err}"))
+    });
+
+    match tokio::time::timeout(timeout_dur, join_fut).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(join_err)) => Err(format!("Reachability task failed ({addr_for_err}): {join_err}")),
+        Err(_) => Err(format!("Connection timed out after 3s ({addr_for_err})")),
+    }
+}
+
+fn parse_host_port(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("Base URL is empty".to_string());
+    }
+
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if trimmed.contains("://") {
+        return Err(format!("Unsupported URL scheme in \"{trimmed}\""));
+    } else {
+        (443u16, trimmed)
+    };
+
+    // Strip path, query, fragment
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    // Strip optional userinfo (`user:pass@host`)
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+
+    if host_port.is_empty() {
+        return Err(format!("Missing host in URL \"{trimmed}\""));
+    }
+
+    // Handle bracketed IPv6: `[::1]:8080` or `[::1]`
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return Err(format!("Invalid IPv6 address in \"{trimmed}\""));
+        };
+        if ipv6.is_empty() {
+            return Err(format!("Empty IPv6 host in \"{trimmed}\""));
+        }
+        if tail.is_empty() {
+            return Ok(format!("[{ipv6}]:{default_port}"));
+        }
+        if let Some(port_str) = tail.strip_prefix(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| format!("Invalid port \"{port_str}\" in \"{trimmed}\""))?;
+            return Ok(format!("[{ipv6}]:{port}"));
+        }
+        return Err(format!("Invalid authority in \"{trimmed}\""));
+    }
+
+    // IPv4 or hostname with optional `:port`
+    if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(format!("Missing host in URL \"{trimmed}\""));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("Invalid port \"{port_str}\" in \"{trimmed}\""))?;
+        Ok(format!("{host}:{port}"))
+    } else {
+        Ok(format!("{host_port}:{default_port}"))
+    }
+}
+
+// ============================================================================
+// JSON / Atomic File Helpers
+// ============================================================================
+
+fn read_non_empty_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
+fn read_json_object_or_empty(path: &Path, allow_jsonc: bool) -> Result<Map<String, Value>> {
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let stripped = strip_bom(&raw);
+    if stripped.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let parsed: Value = if allow_jsonc {
+        let cleaned = strip_jsonc_comments_and_trailing_commas(stripped);
+        serde_json::from_str(&cleaned)
+            .with_context(|| format!("Failed to parse JSON in {}", path.display()))?
+    } else {
+        serde_json::from_str(stripped)
+            .with_context(|| format!("Failed to parse JSON in {}", path.display()))?
+    };
+
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow!("Expected a top-level JSON object in {}", path.display()))
+}
+
+fn write_json_object_atomic(path: &Path, obj: &Map<String, Value>, private: bool) -> Result<()> {
+    // Follow symlinks so dotfiles symlinks are updated at their target instead of replaced.
+    let target_path = if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path)
+            .with_context(|| format!("Failed to resolve symlink {}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| anyhow!("Target path has no parent directory: {}", target_path.display()))?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    }
+
+    let mut content = serde_json::to_string_pretty(&Value::Object(obj.clone()))
+        .context("Failed to serialize JSON object")?;
+    content.push('\n');
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> Result<()> {
+        let mut file = open_temp_file(&tmp_path, private)?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("Failed to write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync temp file {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, &target_path).with_context(|| {
+            format!(
+                "Failed to replace {} with {}",
+                target_path.display(),
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn open_temp_file(path: &Path, private: bool) -> Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if private { 0o600 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+
+    opts.open(path)
+        .with_context(|| format!("Failed to create temp file {}", path.display()))
+}
+
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas outside string literals.
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            no_comments.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == '"' {
+            in_string = true;
+            no_comments.push(c);
+            i += 1;
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+        } else {
+            no_comments.push(c);
+            i += 1;
+        }
+    }
+
+    // Remove trailing commas before `}` or `]` outside strings.
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+        } else if c == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                // Skip trailing comma
+                i += 1;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+
+    out
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("pi-gpui-config-test-{prefix}-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_preserves_unknown_fields() {
+        let dir = TempDir::new("settings");
+        let settings_path = dir.path().join(SETTINGS_FILE);
+        fs::write(
+            &settings_path,
+            r#"{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-sonnet-4-5",
+  "defaultThinkingLevel": "medium",
+  "httpProxy": "http://127.0.0.1:7890",
+  "customUnknownFlag": true,
+  "compaction": { "enabled": true, "reserveTokens": 8192 }
+}"#,
+        )
+        .unwrap();
+
+        let loaded = load_pi_settings_in(dir.path()).unwrap();
+        assert_eq!(loaded.default_provider.as_deref(), Some("anthropic"));
+        assert_eq!(loaded.default_model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(loaded.default_thinking_level.as_deref(), Some("medium"));
+        assert_eq!(loaded.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+
+        let updated = save_pi_settings_patch_in(
+            dir.path(),
+            &PiSettingsPatch {
+                default_model: Some(Some("claude-opus-4-6".to_string())),
+                http_proxy: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(updated.default_provider.as_deref(), Some("anthropic"));
+        assert_eq!(updated.default_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(updated.default_thinking_level.as_deref(), Some("medium"));
+        assert_eq!(updated.http_proxy, None);
+
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw["customUnknownFlag"], Value::Bool(true));
+        assert_eq!(raw["compaction"]["reserveTokens"], Value::from(8192));
+        assert_eq!(
+            raw["$schema"],
+            Value::String("https://pi.dev/schemas/settings.schema.json".to_string())
+        );
+        assert!(raw.get("httpProxy").is_none());
+    }
+
+    #[test]
+    fn auth_statuses_and_save_preserve_oauth_and_other_entries() {
+        let dir = TempDir::new("auth");
+        let auth_path = dir.path().join(AUTH_FILE);
+        fs::write(
+            &auth_path,
+            r#"{
+  "anthropic": {
+    "type": "oauth",
+    "access": "tok-access-test",
+    "refresh": "tok-refresh-test",
+    "expires": 1893456000000
+  },
+  "openai": {
+    "type": "api_key",
+    "key": "sk-test-existing",
+    "env": { "OPENAI_ORG_ID": "org-123" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let statuses = load_auth_statuses_in(dir.path()).unwrap();
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses["anthropic"].auth_type, "oauth");
+        assert!(statuses["anthropic"].has_key);
+        assert_eq!(statuses["openai"].auth_type, "api_key");
+        assert!(statuses["openai"].has_key);
+
+        // Update openai key and add google key
+        save_provider_api_key_in(dir.path(), "openai", "sk-test-updated").unwrap();
+        save_provider_api_key_in(dir.path(), "google", "AIza-test-key").unwrap();
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
+        // OAuth entry completely preserved
+        assert_eq!(raw["anthropic"]["type"], "oauth");
+        assert_eq!(raw["anthropic"]["access"], "tok-access-test");
+        assert_eq!(raw["anthropic"]["refresh"], "tok-refresh-test");
+        assert_eq!(raw["anthropic"]["expires"], 1893456000000i64);
+        // Existing api_key env preserved
+        assert_eq!(raw["openai"]["key"], "sk-test-updated");
+        assert_eq!(raw["openai"]["env"]["OPENAI_ORG_ID"], "org-123");
+        // New entry added
+        assert_eq!(raw["google"]["type"], "api_key");
+        assert_eq!(raw["google"]["key"], "AIza-test-key");
+
+        // Clearing google removes it, but clearing oauth provider does not wipe oauth
+        save_provider_api_key_in(dir.path(), "google", "").unwrap();
+        save_provider_api_key_in(dir.path(), "anthropic", "").unwrap();
+        let raw_after: Value =
+            serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert!(raw_after.get("google").is_none());
+        assert_eq!(raw_after["anthropic"]["type"], "oauth");
+    }
+
+    #[test]
+    fn custom_providers_round_trip_preserves_unknown_keys_and_redacts_key() {
+        let dir = TempDir::new("models");
+        let models_path = dir.path().join(MODELS_FILE);
+        fs::write(
+            &models_path,
+            r#"{
+  // Comment supported by Pi models.json
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "extraRoot": "keep-me",
+  "providers": {
+    "deepseek": {
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "ds-secret-test",
+      "api": "openai-completions",
+      "authHeader": true,
+      "headers": { "X-Custom": "1" },
+      "models": [
+        {
+          "id": "deepseek-reasoner",
+          "name": "DeepSeek R1",
+          "reasoning": true,
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    },
+  }
+}"#,
+        )
+        .unwrap();
+
+        let providers = load_custom_providers_in(dir.path()).unwrap();
+        assert_eq!(providers.len(), 1);
+        let ds = &providers[0];
+        assert_eq!(ds.name, "deepseek");
+        assert_eq!(ds.base_url.as_deref(), Some("https://api.deepseek.com/v1"));
+        assert!(ds.has_api_key);
+        assert!(ds.api_key.is_none()); // never exposed on load
+        assert_eq!(ds.models.len(), 1);
+        assert_eq!(ds.models[0].id, "deepseek-reasoner");
+        assert!(ds.models[0].reasoning);
+        assert_eq!(ds.models[0].context_window, Some(131072));
+
+        // Update deepseek without specifying api_key -> must preserve stored apiKey and unknown keys
+        let mut edited = ds.clone();
+        edited.models.push(CustomModelConfig {
+            id: "deepseek-chat".to_string(),
+            name: Some("DeepSeek V3".to_string()),
+            reasoning: false,
+            context_window: Some(65536),
+        });
+        upsert_custom_provider_in(dir.path(), &edited).unwrap();
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(raw["extraRoot"], "keep-me");
+        assert_eq!(raw["providers"]["deepseek"]["apiKey"], "ds-secret-test");
+        assert_eq!(raw["providers"]["deepseek"]["authHeader"], true);
+        assert_eq!(raw["providers"]["deepseek"]["headers"]["X-Custom"], "1");
+        assert_eq!(raw["providers"]["deepseek"]["models"][0]["maxTokens"], 16384);
+        assert_eq!(raw["providers"]["deepseek"]["models"][1]["id"], "deepseek-chat");
+
+        // Debug output must never leak api_key
+        let with_secret = CustomProviderConfig {
+            api_key: Some("super-secret-value".to_string()),
+            ..edited
+        };
+        let debug_str = format!("{with_secret:?}");
+        assert!(!debug_str.contains("super-secret-value"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Delete provider
+        assert!(delete_custom_provider_in(dir.path(), "deepseek").unwrap());
+        assert!(!delete_custom_provider_in(dir.path(), "deepseek").unwrap());
+        let raw_after: Value =
+            serde_json::from_str(&fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(raw_after["extraRoot"], "keep-me");
+        assert!(raw_after["providers"].get("deepseek").is_none());
+    }
+
+    #[test]
+    fn mcp_servers_crud_and_toggle_preserves_unknown_keys() {
+        let dir = TempDir::new("mcp");
+        let mcp_path = dir.path().join(MCP_FILE);
+        fs::write(
+            &mcp_path,
+            r#"{
+  "autoEnableCodemode": true,
+  "mcpServers": {
+    "fs": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": { "NODE_ENV": "production" },
+      "exposure": "direct"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let servers = load_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "fs");
+        assert!(servers[0].enabled);
+        assert_eq!(servers[0].command.as_deref(), Some("npx"));
+
+        // Toggle off
+        assert!(toggle_mcp_server_in(dir.path(), "fs", false).unwrap());
+        let servers = load_mcp_servers_in(dir.path()).unwrap();
+        assert!(!servers[0].enabled);
+
+        // Toggle back on (deletes `enabled` key per Pi SDK convention)
+        assert!(toggle_mcp_server_in(dir.path(), "fs", true).unwrap());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+        assert_eq!(raw["autoEnableCodemode"], true);
+        assert_eq!(raw["mcpServers"]["fs"]["env"]["NODE_ENV"], "production");
+        assert_eq!(raw["mcpServers"]["fs"]["exposure"], "direct");
+        assert!(raw["mcpServers"]["fs"].get("enabled").is_none());
+
+        // Upsert new HTTP server
+        upsert_mcp_server_in(
+            dir.path(),
+            &McpServerEntry {
+                name: "remote".to_string(),
+                command: None,
+                args: Vec::new(),
+                url: Some("https://mcp.example.com/sse".to_string()),
+                description: Some("Remote MCP".to_string()),
+                enabled: true,
+            },
+        )
+        .unwrap();
+
+        let servers = load_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(servers.len(), 2);
+
+        // Delete remote server
+        assert!(delete_mcp_server_in(dir.path(), "remote").unwrap());
+        assert!(!delete_mcp_server_in(dir.path(), "nonexistent").unwrap());
+        let servers = load_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "fs");
+    }
+
+    #[test]
+    fn discover_extensions_skills_agents_and_npm() {
+        let agent_dir = TempDir::new("discover-agent");
+        let cwd_dir = TempDir::new("discover-cwd");
+
+        // Global standalone extension + directory extension
+        let g_ext = agent_dir.path().join("extensions");
+        fs::create_dir_all(g_ext.join("my-dir-ext")).unwrap();
+        fs::write(g_ext.join("standalone.ts"), "export default {}").unwrap();
+        fs::write(
+            g_ext.join("my-dir-ext").join("package.json"),
+            r#"{"name":"dir-ext","description":"A directory extension"}"#,
+        )
+        .unwrap();
+
+        // Global skill with frontmatter (disabled)
+        let g_skill = agent_dir.path().join("skills").join("code-review");
+        fs::create_dir_all(&g_skill).unwrap();
+        fs::write(
+            g_skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: Reviews PRs\ndisable-model-invocation: true\n---\n# Body\n",
+        )
+        .unwrap();
+
+        // Global agent
+        let g_agents = agent_dir.path().join("agents");
+        fs::create_dir_all(&g_agents).unwrap();
+        fs::write(
+            g_agents.join("planner.md"),
+            "---\nname: planner\ndescription: Plans work\n---\n",
+        )
+        .unwrap();
+
+        // Global npm package (scoped)
+        let g_npm = agent_dir
+            .path()
+            .join("npm")
+            .join("node_modules")
+            .join("@pi")
+            .join("plugin-git");
+        fs::create_dir_all(&g_npm).unwrap();
+        fs::write(
+            g_npm.join("package.json"),
+            r#"{"name":"@pi/plugin-git","description":"Git helpers"}"#,
+        )
+        .unwrap();
+
+        // Project extension & skill
+        let p_ext = cwd_dir.path().join(".pi").join("extensions");
+        fs::create_dir_all(&p_ext).unwrap();
+        fs::write(p_ext.join("local-tool.js"), "module.exports = {}").unwrap();
+
+        let p_skill = cwd_dir.path().join(".pi").join("skills");
+        fs::create_dir_all(&p_skill).unwrap();
+        fs::write(
+            p_skill.join("deploy.md"),
+            "---\ndescription: Deploy guide\n---\n",
+        )
+        .unwrap();
+
+        let found = discover_extensions_and_skills_in(agent_dir.path(), cwd_dir.path());
+        assert_eq!(found.len(), 7);
+
+        let skill = found
+            .iter()
+            .find(|r| r.name == "code-review" && r.kind == DiscoveredResourceKind::Skill)
+            .unwrap();
+        assert_eq!(skill.scope, ResourceScope::Global);
+        assert_eq!(skill.description.as_deref(), Some("Reviews PRs"));
+        assert!(!skill.enabled);
+
+        let npm = found
+            .iter()
+            .find(|r| r.name == "@pi/plugin-git" && r.kind == DiscoveredResourceKind::NpmPackage)
+            .unwrap();
+        assert_eq!(npm.description.as_deref(), Some("Git helpers"));
+
+        let proj_skill = found
+            .iter()
+            .find(|r| r.name == "deploy" && r.scope == ResourceScope::Project)
+            .unwrap();
+        assert_eq!(proj_skill.kind, DiscoveredResourceKind::Skill);
+        assert!(proj_skill.enabled);
+    }
+
+    #[tokio::test]
+    async fn endpoint_reachability_connects_to_local_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept_task = tokio::task::spawn_blocking(move || {
+            let _ = listener.accept();
+        });
+
+        let url = format!("http://127.0.0.1:{}/v1/chat/completions", addr.port());
+        let latency = test_endpoint_reachability(&url).await;
+        assert!(latency.is_ok(), "expected Ok latency, got: {latency:?}");
+
+        let _ = accept_task.await;
+    }
+
+    #[test]
+    fn parse_host_port_handles_schemes_ports_and_ipv6() {
+        assert_eq!(
+            parse_host_port("https://api.openai.com/v1").unwrap(),
+            "api.openai.com:443"
+        );
+        assert_eq!(
+            parse_host_port("http://localhost:11434/v1").unwrap(),
+            "localhost:11434"
+        );
+        assert_eq!(
+            parse_host_port("http://[::1]:8080/api").unwrap(),
+            "[::1]:8080"
+        );
+        assert!(parse_host_port("").is_err());
+        assert!(parse_host_port("ftp://example.com").is_err());
+    }
+}

@@ -1,0 +1,440 @@
+use gpui_kit::component::{
+    button::{Button, ButtonVariants},
+    input::{Input, InputState},
+    Icon, IconName, Sizable,
+};
+use gpui_kit::*;
+
+use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
+
+/// Active modal request derived from `extension_ui_request`.
+#[derive(Clone, Debug)]
+pub enum ActiveExtensionDialog {
+    Select {
+        id: String,
+        title: String,
+        options: Vec<String>,
+    },
+    Confirm {
+        id: String,
+        title: String,
+        message: String,
+    },
+    Input {
+        id: String,
+        title: String,
+        placeholder: Option<String>,
+    },
+    Editor {
+        id: String,
+        title: String,
+        prefill: Option<String>,
+    },
+}
+
+impl ActiveExtensionDialog {
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Select { id, .. }
+            | Self::Confirm { id, .. }
+            | Self::Input { id, .. }
+            | Self::Editor { id, .. } => id,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Select { title, .. }
+            | Self::Confirm { title, .. }
+            | Self::Input { title, .. }
+            | Self::Editor { title, .. } => title,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ExtensionDialogAction {
+    SelectOption { id: String, value: String },
+    ConfirmResult { id: String, confirmed: bool },
+    SubmitInput { id: String },
+    Cancel { id: String },
+}
+
+pub fn render_extension_dialog<V: 'static>(
+    dialog: &ActiveExtensionDialog,
+    input_state: &Entity<InputState>,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ExtensionDialogAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let palette = PiPalette::from_app(cx);
+    let cancel_id = dialog.request_id().to_string();
+    let cancel_id_x = cancel_id.clone();
+    let on_cancel_backdrop = on_action.clone();
+    let on_cancel_x = on_action.clone();
+    let on_cancel_btn = on_action.clone();
+
+    div()
+        .id("extension-dialog-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .on_scroll(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_cancel_backdrop(
+                this,
+                ExtensionDialogAction::Cancel {
+                    id: cancel_id.clone(),
+                },
+                window,
+                cx,
+            );
+        }))
+        .child(
+            div()
+                .id("extension-dialog-card")
+                .occlude()
+                .w(px(460.0))
+                .max_w(px(540.0))
+                .p(px(1.5))
+                .rounded(radius_xl())
+                .bg(lg_specular_border_bg(&palette))
+                .shadow_xl()
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(16.5))
+                        .bg(palette.lg_surface_elevated)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                // Header
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_5()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(dialog.title().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ext-dialog-close-x")
+                                .p_1()
+                                .rounded(radius_sm())
+                                .text_color(palette.text_muted)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .hover(|s| {
+                                    s.bg(palette.hover_bg)
+                                        .text_color(palette.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_cancel_x(
+                                        this,
+                                        ExtensionDialogAction::Cancel {
+                                            id: cancel_id_x.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+                // Body + Footer per variant
+                .child(match dialog {
+                    ActiveExtensionDialog::Select { id, options, .. } => {
+                        let req_id = id.clone();
+                        let cancel_req = id.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .p_5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .children(options.iter().enumerate().map(|(idx, opt)| {
+                                        let opt_val = opt.clone();
+                                        let id_for_opt = req_id.clone();
+                                        let on_pick = on_action.clone();
+                                        div()
+                                            .id(("ext-select-opt", idx))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(radius_md())
+                                            .bg(palette.lg_surface)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .text_sm()
+                                            .text_color(palette.text_primary)
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .hover(|s| {
+                                                s.bg(palette.hover_bg)
+                                                    .border_color(palette.accent)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_pick(
+                                                    this,
+                                                    ExtensionDialogAction::SelectOption {
+                                                        id: id_for_opt.clone(),
+                                                        value: opt_val.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(opt.clone())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child("选择"),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_5()
+                                    .py_3()
+                                    .rounded_b(px(16.5))
+                                    .bg(palette.lg_surface)
+                                    .border_t_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("点击任意选项进行选择"),
+                                    )
+                                    .child(
+                                        Button::new("ext-select-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_cancel_btn(
+                                                    this,
+                                                    ExtensionDialogAction::Cancel {
+                                                        id: cancel_req.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    ActiveExtensionDialog::Confirm { id, message, .. } => {
+                        let yes_id = id.clone();
+                        let no_id = id.clone();
+                        let on_yes = on_action.clone();
+                        let on_no = on_action.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .p_5()
+                                    .text_sm()
+                                    .text_color(palette.text_secondary)
+                                    .child(message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_5()
+                                    .py_3()
+                                    .rounded_b(px(16.5))
+                                    .bg(palette.lg_surface)
+                                    .border_t_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("点击下方按钮确认或取消"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("ext-confirm-no")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        on_no(
+                                                            this,
+                                                            ExtensionDialogAction::ConfirmResult {
+                                                                id: no_id.clone(),
+                                                                confirmed: false,
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("ext-confirm-yes")
+                                                    .primary()
+                                                    .small()
+                                                    .label("确认")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        on_yes(
+                                                            this,
+                                                            ExtensionDialogAction::ConfirmResult {
+                                                                id: yes_id.clone(),
+                                                                confirmed: true,
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    ActiveExtensionDialog::Input { id, .. }
+                    | ActiveExtensionDialog::Editor { id, .. } => {
+                        let submit_id = id.clone();
+                        let cancel_req = id.clone();
+                        let on_submit = on_action.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .p_5()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(radius_md())
+                                            .bg(palette.lg_surface)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .child(Input::new(input_state).appearance(false)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_5()
+                                    .py_3()
+                                    .rounded_b(px(16.5))
+                                    .bg(palette.lg_surface)
+                                    .border_t_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("填写完成后点击提交"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("ext-input-cancel")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        on_cancel_btn(
+                                                            this,
+                                                            ExtensionDialogAction::Cancel {
+                                                                id: cancel_req.clone(),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("ext-input-submit")
+                                                    .primary()
+                                                    .small()
+                                                    .label("提交")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        on_submit(
+                                                            this,
+                                                            ExtensionDialogAction::SubmitInput {
+                                                                id: submit_id.clone(),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                }),
+                ),
+        )
+}
