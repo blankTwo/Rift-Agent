@@ -129,7 +129,7 @@ impl fmt::Debug for CustomProviderConfig {
     }
 }
 
-/// One MCP server entry from `<agentDir>/mcp.json`'s `mcpServers` map.
+/// One MCP server entry from `<agentDir>/mcp.json` (global) or `<cwd>/.pi/mcp.json` (project).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerEntry {
     pub name: String,
@@ -138,6 +138,63 @@ pub struct McpServerEntry {
     pub url: Option<String>,
     pub description: Option<String>,
     pub enabled: bool,
+    /// Environment variable names only; values never leave `mcp.json`.
+    pub env_keys: Vec<String>,
+    pub cwd: Option<String>,
+    /// Tool exposure: `codemode` (pi's default) / `deferred` / `direct` / `hidden`.
+    pub exposure: Option<String>,
+    pub scope: ResourceScope,
+    pub source_path: PathBuf,
+    /// A project entry that only overrides `enabled` / `exposure` of a global server.
+    pub overridden: bool,
+}
+
+impl Default for McpServerEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: None,
+            args: Vec::new(),
+            url: None,
+            description: None,
+            enabled: true,
+            env_keys: Vec::new(),
+            cwd: None,
+            exposure: None,
+            scope: ResourceScope::Global,
+            source_path: PathBuf::new(),
+            overridden: false,
+        }
+    }
+}
+
+impl McpServerEntry {
+    /// `http` when the entry talks to a URL, `stdio` when it spawns a command.
+    pub fn transport(&self) -> &'static str {
+        if self.url.is_some() {
+            "http"
+        } else {
+            "stdio"
+        }
+    }
+
+    /// The exposure pi connects this server with; `codemode` is pi's default.
+    pub fn exposure_label(&self) -> &str {
+        match self.exposure.as_deref() {
+            Some(value) if !value.trim().is_empty() => value,
+            _ => "codemode",
+        }
+    }
+
+    /// `command arg1 arg2` for stdio servers.
+    pub fn command_line(&self) -> Option<String> {
+        let command = self.command.as_deref()?;
+        if self.args.is_empty() {
+            Some(command.to_string())
+        } else {
+            Some(format!("{} {}", command, self.args.join(" ")))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -648,15 +705,29 @@ pub fn delete_custom_provider_in(agent_dir: &Path, name: &str) -> Result<bool> {
 // mcp.json
 // ============================================================================
 
-/// Load MCP servers from `<agentDir>/mcp.json`.
+/// Path of the global MCP config: `<agentDir>/mcp.json`.
+pub fn mcp_global_path(agent_dir: &Path) -> PathBuf {
+    agent_dir.join(MCP_FILE)
+}
+
+/// Path of the project MCP config: `<cwd>/.pi/mcp.json`.
+pub fn mcp_project_path(cwd: &Path) -> PathBuf {
+    cwd.join(DEFAULT_CONFIG_DIR).join(MCP_FILE)
+}
+
+/// Load global MCP servers from `<agentDir>/mcp.json`.
 pub fn load_mcp_servers() -> Result<Vec<McpServerEntry>> {
     load_mcp_servers_in(&resolve_agent_dir())
 }
 
-/// Load MCP servers from `<dir>/mcp.json`.
+/// Load global MCP servers from `<dir>/mcp.json`.
 pub fn load_mcp_servers_in(agent_dir: &Path) -> Result<Vec<McpServerEntry>> {
-    let path = agent_dir.join(MCP_FILE);
-    let obj = read_json_object_or_empty(&path, false)?;
+    load_mcp_servers_at(&agent_dir.join(MCP_FILE), ResourceScope::Global)
+}
+
+/// Load MCP servers from one `mcp.json`, tagging every entry with `scope`.
+pub fn load_mcp_servers_at(path: &Path, scope: ResourceScope) -> Result<Vec<McpServerEntry>> {
+    let obj = read_json_object_or_empty(path, false)?;
 
     let Some(servers_obj) = obj.get("mcpServers").and_then(Value::as_object) else {
         return Ok(Vec::new());
@@ -680,11 +751,20 @@ pub fn load_mcp_servers_in(agent_dir: &Path) -> Result<Vec<McpServerEntry>> {
             .unwrap_or_default();
         let url = read_non_empty_str(entry_obj, "url");
         let description = read_non_empty_str(entry_obj, "description");
+        let mut env_keys: Vec<String> = entry_obj
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|env| env.keys().cloned().collect())
+            .unwrap_or_default();
+        env_keys.sort();
+        let exposure = read_non_empty_str(entry_obj, "exposure");
         // Matches Pi SDK semantics: absent `enabled` means enabled (`enabled !== false`).
         let enabled = entry_obj
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        // A project entry without `command` or `url` can only override a global server.
+        let overridden = scope == ResourceScope::Project && command.is_none() && url.is_none();
 
         servers.push(McpServerEntry {
             name: name.clone(),
@@ -693,10 +773,49 @@ pub fn load_mcp_servers_in(agent_dir: &Path) -> Result<Vec<McpServerEntry>> {
             url,
             description,
             enabled,
+            env_keys,
+            cwd: read_non_empty_str(entry_obj, "cwd"),
+            exposure,
+            scope,
+            source_path: path.to_path_buf(),
+            overridden,
         });
     }
 
     Ok(servers)
+}
+
+/// Global servers plus project entries, resolved the way pi does it:
+/// a project entry that sets only `enabled` / `exposure` overrides its global twin.
+pub fn load_mcp_servers_scoped(cwd: &Path) -> Vec<McpServerEntry> {
+    load_mcp_servers_scoped_in(&resolve_agent_dir(), cwd)
+}
+
+/// Global servers from `agent_dir` plus project entries from `<cwd>/.pi/mcp.json`.
+pub fn load_mcp_servers_scoped_in(agent_dir: &Path, cwd: &Path) -> Vec<McpServerEntry> {
+    let mut servers = load_mcp_servers_in(agent_dir).unwrap_or_default();
+    let project_path = mcp_project_path(cwd);
+    let project = load_mcp_servers_at(&project_path, ResourceScope::Project).unwrap_or_default();
+
+    for entry in project {
+        match servers.iter().position(|base| base.name == entry.name) {
+            Some(index) => {
+                let base = &servers[index];
+                servers[index] = McpServerEntry {
+                    name: entry.name,
+                    enabled: entry.enabled,
+                    exposure: entry.exposure.or_else(|| base.exposure.clone()),
+                    scope: ResourceScope::Project,
+                    source_path: project_path.clone(),
+                    overridden: true,
+                    ..base.clone()
+                };
+            }
+            None => servers.push(entry),
+        }
+    }
+
+    servers
 }
 
 /// Insert or update an MCP server in `<agentDir>/mcp.json`, preserving unknown keys.
@@ -706,13 +825,17 @@ pub fn upsert_mcp_server(server: &McpServerEntry) -> Result<()> {
 
 /// Insert or update an MCP server in `<dir>/mcp.json`, preserving unknown keys.
 pub fn upsert_mcp_server_in(agent_dir: &Path, server: &McpServerEntry) -> Result<()> {
+    upsert_mcp_server_at(&agent_dir.join(MCP_FILE), server)
+}
+
+/// Insert or update an MCP server in one `mcp.json`, preserving unknown keys.
+pub fn upsert_mcp_server_at(path: &Path, server: &McpServerEntry) -> Result<()> {
     let server_name = server.name.trim();
     if server_name.is_empty() {
         return Err(anyhow!("MCP server name cannot be empty"));
     }
 
-    let path = agent_dir.join(MCP_FILE);
-    let mut root = read_json_object_or_empty(&path, false)?;
+    let mut root = read_json_object_or_empty(path, false)?;
 
     let servers_val = root
         .entry("mcpServers".to_string())
@@ -774,11 +897,11 @@ pub fn upsert_mcp_server_in(agent_dir: &Path, server: &McpServerEntry) -> Result
     }
 
     servers_map.insert(server_name.to_string(), Value::Object(entry));
-    write_json_object_atomic(&path, &root, true)?;
+    write_json_object_atomic(path, &root, true)?;
     Ok(())
 }
 
-/// Enable or disable an existing MCP server in `<agentDir>/mcp.json`, preserving all other keys.
+/// Enable or disable an existing MCP server in `<agentDir>/mcp.json`.
 ///
 /// Returns `Ok(true)` if the server existed and was updated, `Ok(false)` if not found.
 pub fn toggle_mcp_server(name: &str, enabled: bool) -> Result<bool> {
@@ -787,11 +910,15 @@ pub fn toggle_mcp_server(name: &str, enabled: bool) -> Result<bool> {
 
 /// Enable or disable an existing MCP server in `<dir>/mcp.json`.
 pub fn toggle_mcp_server_in(agent_dir: &Path, name: &str, enabled: bool) -> Result<bool> {
-    let path = agent_dir.join(MCP_FILE);
+    set_mcp_server_enabled_at(&agent_dir.join(MCP_FILE), name, enabled)
+}
+
+/// Enable or disable an existing MCP server in one `mcp.json`, preserving all other keys.
+pub fn set_mcp_server_enabled_at(path: &Path, name: &str, enabled: bool) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let mut root = read_json_object_or_empty(&path, false)?;
+    let mut root = read_json_object_or_empty(path, false)?;
     let Some(entry) = root
         .get_mut("mcpServers")
         .and_then(Value::as_object_mut)
@@ -807,11 +934,11 @@ pub fn toggle_mcp_server_in(agent_dir: &Path, name: &str, enabled: bool) -> Resu
         entry.insert("enabled".to_string(), Value::Bool(false));
     }
 
-    write_json_object_atomic(&path, &root, true)?;
+    write_json_object_atomic(path, &root, true)?;
     Ok(true)
 }
 
-/// Delete an MCP server by name from `<agentDir>/mcp.json`, preserving all other keys.
+/// Delete an MCP server by name from `<agentDir>/mcp.json`.
 ///
 /// Returns `Ok(true)` if the server existed and was removed, `Ok(false)` otherwise.
 pub fn delete_mcp_server(name: &str) -> Result<bool> {
@@ -820,11 +947,15 @@ pub fn delete_mcp_server(name: &str) -> Result<bool> {
 
 /// Delete an MCP server by name from `<dir>/mcp.json`.
 pub fn delete_mcp_server_in(agent_dir: &Path, name: &str) -> Result<bool> {
-    let path = agent_dir.join(MCP_FILE);
+    delete_mcp_server_at(&agent_dir.join(MCP_FILE), name)
+}
+
+/// Delete an MCP server by name from one `mcp.json`, preserving all other keys.
+pub fn delete_mcp_server_at(path: &Path, name: &str) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let mut root = read_json_object_or_empty(&path, false)?;
+    let mut root = read_json_object_or_empty(path, false)?;
     let removed = root
         .get_mut("mcpServers")
         .and_then(Value::as_object_mut)
@@ -832,7 +963,7 @@ pub fn delete_mcp_server_in(agent_dir: &Path, name: &str) -> Result<bool> {
         .is_some();
 
     if removed {
-        write_json_object_atomic(&path, &root, true)?;
+        write_json_object_atomic(path, &root, true)?;
     }
     Ok(removed)
 }
@@ -1737,6 +1868,11 @@ mod tests {
         assert_eq!(servers[0].name, "fs");
         assert!(servers[0].enabled);
         assert_eq!(servers[0].command.as_deref(), Some("npx"));
+        assert_eq!(servers[0].env_keys, vec!["NODE_ENV".to_string()]);
+        assert_eq!(servers[0].exposure_label(), "direct");
+        assert_eq!(servers[0].transport(), "stdio");
+        assert_eq!(servers[0].scope, ResourceScope::Global);
+        assert!(!servers[0].overridden);
 
         // Toggle off
         assert!(toggle_mcp_server_in(dir.path(), "fs", false).unwrap());
@@ -1756,11 +1892,9 @@ mod tests {
             dir.path(),
             &McpServerEntry {
                 name: "remote".to_string(),
-                command: None,
-                args: Vec::new(),
                 url: Some("https://mcp.example.com/sse".to_string()),
                 description: Some("Remote MCP".to_string()),
-                enabled: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1774,6 +1908,55 @@ mod tests {
         let servers = load_mcp_servers_in(dir.path()).unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "fs");
+    }
+
+    #[test]
+    fn mcp_scoped_loading_merges_project_overrides() {
+        let agent_dir = TempDir::new("mcp-scoped-agent");
+        let cwd_dir = TempDir::new("mcp-scoped-cwd");
+        fs::write(
+            agent_dir.path().join(MCP_FILE),
+            r#"{
+  "mcpServers": {
+    "re": { "command": "re-mcp", "args": ["serve"], "env": { "B": "2", "A": "1" } },
+    "docs": { "url": "https://mcp.example.com/sse" }
+  }
+}"#,
+        )
+        .unwrap();
+        let project_dir = cwd_dir.path().join(DEFAULT_CONFIG_DIR);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(MCP_FILE),
+            r#"{
+  "mcpServers": {
+    "re": { "enabled": false, "exposure": "direct" },
+    "local": { "command": "local-mcp" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let servers = load_mcp_servers_scoped_in(agent_dir.path(), cwd_dir.path());
+        assert_eq!(servers.len(), 3);
+
+        let re = servers.iter().find(|s| s.name == "re").unwrap();
+        // The override keeps the global command but takes the project's enabled/exposure.
+        assert_eq!(re.command.as_deref(), Some("re-mcp"));
+        assert_eq!(re.env_keys, vec!["A".to_string(), "B".to_string()]);
+        assert!(!re.enabled);
+        assert_eq!(re.exposure_label(), "direct");
+        assert!(re.overridden);
+        assert_eq!(re.scope, ResourceScope::Project);
+
+        let docs = servers.iter().find(|s| s.name == "docs").unwrap();
+        assert_eq!(docs.transport(), "http");
+        assert!(!docs.overridden);
+
+        let local = servers.iter().find(|s| s.name == "local").unwrap();
+        assert_eq!(local.scope, ResourceScope::Project);
+        assert!(!local.overridden);
+        assert_eq!(local.command_line().as_deref(), Some("local-mcp"));
     }
 
     #[test]

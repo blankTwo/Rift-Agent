@@ -237,6 +237,67 @@ pub struct ExtensionMcpItem {
     pub can_delete: bool,
 }
 
+/// MCP 左侧列表的作用域分组（与 pi 一致：全局 `mcp.json` + 项目 `.pi/mcp.json`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpScope {
+    Project,
+    Global,
+}
+
+impl McpScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Project => "项目",
+            Self::Global => "全局",
+        }
+    }
+
+    fn rank(self) -> usize {
+        match self {
+            Self::Project => 0,
+            Self::Global => 1,
+        }
+    }
+}
+
+/// `pi mcp list --json` 探测后的一个服务状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpProbe {
+    pub state: String,
+    pub message: String,
+    pub tools: Vec<String>,
+    pub ok: bool,
+}
+
+/// MCP 页主从布局里的一项：左侧列表显示，右侧详情展示。
+#[derive(Clone, Debug)]
+pub struct McpServerItem {
+    pub name: String,
+    pub scope: McpScope,
+    pub enabled: bool,
+    pub transport: String,
+    pub command_line: Option<String>,
+    pub url: Option<String>,
+    pub env_keys: Vec<String>,
+    pub description: Option<String>,
+    pub exposure: String,
+    pub file_path: String,
+    pub overridden: bool,
+    pub probe: Option<McpProbe>,
+}
+
+impl McpServerItem {
+    /// 列表里那一行用的状态词。
+    pub fn state_label(&self) -> &str {
+        match &self.probe {
+            Some(probe) if probe.ok => "已连接",
+            Some(_) => "连接失败",
+            None if self.enabled => "未检测",
+            None => "已禁用",
+        }
+    }
+}
+
 pub struct McpServerFormProps<'a> {
     pub name_input: &'a Entity<InputState>,
     pub endpoint_input: &'a Entity<InputState>,
@@ -269,6 +330,14 @@ pub enum SettingsModalAction {
     ToggleExtensionMcp(String),
     AddMcpServer,
     DeleteMcpServer(String),
+    // Tab 5: MCP (master-detail)
+    SelectMcpServer(String),
+    SetMcpEnabled { name: String, enabled: bool },
+    SetMcpScopeEnabled { scope: McpScope, enabled: bool },
+    RemoveMcpServer(String),
+    /// 跑一次 `pi mcp list --json` 看看哪些服务真的连得上。
+    ProbeMcpServers,
+    ToggleMcpAddForm,
     // Tab 4: Runtime & Proxy
     ToggleProxyEnabled,
     SaveProxySettings,
@@ -288,6 +357,11 @@ pub struct SettingsModalProps<'a> {
     // Tab 3: Extensions & MCP
     pub extensions_mcp: &'a [ExtensionMcpItem],
     pub mcp_form: McpServerFormProps<'a>,
+    // Tab 5: MCP (master-detail)
+    pub mcp_servers: &'a [McpServerItem],
+    pub mcp_selected: Option<&'a str>,
+    pub mcp_probing: bool,
+    pub mcp_add_open: bool,
     // Tab 4: Runtime & Proxy
     pub proxy_enabled: bool,
     pub proxy_url_input: &'a Entity<InputState>,
@@ -539,58 +613,13 @@ pub fn render_settings_modal<V: 'static>(
                                         .child(Icon::new(IconName::Close).xsmall()),
                                 ),
                         )
-                        // Scrollable Tab Body
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scrollbar()
-                                .p_5()
-                                .child(match props.active_tab {
-                                    SettingsTab::Appearance => render_appearance_tab(
-                                        &props,
-                                        &palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element(),
-                                    SettingsTab::ModelsProviders => render_models_providers_tab(
-                                        &props,
-                                        &palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element(),
-                                    SettingsTab::Plugins => render_plugins_tab(
-                                        &props,
-                                        &palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element(),
-                                    SettingsTab::Skills => render_skills_tab(
-                                        &props,
-                                        &palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element(),
-                                    SettingsTab::Mcp => render_mcp_tab(
-                                        &props,
-                                        &palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element(),
-                                    SettingsTab::RuntimeProxy => render_runtime_proxy_tab(
-                                        &props,
-                                        &palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )
-                                    .into_any_element(),
-                                }),
-                        )
+                        // Tab Body: MCP 页自己管滚动（主从两栏），其余页面统一 padding + 滚动
+                        .child(render_tab_body(
+                            &props,
+                            &palette,
+                            cx,
+                            on_action.clone(),
+                        ))
                         // Footer
                         .child(
                             div()
@@ -636,6 +665,60 @@ pub fn render_settings_modal<V: 'static>(
                         ),
                 ),
         )
+}
+
+// ============================================================================
+// Tab body wrapper
+// ============================================================================
+
+/// 普通页统一 `p_5` + 纵向滚动；MCP 页是主从两栏，自己管滚动。
+fn render_tab_body<V: 'static>(
+    props: &SettingsModalProps<'_>,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let content: AnyElement = match props.active_tab {
+        SettingsTab::Appearance => {
+            render_appearance_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+        SettingsTab::ModelsProviders => {
+            render_models_providers_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+        SettingsTab::Plugins => {
+            render_plugins_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+        SettingsTab::Skills => {
+            render_skills_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+        SettingsTab::Mcp => {
+            render_mcp_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+        SettingsTab::RuntimeProxy => {
+            render_runtime_proxy_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+    };
+
+    if props.active_tab == SettingsTab::Mcp {
+        div()
+            .id("settings-body-mcp")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(content)
+            .into_any_element()
+    } else {
+        div()
+            .id("settings-body")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .p_5()
+            .child(content)
+            .into_any_element()
+    }
 }
 
 // ============================================================================
@@ -1503,34 +1586,503 @@ fn render_skills_tab<V: 'static>(
         }))
 }
 
-/// MCP 服务页：只给模型接上外部工具，不动 pi 自身行为。
+/// MCP 页：左侧按作用域分组的服务列表，右侧选中服务的详情（与 pi mcp list 一致）。
 fn render_mcp_tab<V: 'static>(
     props: &SettingsModalProps<'_>,
     palette: &PiPalette,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
-    let items: Vec<&ExtensionMcpItem> = props
-        .extensions_mcp
-        .iter()
-        .filter(|item| item.kind.is_mcp())
-        .collect();
+    let items = props.mcp_servers;
+    let selected = props
+        .mcp_selected
+        .and_then(|name| items.iter().find(|item| item.name == name))
+        .or_else(|| items.first());
+    let enabled_count = items.iter().filter(|item| item.enabled).count();
+    let total = items.len();
+
+    // ---- 左侧：作用域分组 + 服务行 ----
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for scope in [McpScope::Project, McpScope::Global] {
+        let mut scoped: Vec<&McpServerItem> =
+            items.iter().filter(|item| item.scope == scope).collect();
+        scoped.sort_by_key(|item| item.name.to_lowercase());
+        let on_count = scoped.iter().filter(|item| item.enabled).count();
+        let all_on = !scoped.is_empty() && on_count == scoped.len();
+
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_secondary)
+                        .child(scope.label().to_string()),
+                )
+                .when(!scoped.is_empty(), |row| {
+                    let toggle_scope = on_action.clone();
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{on_count}/{}", scoped.len())),
+                            )
+                            .child(toggle_switch(
+                                ("mcp-scope", scope.rank()),
+                                all_on,
+                                palette,
+                                cx.listener(move |this, _, window, cx| {
+                                    toggle_scope(
+                                        this,
+                                        SettingsModalAction::SetMcpScopeEnabled {
+                                            scope,
+                                            enabled: !all_on,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                })
+                .into_any_element(),
+        );
+
+        if scoped.is_empty() {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("没有服务器")
+                    .into_any_element(),
+            );
+            continue;
+        }
+
+        for (idx, item) in scoped.iter().enumerate() {
+            let name = item.name.clone();
+            let is_selected = selected.map(|s| s.name == item.name).unwrap_or(false);
+            let on_select = on_action.clone();
+            rows.push(
+                div()
+                    .id(("mcp-row", idx + scope.rank() * 100))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(radius_sm())
+                    .cursor_pointer()
+                    .when(is_selected, |row| row.bg(palette.panel_bg))
+                    .hover(|s| s.bg(palette.hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_select(
+                            this,
+                            SettingsModalAction::SelectMcpServer(name.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if item.enabled {
+                                palette.accent
+                            } else {
+                                palette.border
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(if is_selected {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .child(item.name.clone()),
+                            )
+                            .when(!item.enabled, |cell| {
+                                cell.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child("已禁用"),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let on_add_toggle = on_action.clone();
+    let left = div()
+        .w(px(232.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .border_r_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(rows),
+        )
+        .child(
+            div().border_t_1().border_color(palette.border_subtle).p_2().child(
+                Button::new("mcp-add-toggle")
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .label(if props.mcp_add_open {
+                        "收起添加"
+                    } else {
+                        "+ 添加 MCP"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_add_toggle(this, SettingsModalAction::ToggleMcpAddForm, window, cx);
+                    })),
+            ),
+        );
+
+    // ---- 右侧：选中服务详情 ----
+    let right = div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .when(selected.is_none(), |panel| {
+            panel.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(empty_notice(
+                        "还没有配置 MCP 服务。点左下角「+ 添加 MCP」填名字和启动命令或 URL 就能加上。",
+                        palette,
+                    ))
+                    .when(props.mcp_add_open, |body| {
+                        body.child(mcp_add_form(
+                            &props.mcp_form,
+                            palette,
+                            cx,
+                            on_action.clone(),
+                        ))
+                    }),
+            )
+        })
+        .when_some(selected, |panel, item| {
+            let on_probe = on_action.clone();
+            let on_remove_name = item.name.clone();
+            let on_remove = on_action.clone();
+            let on_toggle_name = item.name.clone();
+            let on_toggle_value = !item.enabled;
+            let on_toggle = on_action.clone();
+            let probing = props.mcp_probing;
+
+            let mut detail_rows: Vec<AnyElement> = Vec::new();
+            detail_rows.push(mcp_detail_row(
+                "状态",
+                palette,
+                status_pill(
+                    item.state_label(),
+                    item.probe.as_ref().map(|p| p.ok).unwrap_or(item.enabled),
+                    palette,
+                )
+                .into_any_element(),
+            ));
+            detail_rows.push(mcp_detail_row(
+                "连接",
+                palette,
+                div()
+                    .when(probing, |line| {
+                        line.child(div().text_color(palette.accent).child("正在连接…"))
+                    })
+                    .when(!probing, |line| {
+                        line.child(match &item.probe {
+                            Some(probe) => probe.message.clone(),
+                            None => "尚未测试。点右上「测试连接」让 pi 真的连一次。".to_string(),
+                        })
+                    })
+                    .into_any_element(),
+            ));
+            detail_rows.push(mcp_detail_row(
+                "传输方式",
+                palette,
+                div().child(item.transport.clone()).into_any_element(),
+            ));
+            detail_rows.push(mcp_detail_row(
+                "命令",
+                palette,
+                div()
+                    .child(item.command_line.clone().unwrap_or_else(|| "—".to_string()))
+                    .into_any_element(),
+            ));
+            if let Some(url) = item.url.clone() {
+                detail_rows.push(mcp_detail_row(
+                    "URL",
+                    palette,
+                    div().child(url).into_any_element(),
+                ));
+            }
+            detail_rows.push(mcp_detail_row(
+                "环境变量",
+                palette,
+                if item.env_keys.is_empty() {
+                    div().child("—").into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(
+                            item.env_keys
+                                .iter()
+                                .map(|key| badge_pill(key, palette).into_any_element()),
+                        )
+                        .into_any_element()
+                },
+            ));
+            detail_rows.push(mcp_detail_row(
+                "工具",
+                palette,
+                match &item.probe {
+                    Some(probe) if !probe.tools.is_empty() => div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(
+                                    probe
+                                        .tools
+                                        .iter()
+                                        .map(|tool| badge_pill(tool, palette).into_any_element()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.text_muted)
+                                .child(format!(
+                                    "暴露方式 {}：模型默认只看到服务名与简介。",
+                                    item.exposure
+                                )),
+                        )
+                        .into_any_element(),
+                    Some(_) => div().child("该服务没有提供工具").into_any_element(),
+                    None => div()
+                        .text_color(palette.text_muted)
+                        .child("需要先测试连接")
+                        .into_any_element(),
+                },
+            ));
+            detail_rows.push(mcp_detail_row(
+                "作用域",
+                palette,
+                div()
+                    .child(match (item.scope, item.overridden) {
+                        (McpScope::Project, true) => "项目（覆盖全局条目的启用与暴露方式）".to_string(),
+                        (McpScope::Project, false) => "项目".to_string(),
+                        (McpScope::Global, _) => "全局".to_string(),
+                    })
+                    .into_any_element(),
+            ));
+            detail_rows.push(mcp_detail_row(
+                "文件",
+                palette,
+                div().child(item.file_path.clone()).into_any_element(),
+            ));
+
+            panel
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(badge_pill(item.scope.label(), palette))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(item.name.clone()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("mcp-probe-btn")
+                                .ghost()
+                                .small()
+                                .label(if probing { "测试中…" } else { "测试连接" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_probe(this, SettingsModalAction::ProbeMcpServers, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mcp-remove-btn")
+                                .ghost()
+                                .small()
+                                .label("移除")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_remove(
+                                        this,
+                                        SettingsModalAction::RemoveMcpServer(
+                                            on_remove_name.clone(),
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(toggle_switch(
+                            "mcp-detail-toggle",
+                            item.enabled,
+                            palette,
+                            cx.listener(move |this, _, window, cx| {
+                                on_toggle(
+                                    this,
+                                    SettingsModalAction::SetMcpEnabled {
+                                        name: on_toggle_name.clone(),
+                                        enabled: on_toggle_value,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(detail_rows)
+                        .when(props.mcp_add_open, |body| {
+                            body.child(
+                                div()
+                                    .mt_3()
+                                    .child(mcp_add_form(
+                                        &props.mcp_form,
+                                        palette,
+                                        cx,
+                                        on_action.clone(),
+                                    )),
+                            )
+                        }),
+                )
+        });
+
+    let on_refresh = on_action.clone();
+    let probing = props.mcp_probing;
 
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(section_title("MCP 工具服务", palette))
-        .when(items.is_empty(), |this| {
-            this.child(empty_notice(
-                "还没有配置 MCP 服务。在下面填名字和启动命令或 URL 就能加上。",
-                palette,
-            ))
-        })
-        .children(items.iter().enumerate().map(|(idx, item)| {
-            extension_item_row("mcp", idx, item, palette, cx, on_action.clone())
-        }))
-        .child(mcp_add_form(&props.mcp_form, palette, cx, on_action))
+        .h_full()
+        .min_h_0()
+        .w_full()
+        .child(div().flex().flex_row().flex_1().min_h_0().child(left).child(right))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!("已开启 {enabled_count}/{total} 个服务器")),
+                )
+                .child(
+                    Button::new("mcp-refresh-btn")
+                        .ghost()
+                        .small()
+                        .label(if probing { "刷新中…" } else { "刷新" })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_refresh(this, SettingsModalAction::ProbeMcpServers, window, cx);
+                        })),
+                ),
+        )
+}
+
+/// MCP 详情里的一行：左侧固定宽度标签，右侧可换行的值。
+fn mcp_detail_row(
+    label: &str,
+    palette: &PiPalette,
+    value: impl IntoElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap_4()
+        .py_1p5()
+        .child(
+            div()
+                .w(px(78.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(value),
+        )
+        .into_any_element()
 }
 
 /// 插件页 / MCP 页共用的一行：名字 + 种类徽章 + 作用域 + 描述 + 开关或状态。

@@ -15,7 +15,7 @@ src/
 │   └── clipboard.rs         # System clipboard writer (clip / pbcopy / wl-copy / xclip / xsel)
 ├── config/
 │   ├── mod.rs               # Config module exports
-│   └── pi_config.rs         # ~/.pi/agent settings.json, models.json, mcp.json read/write, resource discovery, desktop-ui.json
+│   └── pi_config.rs         # ~/.pi/agent settings.json, models.json, mcp.json (global + project) read/write, resource discovery, desktop-ui.json
 ├── rpc/
 │   ├── mod.rs               # Public RPC exports
 │   ├── types.rs             # Serde protocol types matching pi's rpc-types.ts & json-event.ts
@@ -34,7 +34,7 @@ src/
     ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Queue/Abort
     ├── inspector.rs         # Right panel: Changes (N), Files, and the session branch Tree tab
     ├── modals.rs            # Command palette (Ctrl+K) + model & thinking pickers
-    ├── settings_modal.rs    # Settings modal: appearance, models/providers, plugins, skills, MCP, runtime/proxy
+    ├── settings_modal.rs    # Settings modal: appearance, models/providers, plugins, skills, MCP (master/detail), runtime/proxy
     └── extension_dialog.rs  # Modal overlay for extension_ui_request (select, confirm, input, editor)
 ```
 
@@ -77,6 +77,17 @@ Settings → 模型与服务商 → 添加自定义服务商 has a **获取模�
 - while editing an existing provider the stored `apiKey` from `models.json` is reused, so the key field can stay blank.
 
 The parser tolerates `data` / `models` / `result` / bare-array payloads, string entries, OpenRouter's `top_provider.context_length`, Ollama's `meta.n_ctx_train`, and several `id` spellings (`id`, `model`, `name`, `slug`).
+
+### MCP tab: master/detail like `pi mcp list`
+
+Settings → MCP is a two-column view, not a flat list:
+
+- **left**: servers grouped by scope (`项目` for `<cwd>/.pi/mcp.json`, `全局` for `<agentDir>/mcp.json`), each with a status dot, plus a per-scope master switch and `+ 添加 MCP`;
+- **right**: the selected server — 状态 / 连接 / 传输方式 / 命令 / URL / 环境变量 / 工具 / 作用域 / 文件 — with **测试连接**, **移除**, and an enable switch in the header.
+
+`测试连接` (and `刷新` in the footer) runs the real `pi mcp list --json`, so 状态 and 工具 are what pi actually connected to, not what the file claims. `环境变量` lists variable *names* only — values never leave `mcp.json`.
+
+Project entries that only set `enabled` / `exposure` are merged onto their global twin the way pi resolves them (`pi_config::load_mcp_servers_scoped`), so toggling such a server writes to the project file while `移除` deletes only the override.
 
 ## Persisted UI Preferences
 

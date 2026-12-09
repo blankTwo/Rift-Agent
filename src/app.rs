@@ -23,6 +23,7 @@ use crate::rpc::{
     ForkMessagesData, ModelInfo, RpcClient, RpcClientConfig, RpcCommand, RpcNotification,
     RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel, TreeData,
 };
+use crate::rpc::process::PiRuntime;
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
 use crate::ui::chat_view::{
@@ -46,8 +47,8 @@ use crate::ui::modals::{
 };
 use crate::ui::settings_modal::{
     render_settings_modal, CustomProviderFormProps, CustomProviderItem,
-    ExtensionMcpItem, ExtensionMcpKind, McpServerFormProps, ProviderProtocol, SettingsModalAction,
-    SettingsModalProps, SettingsTab, UiFontScale,
+    ExtensionMcpItem, ExtensionMcpKind, McpProbe, McpScope, McpServerFormProps, McpServerItem,
+    ProviderProtocol, SettingsModalAction, SettingsModalProps, SettingsTab, UiFontScale,
 };
 use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
@@ -174,6 +175,13 @@ pub struct PiDesktopApp {
     custom_models_fetching: bool,
     custom_models_error: Option<String>,
     extensions_mcp: Vec<ExtensionMcpItem>,
+    /// MCP 配置（全局 + 项目），MCP 页主从布局的依据。
+    mcp_entries: Vec<McpServerEntry>,
+    /// `pi mcp list --json` 的探测结果，键为服务名。
+    mcp_probes: HashMap<String, McpProbe>,
+    mcp_probing: bool,
+    mcp_selected: Option<String>,
+    mcp_add_open: bool,
     mcp_name_input: Entity<InputState>,
     mcp_endpoint_input: Entity<InputState>,
     proxy_enabled: bool,
@@ -364,6 +372,11 @@ impl PiDesktopApp {
             custom_models_fetching: false,
             custom_models_error: None,
             extensions_mcp,
+            mcp_entries: pi_config::load_mcp_servers_scoped(&cwd),
+            mcp_probes: HashMap::new(),
+            mcp_probing: false,
+            mcp_selected: None,
+            mcp_add_open: false,
             mcp_name_input,
             mcp_endpoint_input,
             proxy_enabled,
@@ -382,6 +395,7 @@ impl PiDesktopApp {
         };
 
         app.refresh_sessions(cx);
+        app.reload_mcp_servers(&cwd);
         app.connect_tab_rpc(live_tab_id.clone(), cx);
         app.refresh_tab_workspace(live_tab_id, cx);
         app.start_prism_animation(cx);
@@ -445,6 +459,47 @@ impl PiDesktopApp {
         self.custom_providers = load_custom_provider_items();
         let cwd = self.active_tab().cwd.clone();
         self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+        self.reload_mcp_servers(&cwd);
+    }
+
+    /// Re-read `<agentDir>/mcp.json` + `<cwd>/.pi/mcp.json` and keep the selection valid.
+    fn reload_mcp_servers(&mut self, cwd: &Path) {
+        self.mcp_entries = pi_config::load_mcp_servers_scoped(cwd);
+        let still_there = self
+            .mcp_selected
+            .as_deref()
+            .map(|name| self.mcp_entries.iter().any(|entry| entry.name == name))
+            .unwrap_or(false);
+        if !still_there {
+            self.mcp_selected = self.mcp_entries.first().map(|entry| entry.name.clone());
+        }
+        // Drop probes for servers that are gone so the detail pane stays honest.
+        let names: HashSet<&str> = self.mcp_entries.iter().map(|e| e.name.as_str()).collect();
+        self.mcp_probes.retain(|name, _| names.contains(name.as_str()));
+    }
+
+    /// Config entries -> the master-detail items the settings modal renders.
+    fn mcp_items(&self) -> Vec<McpServerItem> {
+        self.mcp_entries
+            .iter()
+            .map(|entry| McpServerItem {
+                name: entry.name.clone(),
+                scope: match entry.scope {
+                    ResourceScope::Project => McpScope::Project,
+                    ResourceScope::Global => McpScope::Global,
+                },
+                enabled: entry.enabled,
+                transport: entry.transport().to_string(),
+                command_line: entry.command_line(),
+                url: entry.url.clone(),
+                env_keys: entry.env_keys.clone(),
+                description: entry.description.clone(),
+                exposure: entry.exposure_label().to_string(),
+                file_path: entry.source_path.to_string_lossy().to_string(),
+                overridden: entry.overridden,
+                probe: self.mcp_probes.get(&entry.name).cloned(),
+            })
+            .collect()
     }
 
     fn active_tab(&self) -> &TabSession {
@@ -2845,6 +2900,7 @@ impl PiDesktopApp {
                         Ok(_) => {
                             let cwd = self.active_tab().cwd.clone();
                             self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                            self.reload_mcp_servers(&cwd);
                             self.show_toast(
                                 format!(
                                     "MCP 服务 {} 已{}",
@@ -2878,11 +2934,8 @@ impl PiDesktopApp {
                 let entry = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
                     McpServerEntry {
                         name: name.clone(),
-                        command: None,
-                        args: Vec::new(),
                         url: Some(endpoint),
-                        description: None,
-                        enabled: true,
+                        ..Default::default()
                     }
                 } else {
                     let mut parts = endpoint.split_whitespace();
@@ -2892,15 +2945,16 @@ impl PiDesktopApp {
                         name: name.clone(),
                         command: cmd,
                         args,
-                        url: None,
-                        description: None,
-                        enabled: true,
+                        ..Default::default()
                     }
                 };
                 match pi_config::upsert_mcp_server(&entry) {
                     Ok(()) => {
                         let cwd = self.active_tab().cwd.clone();
                         self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                        self.reload_mcp_servers(&cwd);
+                        self.mcp_selected = Some(name.clone());
+                        self.mcp_probes.remove(&name);
                         self.mcp_name_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         self.mcp_endpoint_input
@@ -2919,6 +2973,8 @@ impl PiDesktopApp {
                     Ok(_) => {
                         let cwd = self.active_tab().cwd.clone();
                         self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                        self.reload_mcp_servers(&cwd);
+                        self.mcp_probes.remove(&name);
                         self.show_toast(format!("已删除 MCP 服务 {name}"), false, cx);
                         return;
                     }
@@ -2927,6 +2983,142 @@ impl PiDesktopApp {
                         return;
                     }
                 }
+            }
+            SettingsModalAction::SelectMcpServer(name) => {
+                self.mcp_selected = Some(name);
+            }
+            SettingsModalAction::SetMcpEnabled { name, enabled } => {
+                let Some(path) = self
+                    .mcp_entries
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .map(|entry| entry.source_path.clone())
+                else {
+                    self.show_toast(format!("找不到 MCP 服务 {name}"), true, cx);
+                    return;
+                };
+                match pi_config::set_mcp_server_enabled_at(&path, &name, enabled) {
+                    Ok(_) => {
+                        let cwd = self.active_tab().cwd.clone();
+                        self.reload_mcp_servers(&cwd);
+                        self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("切换 MCP 状态失败：{err}"), true, cx);
+                        return;
+                    }
+                }
+            }
+            SettingsModalAction::SetMcpScopeEnabled { scope, enabled } => {
+                let targets: Vec<(String, PathBuf)> = self
+                    .mcp_entries
+                    .iter()
+                    .filter(|entry| {
+                        let entry_scope = match entry.scope {
+                            ResourceScope::Project => McpScope::Project,
+                            ResourceScope::Global => McpScope::Global,
+                        };
+                        entry_scope == scope && entry.enabled != enabled
+                    })
+                    .map(|entry| (entry.name.clone(), entry.source_path.clone()))
+                    .collect();
+                let mut failed = 0usize;
+                for (name, path) in &targets {
+                    if pi_config::set_mcp_server_enabled_at(path, name, enabled).is_err() {
+                        failed += 1;
+                    }
+                }
+                let cwd = self.active_tab().cwd.clone();
+                self.reload_mcp_servers(&cwd);
+                self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                if failed > 0 {
+                    self.show_toast(format!("{failed} 个 MCP 服务写入失败"), true, cx);
+                } else {
+                    self.show_toast(
+                        format!(
+                            "{} 作用域已{} {} 个服务",
+                            scope.label(),
+                            if enabled { "开启" } else { "关闭" },
+                            targets.len()
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+            }
+            SettingsModalAction::RemoveMcpServer(name) => {
+                let Some(entry) = self
+                    .mcp_entries
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .cloned()
+                else {
+                    self.show_toast(format!("找不到 MCP 服务 {name}"), true, cx);
+                    return;
+                };
+                match pi_config::delete_mcp_server_at(&entry.source_path, &name) {
+                    Ok(true) => {
+                        let cwd = self.active_tab().cwd.clone();
+                        self.mcp_probes.remove(&name);
+                        self.reload_mcp_servers(&cwd);
+                        self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
+                        self.show_toast(
+                            if entry.overridden {
+                                format!("已删除 {name} 的项目覆盖")
+                            } else {
+                                format!("已从 {} 删除 {name}", entry.source_path.to_string_lossy())
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Ok(false) => {
+                        self.show_toast(format!("{} 里没有 {name}", entry.source_path.to_string_lossy()), true, cx);
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("删除 MCP 服务失败：{err}"), true, cx);
+                    }
+                }
+            }
+            SettingsModalAction::ToggleMcpAddForm => {
+                self.mcp_add_open = !self.mcp_add_open;
+            }
+            SettingsModalAction::ProbeMcpServers => {
+                if self.mcp_probing {
+                    return;
+                }
+                self.mcp_probing = true;
+                let cwd = self.active_tab().cwd.clone();
+                let rt = self.tokio_rt.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = probe_mcp_servers(&cwd).await;
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(result) = rx.await {
+                        let _ = this.update(cx, |app, cx| {
+                            app.mcp_probing = false;
+                            match result {
+                                Ok(probes) => {
+                                    let connected = probes.values().filter(|p| p.ok).count();
+                                    let total = probes.len();
+                                    app.mcp_probes = probes;
+                                    app.show_toast(
+                                        format!("MCP 测试完成：{connected}/{total} 个服务已连接"),
+                                        connected != total,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    app.show_toast(format!("MCP 测试失败：{err}"), true, cx);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             SettingsModalAction::ToggleProxyEnabled => {
                 self.proxy_enabled = !self.proxy_enabled;
@@ -3526,6 +3718,8 @@ impl Render for PiDesktopApp {
                 let selected_model_ids =
                     model_discovery::split_model_ids(&self.custom_model_ids_input.read(cx).value());
                 let models_error_ref = self.custom_models_error.as_deref();
+                let mcp_items = self.mcp_items();
+                let mcp_selected_ref = self.mcp_selected.as_deref();
                 this.child(render_settings_modal(
                     SettingsModalProps {
                         active_tab: self.settings_active_tab,
@@ -3554,6 +3748,10 @@ impl Render for PiDesktopApp {
                             name_input: &self.mcp_name_input,
                             endpoint_input: &self.mcp_endpoint_input,
                         },
+                        mcp_servers: &mcp_items,
+                        mcp_selected: mcp_selected_ref,
+                        mcp_probing: self.mcp_probing,
+                        mcp_add_open: self.mcp_add_open,
                         proxy_enabled: self.proxy_enabled,
                         proxy_url_input: &self.proxy_url_input,
                         agent_dir: &self.agent_dir_label,
@@ -3632,6 +3830,90 @@ fn load_custom_provider_items() -> Vec<CustomProviderItem> {
             }
         })
         .collect()
+}
+
+/// `pi mcp list --json` 真的连一次所有服务，把状态/工具反过来给 UI。
+async fn probe_mcp_servers(cwd: &Path) -> Result<HashMap<String, McpProbe>, String> {
+    let runtime = PiRuntime::discover().map_err(|err| err.to_string())?;
+    let mut cmd = runtime.command();
+    cmd.arg("mcp").arg("list").arg("--json");
+    cmd.current_dir(cwd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "连接测试超时（120s）".to_string())?
+        .map_err(|err| err.to_string())?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let Some(json_start) = stdout.find('{') else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("pi mcp list 没有输出 JSON：{}", stderr.trim()));
+    };
+    let value: serde_json::Value = serde_json::from_str(stdout[json_start..].trim())
+        .map_err(|err| format!("解析 pi mcp list 输出失败：{err}"))?;
+
+    let mut probes = HashMap::new();
+    let Some(servers) = value.get("servers").and_then(serde_json::Value::as_array) else {
+        return Ok(probes);
+    };
+    for server in servers {
+        let Some(name) = server.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let state = server
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let enabled = server
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let error = server
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let tools: Vec<String> = server
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|tool| tool.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ok = state == "connected";
+        let message = if ok {
+            format!("已连接，提供 {} 个工具。", tools.len())
+        } else if state == "needs-auth" {
+            format!("需要登录：pi mcp login {name}")
+        } else if !enabled || state == "disabled" {
+            "已禁用，不会连接。".to_string()
+        } else if let Some(error) = error {
+            error
+        } else {
+            state.clone()
+        };
+        probes.insert(
+            name.to_string(),
+            McpProbe {
+                state,
+                message,
+                tools,
+                ok,
+            },
+        );
+    }
+
+    Ok(probes)
 }
 
 fn load_extensions_and_mcp_items(cwd: &Path) -> Vec<ExtensionMcpItem> {

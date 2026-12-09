@@ -67,6 +67,39 @@ impl PiRuntime {
 
         Err(ProcessError::RuntimeNotFound)
     }
+
+    /// A `tokio` command that runs this runtime with the given args (no `--mode rpc` applied).
+    pub fn command(&self) -> Command {
+        match self {
+            Self::NodeScript { node_bin, cli_js } => {
+                let mut cmd = Command::new(node_bin);
+                cmd.arg(cli_js);
+                cmd
+            }
+            Self::Binary { bin } => {
+                // On Windows, .cmd/.bat shims must be invoked via cmd.exe /C or directly if .exe
+                #[cfg(windows)]
+                {
+                    let is_batch = bin
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+                        .unwrap_or(false);
+                    if is_batch {
+                        let mut cmd = Command::new("cmd.exe");
+                        cmd.arg("/C").arg(bin);
+                        cmd
+                    } else {
+                        Command::new(bin)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    Command::new(bin)
+                }
+            }
+        }
+    }
 }
 
 /// Options for spawning a `pi --mode rpc` child process.
@@ -104,35 +137,7 @@ impl PiProcess {
             None => PiRuntime::discover()?,
         };
 
-        let mut cmd = match &runtime {
-            PiRuntime::NodeScript { node_bin, cli_js } => {
-                let mut c = Command::new(node_bin);
-                c.arg(cli_js);
-                c
-            }
-            PiRuntime::Binary { bin } => {
-                // On Windows, .cmd/.bat shims must be invoked via cmd.exe /C or directly if .exe
-                #[cfg(windows)]
-                {
-                    let is_batch = bin
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-                        .unwrap_or(false);
-                    if is_batch {
-                        let mut c = Command::new("cmd.exe");
-                        c.arg("/C").arg(bin);
-                        c
-                    } else {
-                        Command::new(bin)
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    Command::new(bin)
-                }
-            }
-        };
+        let mut cmd = runtime.command();
 
         cmd.arg("--mode").arg("rpc");
         if let Some(session_path) = &options.session_path {
