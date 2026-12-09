@@ -253,13 +253,13 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Plugins),
         },
         PaletteCommandEntry {
-            title: "设置：Skills",
+            title: "设置：技能 (Skills)",
             desc: "已安装的 Skills 技能包",
             category: "设置",
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Skills),
         },
         PaletteCommandEntry {
-            title: "设置：MCP",
+            title: "设置：工具 (MCP)",
             desc: "MCP 工具服务（mcp.json）与添加服务",
             category: "设置",
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Mcp),
