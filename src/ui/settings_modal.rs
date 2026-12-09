@@ -34,7 +34,7 @@ impl SettingsTab {
             Self::ModelsProviders => "模型",
             Self::Plugins => "插件",
             Self::Skills => "技能",
-            Self::Mcp => "工具",
+            Self::Mcp => "MCP",
             Self::RuntimeProxy => "代理",
         }
     }
@@ -45,7 +45,7 @@ impl SettingsTab {
             Self::ModelsProviders => "模型与服务商：自定义服务商 (models.json) 与默认模型",
             Self::Plugins => "已安装的 Extensions、Agents 与 NPM 包",
             Self::Skills => "已安装的 Skills：按需加载的领域能力包",
-            Self::Mcp => "MCP 工具服务（mcp.json）：给模型接上外部工具",
+            Self::Mcp => "MCP 服务（mcp.json）：给模型接上外部工具",
             Self::RuntimeProxy => "运行时与代理：HTTP 代理与 Pi CLI 运行时配置",
         }
     }

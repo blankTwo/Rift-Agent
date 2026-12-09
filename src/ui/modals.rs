@@ -259,7 +259,7 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Skills),
         },
         PaletteCommandEntry {
-            title: "设置：工具 (MCP)",
+            title: "设置：MCP",
             desc: "MCP 工具服务（mcp.json）与添加服务",
             category: "设置",
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Mcp),
