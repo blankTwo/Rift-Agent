@@ -1,10 +1,10 @@
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
     input::{Input, InputState},
     Icon, IconName, Sizable,
 };
 use gpui_kit::*;
 
+use super::glass::{glass_button, glass_emphasis, GLASS_GAP};
 use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
 
 /// Active modal request derived from `extension_ui_request`.
@@ -259,8 +259,7 @@ pub fn render_extension_dialog<V: 'static>(
                                             .child("点击任意选项进行选择"),
                                     )
                                     .child(
-                                        Button::new("ext-select-cancel")
-                                            .ghost()
+                                        glass_button("ext-select-cancel", &palette, cx)
                                             .small()
                                             .label("取消")
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -314,10 +313,9 @@ pub fn render_extension_dialog<V: 'static>(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap(px(GLASS_GAP))
                                             .child(
-                                                Button::new("ext-confirm-no")
-                                                    .ghost()
+                                                glass_button("ext-confirm-no", &palette, cx)
                                                     .small()
                                                     .label("取消")
                                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -333,8 +331,7 @@ pub fn render_extension_dialog<V: 'static>(
                                                     })),
                                             )
                                             .child(
-                                                Button::new("ext-confirm-yes")
-                                                    .primary()
+                                                glass_emphasis("ext-confirm-yes", &palette, cx)
                                                     .small()
                                                     .label("确认")
                                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -397,10 +394,9 @@ pub fn render_extension_dialog<V: 'static>(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap(px(GLASS_GAP))
                                             .child(
-                                                Button::new("ext-input-cancel")
-                                                    .ghost()
+                                                glass_button("ext-input-cancel", &palette, cx)
                                                     .small()
                                                     .label("取消")
                                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -415,8 +411,7 @@ pub fn render_extension_dialog<V: 'static>(
                                                     })),
                                             )
                                             .child(
-                                                Button::new("ext-input-submit")
-                                                    .primary()
+                                                glass_emphasis("ext-input-submit", &palette, cx)
                                                     .small()
                                                     .label("提交")
                                                     .on_click(cx.listener(move |this, _, window, cx| {

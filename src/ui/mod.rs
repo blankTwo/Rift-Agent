@@ -1,8 +1,10 @@
 pub mod chat_view;
 pub mod composer;
 pub mod extension_dialog;
+pub mod glass;
 pub mod inspector;
 pub mod modals;
+pub mod purge_drawer;
 pub mod settings_modal;
 pub mod sidebar;
 pub mod theme;

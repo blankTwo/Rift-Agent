@@ -1,5 +1,4 @@
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
     input::{Input, InputState},
     scroll::ScrollableElement,
     Icon, IconName, Sizable,
@@ -9,6 +8,7 @@ use gpui_kit::*;
 
 use crate::rpc::ThinkingLevel;
 
+use super::glass::{glass_button, glass_search_field, GLASS_H_MD};
 use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
 
 // ============================================================================
@@ -485,22 +485,29 @@ pub fn render_command_palette<V: 'static>(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(8.0))
                                 .px_4()
                                 .py_2p5()
                                 .border_b_1()
                                 .border_color(palette.border_subtle)
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .xsmall()
-                                        .text_color(palette.accent),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(props.search_input).appearance(false)),
-                                )
+                                .child({
+                                    let input = props.search_input.clone();
+                                    glass_search_field(
+                                        "command-palette-search",
+                                        &palette,
+                                        !props.query.is_empty(),
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(props.search_input).appearance(false),
+                                        ),
+                                        move |_, window, cx| {
+                                            input.update(cx, |state, cx| {
+                                                state.set_value("", window, cx);
+                                            });
+                                        },
+                                    )
+                                    .height(GLASS_H_MD)
+                                    .w_full()
+                                })
                                 .child(
                                     div()
                                         .id("cmd-palette-esc")
@@ -517,7 +524,7 @@ pub fn render_command_palette<V: 'static>(
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_close_esc(this, CommandPaletteAction::Close, window, cx);
                                         }))
-                                        .child("×"),
+                                        .child("关闭"),
                                 ),
                         )
                         // Results list
@@ -963,8 +970,7 @@ pub fn render_model_picker_popover<V: 'static>(
                                 .border_t_1()
                                 .border_color(palette.border_subtle)
                                 .child(
-                                    Button::new("model-picker-add-3p")
-                                        .ghost()
+                                    glass_button("model-picker-add-3p", &palette, cx)
                                         .small()
                                         .icon(IconName::Plus)
                                         .label("配置 / 添加第三方模型")

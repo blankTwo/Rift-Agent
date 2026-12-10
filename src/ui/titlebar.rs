@@ -4,7 +4,8 @@ use gpui_kit::component::{Icon, IconName, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::theme::{lg_specular_border_bg, PiPalette, TITLEBAR_HEIGHT};
+use super::glass::{glass_search_field, GLASS_H_SM};
+use super::theme::{PiPalette, TITLEBAR_HEIGHT};
 
 fn app_icon_image() -> Arc<Image> {
     static APP_ICON: OnceLock<Arc<Image>> = OnceLock::new();
@@ -38,6 +39,8 @@ pub enum TitlebarAction {
     NewTab,
     OpenCommandSearch,
     ToggleInspector,
+    /// Open or close the right-hand pi-purge status drawer.
+    TogglePurgeDrawer,
     PickWorkspace,
 }
 
@@ -48,6 +51,9 @@ pub struct TitlebarViewProps<'a> {
     pub sidebar_open: bool,
     pub inspector_open: bool,
     pub changes_count: usize,
+    pub purge_drawer_open: bool,
+    /// Extension last reported the session switch as on.
+    pub purge_on: bool,
 }
 
 pub fn render_titlebar<V: 'static>(
@@ -60,6 +66,7 @@ pub fn render_titlebar<V: 'static>(
     let on_toggle_sidebar = on_action.clone();
     let on_cmd_search = on_action.clone();
     let on_toggle_inspector = on_action.clone();
+    let on_toggle_purge = on_action.clone();
     let on_pick_workspace = on_action.clone();
     let active_tab = props
         .tabs
@@ -184,40 +191,24 @@ pub fn render_titlebar<V: 'static>(
                         )
                     }),
             )
-            // Center: Apple Liquid Glass Command Search Trigger with 1px specular rim
+            // Center: 32px glass search. The titlebar itself holds no text;
+            // the clear drop lives on the command field this opens.
             .child(
-                div()
-                    .flex_shrink_0()
-                    .p(px(1.0))
-                    .rounded_full()
-                    .bg(lg_specular_border_bg(&palette))
-                    .child(
-                        div()
-                            .id("command-search-trigger")
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w(px(236.0))
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(palette.lg_surface_elevated)
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(palette.hover_bg)
-                                    .text_color(palette.text_primary)
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_cmd_search(this, TitlebarAction::OpenCommandSearch, window, cx);
-                            }))
-                            .child(Icon::new(IconName::Search).size(px(12.0)))
-                            .child("搜索命令与会话..."),
-                    ),
+                glass_search_field(
+                    "command-search-trigger",
+                    &palette,
+                    false,
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("搜索命令与会话..."),
+                    |_, _, _| {},
+                )
+                .height(GLASS_H_SM)
+                .width(236.0)
+                .on_activate(cx.listener(move |this, _, window, cx| {
+                    on_cmd_search(this, TitlebarAction::OpenCommandSearch, window, cx);
+                })),
             )
             // Right: Workspace badge, Git branch pill, Inspector toggle icon
             .child(
@@ -279,6 +270,52 @@ pub fn render_titlebar<V: 'static>(
                                 .child(div().max_w(px(110.0)).truncate().child(branch.to_string())),
                         )
                     })
+                    .child(
+                        div()
+                            .id("toggle-purge-drawer-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded_full()
+                            .bg(if props.purge_drawer_open {
+                                palette.lg_pill
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if props.purge_drawer_open || props.purge_on {
+                                palette.border
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .text_color(if props.purge_on {
+                                palette.accent
+                            } else if props.purge_drawer_open {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(palette.lg_pill)
+                                    .border_color(palette.border)
+                                    .text_color(palette.text_primary)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_toggle_purge(
+                                    this,
+                                    TitlebarAction::TogglePurgeDrawer,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(IconName::CircleCheck).xsmall()),
+                    )
                     .child(
                         div()
                             .id("toggle-inspector-btn")

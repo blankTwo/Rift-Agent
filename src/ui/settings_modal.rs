@@ -1,5 +1,4 @@
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
     input::{Input, InputState},
     scroll::ScrollableElement,
     Icon, IconName, Sizable,
@@ -7,6 +6,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::glass::{glass_button, glass_emphasis, glass_segmented, glass_switch, GlassSegment, GLASS_GAP};
 use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
 use crate::config::model_discovery::DiscoveredModel;
 
@@ -42,7 +42,7 @@ impl SettingsTab {
     pub fn subtitle(&self) -> &'static str {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
-            Self::ModelsProviders => "模型与服务商：自定义服务商 (models.json) 与默认模型",
+            Self::ModelsProviders => "新会话的默认模型，以及自定义服务商",
             Self::Plugins => "已安装的 Extensions、Agents 与 NPM 包",
             Self::Skills => "已安装的 Skills：按需加载的领域能力包",
             Self::Mcp => "MCP 服务（mcp.json）：给模型接上外部工具",
@@ -234,7 +234,9 @@ pub struct PluginItem {
 
 impl PluginItem {
     pub fn state_label(&self) -> &'static str {
-        if !self.enabled {
+        if self.scope == McpScope::Bundled {
+            "内置"
+        } else if !self.enabled {
             "已停用"
         } else if self.can_toggle {
             "已启用"
@@ -249,6 +251,8 @@ impl PluginItem {
 pub enum McpScope {
     Project,
     Global,
+    /// Shipped with the desktop client. Not a file the user installed.
+    Bundled,
 }
 
 impl McpScope {
@@ -256,13 +260,15 @@ impl McpScope {
         match self {
             Self::Project => "项目",
             Self::Global => "全局",
+            Self::Bundled => "内置",
         }
     }
 
     pub fn rank(self) -> usize {
         match self {
-            Self::Project => 0,
-            Self::Global => 1,
+            Self::Bundled => 0,
+            Self::Project => 1,
+            Self::Global => 2,
         }
     }
 }
@@ -349,6 +355,8 @@ pub enum SettingsModalAction {
     RescanPlugins,
     /// 重连 RPC，让新装的扩展真正加载。
     ReloadPluginSession,
+    /// 向当前会话发送 `/purge status`，把回报显示在详情里。
+    ViewPurgeStatus,
     /// 跑 `pi install <spec>`。
     InstallPlugin,
     TogglePluginAddForm,
@@ -385,6 +393,9 @@ pub struct SettingsModalProps<'a> {
     pub plugin_busy: bool,
     pub plugin_add_open: bool,
     pub plugin_install_input: &'a Entity<InputState>,
+    /// Last `/purge status` report, shown on the built-in pi-purge detail.
+    pub purge_status: Option<&'a str>,
+    pub purge_status_busy: bool,
     pub workspace_label: &'a str,
     // Tab 5: MCP (master-detail)
     pub mcp_servers: &'a [McpServerItem],
@@ -668,17 +679,9 @@ pub fn render_settings_modal<V: 'static>(
                                         .child("修改即时生效"),
                                 )
                                 .child(
-                                    div()
-                                        .id("settings-done-btn")
-                                        .px_3p5()
-                                        .py_1()
-                                        .rounded(radius_sm())
-                                        .bg(palette.accent)
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(gpui_kit::white())
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
+                                    glass_emphasis("settings-done-btn", &palette, cx)
+                                        .small()
+                                        .label("完成")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_close_done(
                                                 this,
@@ -686,8 +689,7 @@ pub fn render_settings_modal<V: 'static>(
                                                 window,
                                                 cx,
                                             );
-                                        }))
-                                        .child("完成"),
+                                        })),
                                 ),
                         ),
                 ),
@@ -728,7 +730,10 @@ fn render_tab_body<V: 'static>(
         }
     };
 
-    if matches!(props.active_tab, SettingsTab::Mcp | SettingsTab::Plugins) {
+    if matches!(
+        props.active_tab,
+        SettingsTab::Mcp | SettingsTab::Plugins | SettingsTab::ModelsProviders
+    ) {
         div()
             .id("settings-body-mcp")
             .flex_1()
@@ -778,65 +783,60 @@ fn render_appearance_tab<V: 'static>(
             "颜色主题",
             "在深色与浅色界面配色之间切换",
             palette,
-            div()
-                .flex()
-                .items_center()
-                .p_0p5()
-                .rounded(radius_md())
-                .bg(palette.code_bg)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .gap_0p5()
-                .child(segmented_pill(
-                    "settings-theme-dark",
-                    "深色",
-                    props.is_dark,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        on_dark(this, SettingsModalAction::SetDarkMode(true), window, cx);
-                    }),
-                ))
-                .child(segmented_pill(
-                    "settings-theme-light",
-                    "浅色",
-                    !props.is_dark,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        on_light(this, SettingsModalAction::SetDarkMode(false), window, cx);
-                    }),
-                )),
+            glass_segmented(
+                "settings-theme-mode",
+                if props.is_dark { 0 } else { 1 },
+                palette,
+                vec![
+                    GlassSegment::new(
+                        "settings-theme-dark",
+                        "深色",
+                        cx.listener(move |this, _, window, cx| {
+                            on_dark(this, SettingsModalAction::SetDarkMode(true), window, cx);
+                        }),
+                    ),
+                    GlassSegment::new(
+                        "settings-theme-light",
+                        "浅色",
+                        cx.listener(move |this, _, window, cx| {
+                            on_light(this, SettingsModalAction::SetDarkMode(false), window, cx);
+                        }),
+                    ),
+                ],
+            ),
         ))
         // Font scale card
         .child(setting_row_card(
             "界面字号密度",
             "调整对话区、侧边栏与检查器的文字密度",
             palette,
-            div()
-                .flex()
-                .items_center()
-                .p_0p5()
-                .rounded(radius_md())
-                .bg(palette.code_bg)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .gap_0p5()
-                .children(scales.into_iter().enumerate().map(|(idx, scale)| {
-                    let on_scale = on_action.clone();
-                    segmented_pill(
-                        ("settings-font-scale", idx),
-                        scale.label(),
-                        props.font_scale == scale,
-                        palette,
-                        cx.listener(move |this, _, window, cx| {
-                            on_scale(
-                                this,
-                                SettingsModalAction::SetFontScale(scale),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                })),
+            glass_segmented(
+                "settings-font-scale",
+                scales
+                    .iter()
+                    .position(|scale| *scale == props.font_scale)
+                    .unwrap_or(1),
+                palette,
+                scales
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, scale)| {
+                        let on_scale = on_action.clone();
+                        GlassSegment::new(
+                            ("settings-font-scale", idx),
+                            scale.label(),
+                            cx.listener(move |this, _, window, cx| {
+                                on_scale(
+                                    this,
+                                    SettingsModalAction::SetFontScale(scale),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
+                    .collect(),
+            ),
         ))
 }
 
@@ -856,120 +856,99 @@ fn render_models_providers_tab<V: 'static>(
     div()
         .flex()
         .flex_col()
-        .gap_5()
-        // Default Model & Thinking selectors
+        .h_full()
+        .min_h_0()
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap_2()
-                .child(section_title("新会话默认配置", palette))
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(2)
-                        .gap_3()
-                        .child(
-                            div()
-                                .p_3()
-                                .rounded(radius_md())
-                                .bg(palette.panel_bg)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("默认模型 (settings.json)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .truncate()
-                                                .child(props.default_model.to_string()),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("settings-default-model-btn")
-                                        .ghost()
-                                        .small()
-                                        .label("切换")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_model(
-                                                this,
-                                                SettingsModalAction::CycleDefaultModel,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p_3()
-                                .rounded(radius_md())
-                                .bg(palette.panel_bg)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("默认思考深度 (settings.json)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .child(props.default_thinking.to_string()),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("settings-default-thinking-btn")
-                                        .ghost()
-                                        .small()
-                                        .label("切换")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_thinking(
-                                                this,
-                                                SettingsModalAction::CycleDefaultThinking,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        ),
-                ),
+                .items_center()
+                .gap_3()
+                .px_5()
+                .py_3()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(default_setting_chip(
+                    "settings-default-model-btn",
+                    "默认模型",
+                    props.default_model,
+                    palette,
+                    cx,
+                    move |this, window, cx| {
+                        on_model(this, SettingsModalAction::CycleDefaultModel, window, cx);
+                    },
+                ))
+                .child(default_setting_chip(
+                    "settings-default-thinking-btn",
+                    "思考深度",
+                    props.default_thinking,
+                    palette,
+                    cx,
+                    move |this, window, cx| {
+                        on_thinking(
+                            this,
+                            SettingsModalAction::CycleDefaultThinking,
+                            window,
+                            cx,
+                        );
+                    },
+                )),
         )
-        // Custom Providers (models.json)
         .child(render_custom_providers_section(
             props,
             palette,
             cx,
             on_action,
         ))
+}
+
+fn default_setting_chip<V: 'static>(
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_cycle: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(radius_md())
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .truncate()
+                        .child(value.to_string()),
+                ),
+        )
+        .child(
+            glass_button(id, palette, cx)
+                .small()
+                .label("切换")
+                .on_click(cx.listener(move |this, _, window, cx| on_cycle(this, window, cx))),
+        )
 }
 
 fn render_custom_providers_section<V: 'static>(
@@ -991,127 +970,156 @@ fn render_custom_providers_section<V: 'static>(
     let on_save = on_action.clone();
     let on_reset = on_action.clone();
 
+    let on_new = on_action.clone();
+    let selected_id = form.editing_id;
+
     div()
+        .flex_1()
+        .min_h_0()
         .flex()
-        .flex_col()
-        .gap_2p5()
-        .child(section_title(
-            "第三方与自定义模型服务商 (models.json)",
-            palette,
-        ))
-        // Existing custom providers list
-        .when(!props.custom_providers.is_empty(), |this| {
-            this.children(props.custom_providers.iter().enumerate().map(|(idx, cp)| {
-                let edit_id = cp.id.clone();
-                let del_id = cp.id.clone();
-                let on_edit = on_action.clone();
-                let on_del = on_action.clone();
-                div()
-                    .id(("custom-provider-item", idx))
-                    .p_3()
-                    .rounded(radius_md())
-                    .bg(palette.panel_bg)
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(cp.name.clone()),
-                                    )
-                                    .child(badge_pill(cp.protocol.label(), palette))
-                                    .when(cp.reasoning, |row| {
-                                        row.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(radius_sm())
-                                                .bg(palette.accent_soft)
-                                                .text_xs()
-                                                .text_color(palette.accent)
-                                                .child("推理"),
-                                        )
-                                    })
-                                    .when(cp.has_api_key, |row| {
-                                        row.child(status_pill("已配置 Key", true, palette))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(format!(
-                                        "{} · 模型: {} · 上下文: {}",
-                                        cp.base_url, cp.model_ids, cp.context_window
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new(("custom-prov-edit", idx))
-                                    .ghost()
-                                    .small()
-                                    .label("编辑")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_edit(
-                                            this,
-                                            SettingsModalAction::EditCustomProvider(
-                                                edit_id.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(("custom-prov-del", idx))
-                                    .ghost()
-                                    .small()
-                                    .label("删除")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_del(
-                                            this,
-                                            SettingsModalAction::DeleteCustomProvider(
-                                                del_id.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-            }))
-        })
-        // Add / Edit Custom Provider Form
+        .flex_row()
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
-                .border_1()
-                .border_color(palette.border)
+                .w(px(248.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .border_r_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_secondary)
+                                .child(format!("服务商 {}", props.custom_providers.len())),
+                        )
+                        .child(
+                            glass_button("custom-prov-new-btn", palette, cx)
+                                .xsmall()
+                                .label("新建")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_new(
+                                        this,
+                                        SettingsModalAction::ResetCustomProviderForm,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(props.custom_providers.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .px_2()
+                                    .py_3()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("还没有服务商。在右侧填写后保存。"),
+                            )
+                        })
+                        .children(props.custom_providers.iter().enumerate().map(|(idx, cp)| {
+                            let edit_id = cp.id.clone();
+                            let on_edit = on_action.clone();
+                            let selected = selected_id == Some(cp.id.as_str());
+                            div()
+                                .id(("custom-provider-item", idx))
+                                .px_2p5()
+                                .py_2()
+                                .rounded(radius_sm())
+                                .cursor_pointer()
+                                .bg(if selected {
+                                    palette.panel_bg
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    palette.border
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .hover(|s| s.bg(palette.hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_edit(
+                                        this,
+                                        SettingsModalAction::EditCustomProvider(edit_id.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(if cp.has_api_key {
+                                                    palette.streaming_green
+                                                } else {
+                                                    palette.border
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .truncate()
+                                                .child(cp.name.clone()),
+                                        )
+                                        .when(cp.reasoning, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.accent)
+                                                    .child("推理"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .mt_1()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {}",
+                                            provider_model_summary(&cp.model_ids),
+                                            provider_context_label(&cp.context_window),
+                                        )),
+                                )
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scrollbar()
+                .p_4()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -1122,18 +1130,59 @@ fn render_custom_providers_section<V: 'static>(
                         .justify_between()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(if is_editing {
-                                    "编辑自定义服务商"
-                                } else {
-                                    "添加自定义服务商"
-                                }),
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(if is_editing {
+                                            "编辑服务商"
+                                        } else {
+                                            "添加服务商"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(if is_editing {
+                                            "空白的 Key 会保留原来的密钥"
+                                        } else {
+                                            "保存后写入 models.json"
+                                        }),
+                                ),
                         )
-                        .when_some(form.test_status, |row, (msg, ok)| {
-                            row.child(status_pill(msg, ok, palette))
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when_some(form.test_status, |row, (msg, ok)| {
+                                    row.child(status_pill(msg, ok, palette))
+                                })
+                                .when(is_editing, |row| {
+                                    let delete_id = form.editing_id.unwrap_or("").to_string();
+                                    let on_delete = on_action.clone();
+                                    row.child(
+                                        glass_button("custom-prov-delete-current", palette, cx)
+                                            .small()
+                                            .label("删除")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_delete(
+                                                    this,
+                                                    SettingsModalAction::DeleteCustomProvider(
+                                                        delete_id.clone(),
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        ),
                 )
                 // Row 1: Name + Context Window
                 .child(
@@ -1203,8 +1252,7 @@ fn render_custom_providers_section<V: 'static>(
                                 .justify_between()
                                 .child(field_label("模型 ID（逗号分隔）", palette))
                                 .child(
-                                    Button::new("custom-prov-fetch-models-btn")
-                                        .ghost()
+                                    glass_button("custom-prov-fetch-models-btn", palette, cx)
                                         .xsmall()
                                         .label(if fetching {
                                             "获取中…"
@@ -1254,35 +1302,37 @@ fn render_custom_providers_section<V: 'static>(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .p_0p5()
-                                .rounded(radius_md())
-                                .bg(palette.code_bg)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .gap_0p5()
-                                .children(protocols.into_iter().enumerate().map(|(idx, proto)| {
-                                    let on_proto = on_action.clone();
-                                    segmented_pill(
-                                        ("custom-proto", idx),
-                                        proto.label(),
-                                        form.protocol == proto,
-                                        palette,
-                                        cx.listener(move |this, _, window, cx| {
-                                            on_proto(
-                                                this,
-                                                SettingsModalAction::SetCustomProtocol(proto),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                })),
-                        )
+                        .gap(px(GLASS_GAP))
+                        .child({
+                            let active = protocols
+                                .iter()
+                                .position(|proto| *proto == form.protocol)
+                                .unwrap_or(0);
+                            glass_segmented(
+                                "custom-protocol",
+                                active,
+                                palette,
+                                protocols
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, proto)| {
+                                        let on_proto = on_action.clone();
+                                        GlassSegment::new(
+                                            ("custom-proto", idx),
+                                            proto.label(),
+                                            cx.listener(move |this, _, window, cx| {
+                                                on_proto(
+                                                    this,
+                                                    SettingsModalAction::SetCustomProtocol(proto),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1317,8 +1367,7 @@ fn render_custom_providers_section<V: 'static>(
                         .justify_between()
                         .pt_1()
                         .child(
-                            Button::new("custom-prov-test-btn")
-                                .ghost()
+                            glass_button("custom-prov-test-btn", palette, cx)
                                 .small()
                                 .label("测试连接")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1334,12 +1383,11 @@ fn render_custom_providers_section<V: 'static>(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(GLASS_GAP))
                                 .when(is_editing, |row| {
                                     let on_cancel = on_reset.clone();
                                     row.child(
-                                        Button::new("custom-prov-cancel-btn")
-                                            .ghost()
+                                        glass_button("custom-prov-cancel-btn", palette, cx)
                                             .small()
                                             .label("取消")
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1353,8 +1401,7 @@ fn render_custom_providers_section<V: 'static>(
                                     )
                                 })
                                 .child(
-                                    Button::new("custom-prov-save-btn")
-                                        .primary()
+                                    glass_emphasis("custom-prov-save-btn", palette, cx)
                                         .small()
                                         .label(if is_editing {
                                             "更新服务商"
@@ -1403,15 +1450,26 @@ fn render_discovered_models<V: 'static>(
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child(format!(
-                            "发现 {} 个模型 · 点击加入或移除（已选 {}）",
-                            models.len(),
-                            selected.len()
-                        )),
+                        .child({
+                            let vision = models.iter().filter(|model| model.supports_vision).count();
+                            if vision > 0 {
+                                format!(
+                                    "发现 {} 个模型 · {} 个支持识图 · 点击加入或移除（已选 {}）",
+                                    models.len(),
+                                    vision,
+                                    selected.len()
+                                )
+                            } else {
+                                format!(
+                                    "发现 {} 个模型 · 列表未标明识图 · 点击加入或移除（已选 {}）",
+                                    models.len(),
+                                    selected.len()
+                                )
+                            }
+                        }),
                 )
                 .child(
-                    Button::new("custom-prov-fill-all-btn")
-                        .ghost()
+                    glass_button("custom-prov-fill-all-btn", palette, cx)
                         .small()
                         .label("全部加入")
                         .when(!busy, |btn| {
@@ -1443,6 +1501,9 @@ fn render_discovered_models<V: 'static>(
                     if let Some(window) = model.context_window {
                         label.push_str(" · ");
                         label.push_str(&format_context_window(window));
+                    }
+                    if model.supports_vision {
+                        label.push_str(" · 识图");
                     }
                     div()
                         .id(("discovered-model", idx))
@@ -1492,6 +1553,27 @@ fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 /// Format a context window as `128k` / `1M` for chip badges.
+fn provider_model_summary(ids: &str) -> String {
+    let names: Vec<&str> = ids
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    match names.len() {
+        0 => "未填模型".to_string(),
+        1 => names[0].to_string(),
+        n => format!("{n} 个模型"),
+    }
+}
+
+fn provider_context_label(raw: &str) -> String {
+    match raw.trim().parse::<u64>() {
+        Ok(window) => format_context_window(window),
+        Err(_) if raw.trim().is_empty() => "—".to_string(),
+        Err(_) => raw.trim().to_string(),
+    }
+}
+
 fn format_context_window(window: u64) -> String {
     if window >= 1_000_000 {
         let millions = window as f64 / 1_000_000.0;
@@ -1527,9 +1609,13 @@ fn render_plugins_tab<V: 'static>(
 
     // ---- 左侧：作用域分组 + 插件行 ----
     let mut rows: Vec<AnyElement> = Vec::new();
-    for scope in [McpScope::Project, McpScope::Global] {
+    for scope in [McpScope::Bundled, McpScope::Project, McpScope::Global] {
         let mut scoped: Vec<&PluginItem> = items.iter().filter(|item| item.scope == scope).collect();
         scoped.sort_by_key(|item| item.name.to_lowercase());
+        // 没有内置项时不占一组「没有插件」。
+        if scope == McpScope::Bundled && scoped.is_empty() {
+            continue;
+        }
         let on_count = scoped.iter().filter(|item| item.enabled).count();
         let toggleable: Vec<&PluginItem> = scoped.iter().copied().filter(|i| i.can_toggle).collect();
         let all_on = !toggleable.is_empty() && toggleable.iter().all(|item| item.enabled);
@@ -1690,8 +1776,7 @@ fn render_plugins_tab<V: 'static>(
                 .border_color(palette.border_subtle)
                 .p_2()
                 .child(
-                    Button::new("plugin-add-toggle")
-                        .ghost()
+                    glass_button("plugin-add-toggle", palette, cx)
                         .small()
                         .w_full()
                         .label(if props.plugin_add_open {
@@ -1780,15 +1865,44 @@ fn render_plugins_tab<V: 'static>(
                                 .child("开关写的是 settings.json 的 packages，新会话生效"),
                         )
                     })
+                    .when(item.scope == McpScope::Bundled, |line| {
+                        line.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("随客户端启动加载，不能移除"),
+                        )
+                    })
                     .into_any_element(),
             ));
+            if item.scope == McpScope::Bundled {
+                let report = props.purge_status.unwrap_or("尚未查询。点上方「查看状态」。");
+                detail_rows.push(detail_row(
+                    "会话状态",
+                    palette,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .font_family("monospace")
+                        .text_xs()
+                        .children(report.lines().map(|line| {
+                            div()
+                                .text_color(palette.text_secondary)
+                                .child(line.to_string())
+                                .into_any_element()
+                        }))
+                        .into_any_element(),
+                ));
+            }
             detail_rows.push(detail_row(
                 "版本",
                 palette,
                 div()
-                    .child(match &item.version {
-                        Some(version) => format!("已安装 {version}"),
-                        None => "—".to_string(),
+                    .child(match (&item.version, item.scope) {
+                        (Some(version), McpScope::Bundled) => format!("随客户端 {version}"),
+                        (Some(version), _) => format!("已安装 {version}"),
+                        (None, _) => "—".to_string(),
                     })
                     .into_any_element(),
             ));
@@ -1873,9 +1987,28 @@ fn render_plugins_tab<V: 'static>(
                                 .child(item.name.clone()),
                         )
                         .child(div().flex_1())
+                        .when(item.scope == McpScope::Bundled, |header| {
+                            let on_status = on_action.clone();
+                            let busy = props.purge_status_busy;
+                            header.child(
+                                glass_button("plugin-purge-status-btn", palette, cx)
+                                    .small()
+                                    .label(if busy { "查询中…" } else { "查看状态" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if busy {
+                                            return;
+                                        }
+                                        on_status(
+                                            this,
+                                            SettingsModalAction::ViewPurgeStatus,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .child(
-                            Button::new("plugin-rescan-btn")
-                                .ghost()
+                            glass_button("plugin-rescan-btn", palette, cx)
                                 .small()
                                 .label(if busy { "处理中…" } else { "重新扫描" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1883,8 +2016,7 @@ fn render_plugins_tab<V: 'static>(
                                 })),
                         )
                         .child(
-                            Button::new("plugin-reload-btn")
-                                .ghost()
+                            glass_button("plugin-reload-btn", palette, cx)
                                 .small()
                                 .label("重新加载会话")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1898,8 +2030,7 @@ fn render_plugins_tab<V: 'static>(
                         )
                         .when(item.uninstall_spec.is_some(), |header| {
                             header.child(
-                                Button::new("plugin-remove-btn")
-                                    .ghost()
+                                glass_button("plugin-remove-btn", palette, cx)
                                     .small()
                                     .label("移除")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1990,8 +2121,7 @@ fn render_plugins_tab<V: 'static>(
                         )),
                 )
                 .child(
-                    Button::new("plugin-refresh-btn")
-                        .ghost()
+                    glass_button("plugin-refresh-btn", palette, cx)
                         .small()
                         .label(if busy { "刷新中…" } else { "刷新" })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2028,8 +2158,7 @@ fn plugin_add_form<V: 'static>(
         .child(Input::new(input).small().w_full())
         .child(
             div().flex().justify_end().child(
-                Button::new("plugin-install-btn")
-                    .primary()
+                glass_emphasis("plugin-install-btn", palette, cx)
                     .small()
                     .label(if busy { "安装中…" } else { "安装" })
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2300,8 +2429,7 @@ fn render_mcp_tab<V: 'static>(
         )
         .child(
             div().border_t_1().border_color(palette.border_subtle).p_2().child(
-                Button::new("mcp-add-toggle")
-                    .ghost()
+                glass_button("mcp-add-toggle", palette, cx)
                     .small()
                     .w_full()
                     .label(if props.mcp_add_open {
@@ -2474,6 +2602,7 @@ fn render_mcp_tab<V: 'static>(
                         (McpScope::Project, true) => "项目（覆盖全局条目的启用与暴露方式）".to_string(),
                         (McpScope::Project, false) => "项目".to_string(),
                         (McpScope::Global, _) => "全局".to_string(),
+                        (McpScope::Bundled, _) => "内置".to_string(),
                     })
                     .into_any_element(),
             ));
@@ -2503,8 +2632,7 @@ fn render_mcp_tab<V: 'static>(
                         )
                         .child(div().flex_1())
                         .child(
-                            Button::new("mcp-probe-btn")
-                                .ghost()
+                            glass_button("mcp-probe-btn", palette, cx)
                                 .small()
                                 .label(if probing { "测试中…" } else { "测试连接" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2512,8 +2640,7 @@ fn render_mcp_tab<V: 'static>(
                                 })),
                         )
                         .child(
-                            Button::new("mcp-remove-btn")
-                                .ghost()
+                            glass_button("mcp-remove-btn", palette, cx)
                                 .small()
                                 .label("移除")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2596,8 +2723,7 @@ fn render_mcp_tab<V: 'static>(
                         .child(format!("已开启 {enabled_count}/{total} 个服务器")),
                 )
                 .child(
-                    Button::new("mcp-refresh-btn")
-                        .ghost()
+                    glass_button("mcp-refresh-btn", palette, cx)
                         .small()
                         .label(if probing { "刷新中…" } else { "刷新" })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2702,8 +2828,7 @@ fn extension_item_row<V: 'static>(
                         .when(item.can_delete, |row| {
                             let del_name = item_name.clone();
                             row.child(
-                                Button::new((slot, 20_000 + idx))
-                                    .ghost()
+                                glass_button((slot, 20_000 + idx), palette, cx)
                                     .small()
                                     .label("删除")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2801,8 +2926,7 @@ fn mcp_add_form<V: 'static>(
                         .child(Input::new(mcp_form.endpoint_input).small()),
                 )
                 .child(
-                    Button::new("add-mcp-server-btn")
-                        .primary()
+                    glass_emphasis("add-mcp-server-btn", palette, cx)
                         .small()
                         .label("添加")
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2892,8 +3016,7 @@ fn render_runtime_proxy_tab<V: 'static>(
                                     .child(Input::new(props.proxy_url_input).small()),
                             )
                             .child(
-                                Button::new("settings-proxy-save-btn")
-                                    .primary()
+                                glass_emphasis("settings-proxy-save-btn", palette, cx)
                                     .small()
                                     .label("保存代理")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2959,8 +3082,7 @@ fn render_runtime_proxy_tab<V: 'static>(
                         .items_center()
                         .justify_end()
                         .child(
-                            Button::new("settings-reload-config-btn")
-                                .ghost()
+                            glass_button("settings-reload-config-btn", palette, cx)
                                 .small()
                                 .label("重新加载磁盘配置")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -3072,63 +3194,11 @@ fn setting_row_card(
         .child(control)
 }
 
-fn segmented_pill(
-    id: impl Into<ElementId>,
-    label: &str,
-    active: bool,
-    palette: &PiPalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2p5()
-        .py_1()
-        .rounded(radius_sm())
-        .bg(if active {
-            palette.accent
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.0)
-        })
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if active {
-            hsla(0.0, 0.0, 1.0, 1.0)
-        } else {
-            palette.text_secondary
-        })
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label.to_string())
-}
-
 fn toggle_switch(
     id: impl Into<ElementId>,
     enabled: bool,
     palette: &PiPalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(px(36.0))
-        .h(px(20.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(if enabled {
-            palette.accent
-        } else {
-            palette.border
-        })
-        .flex()
-        .items_center()
-        .justify_end()
-        .when(!enabled, |s| s.justify_start())
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded_full()
-                .bg(hsla(0.0, 0.0, 1.0, 1.0)),
-        )
+    glass_switch(id, enabled, palette, on_click)
 }

@@ -8,6 +8,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::glass::{glass_button, glass_emphasis, glass_search_field, GLASS_GAP};
 use super::theme::{radius_lg, radius_md, PiPalette};
 
 /// A single session entry displayed under a project group.
@@ -117,121 +118,45 @@ pub fn render_sidebar<V: 'static>(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(GLASS_GAP))
                         .child(
-                            div()
-                                .id("sidebar-new-session-btn")
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap_1p5()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(palette.accent)
-                                .border_1()
-                                .border_color(palette.lg_specular_top)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.accent_hover))
+                            glass_emphasis("sidebar-new-session-btn", &palette, cx)
+                                .small()
+                                .w_full()
+                                .icon(IconName::Plus)
+                                .label("新建会话")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_new(this, SidebarAction::NewSession, window, cx);
-                                }))
-                                .child(Icon::new(IconName::Plus).xsmall())
-                                .child("新建会话"),
+                                })),
                         )
                         .child(
-                            div()
-                                .id("sidebar-toggle-all")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .p_1p5()
-                                .rounded_full()
-                                .bg(palette.lg_pill)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .text_color(palette.text_secondary)
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(palette.hover_bg)
-                                        .border_color(palette.border)
-                                        .text_color(palette.text_primary)
-                                })
+                            glass_button("sidebar-toggle-all", &palette, cx)
+                                .small()
+                                .icon(IconName::ChevronsUpDown)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_toggle_all(this, SidebarAction::ToggleAllProjects, window, cx);
-                                }))
-                                .child(Icon::new(IconName::ChevronsUpDown).xsmall()),
+                                })),
                         )
                         .child(
-                            div()
-                                .id("sidebar-refresh")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .p_1p5()
-                                .rounded_full()
-                                .bg(palette.lg_pill)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .text_color(palette.text_secondary)
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(palette.hover_bg)
-                                        .border_color(palette.border)
-                                        .text_color(palette.text_primary)
-                                })
+                            glass_button("sidebar-refresh", &palette, cx)
+                                .small()
+                                .icon(IconName::RefreshCw)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_refresh(this, SidebarAction::RefreshSessions, window, cx);
-                                }))
-                                .child(Icon::new(IconName::RefreshCw).xsmall()),
+                                })),
                         ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(palette.lg_surface_elevated)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .text_color(palette.text_muted)
-                                .child(Icon::new(IconName::Search).size(px(13.0))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(props.search_input).appearance(false)),
-                        )
-                        .when(is_searching, |this| {
-                            this.child(
-                                div()
-                                    .id("sidebar-clear-search")
-                                    .p_1()
-                                    .rounded_full()
-                                    .text_color(palette.text_muted)
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(palette.hover_bg).text_color(palette.text_primary)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_clear(this, SidebarAction::ClearSearch, window, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).size(px(11.0))),
-                            )
+                    glass_search_field(
+                        "sidebar-search",
+                        &palette,
+                        is_searching,
+                        Input::new(props.search_input).appearance(false),
+                        cx.listener(move |this, _, window, cx| {
+                            on_clear(this, SidebarAction::ClearSearch, window, cx);
                         }),
+                    )
+                    .w_full(),
                 )
                 .when(is_searching, |this| {
                     this.child(

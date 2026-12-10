@@ -25,6 +25,11 @@ pub struct DiscoveredModel {
     pub display_name: Option<String>,
     /// Advertised context window, when the endpoint reports one.
     pub context_window: Option<u64>,
+    /// The listing says this model accepts images as input.
+    ///
+    /// Absent or unknown stays `false`. Output-only image models (generation)
+    /// are not treated as vision.
+    pub supports_vision: bool,
 }
 
 impl DiscoveredModel {
@@ -159,6 +164,7 @@ fn parse_entry(entry: &Value) -> Option<DiscoveredModel> {
             id: id.to_string(),
             display_name: None,
             context_window: None,
+            supports_vision: false,
         });
     }
 
@@ -204,6 +210,106 @@ fn parse_entry(entry: &Value) -> Option<DiscoveredModel> {
         id: id.to_string(),
         display_name,
         context_window,
+        supports_vision: entry_supports_vision(obj),
+    })
+}
+
+/// Whether the listing says the model can take an image as input.
+///
+/// Gateways spell this differently: OpenRouter puts `image` in
+/// `architecture.input_modalities` (or `text+image->text` in `modality`),
+/// LiteLLM sets `model_info.supports_vision`, and some proxies use a top-level
+/// boolean or a `capabilities` / `input` list. Image-only *output* does not count.
+fn entry_supports_vision(obj: &serde_json::Map<String, Value>) -> bool {
+    const BOOL_KEYS: &[&str] = &[
+        "supports_vision",
+        "supportsVision",
+        "supports_image",
+        "supportsImage",
+        "supports_image_input",
+        "vision",
+    ];
+    if BOOL_KEYS
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    if obj
+        .get("model_info")
+        .and_then(|info| info.get("supports_vision"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+
+    if let Some(arch) = obj.get("architecture").and_then(Value::as_object) {
+        if modality_string_has_image(arch.get("modality")) {
+            return true;
+        }
+        if value_lists_image(arch.get("input_modalities"))
+            || value_lists_image(arch.get("inputModalities"))
+        {
+            return true;
+        }
+    }
+
+    value_lists_image(obj.get("input_modalities"))
+        || value_lists_image(obj.get("inputModalities"))
+        || value_lists_image(obj.get("input"))
+        || value_lists_image(obj.get("modalities"))
+        || value_lists_image(obj.get("capabilities"))
+        || value_lists_image(obj.get("features"))
+        || capability_object_has_vision(obj.get("capabilities"))
+}
+
+fn modality_string_has_image(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .map(|text| {
+            let lower = text.to_ascii_lowercase();
+            lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+                matches!(word, "image" | "vision" | "visual")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn value_lists_image(value: Option<&Value>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    if modality_string_has_image(Some(value)) {
+        return true;
+    }
+    value.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.as_str().is_some_and(|text| {
+                let lower = text.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    "image" | "vision" | "visual" | "image_url" | "input_image"
+                )
+            }) || item
+                .as_object()
+                .and_then(|obj| obj.get("type").or_else(|| obj.get("name")))
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    matches!(
+                        text.to_ascii_lowercase().as_str(),
+                        "image" | "vision" | "visual"
+                    )
+                })
+        })
+    })
+}
+
+fn capability_object_has_vision(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_object).is_some_and(|obj| {
+        ["vision", "image", "image_input", "supports_vision"]
+            .iter()
+            .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
     })
 }
 
@@ -268,7 +374,49 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-4o");
         assert_eq!(models[0].context_window, Some(128000));
+        assert!(!models[0].supports_vision);
         assert_eq!(models[1].context_window, Some(200000));
+    }
+
+    #[test]
+    fn detects_vision_from_common_listing_shapes() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "openai/gpt-4o",
+                    "architecture": {
+                        "modality": "text+image->text",
+                        "input_modalities": ["text", "image"]
+                    }
+                },
+                {
+                    "id": "deepseek-chat",
+                    "architecture": { "input_modalities": ["text"] }
+                },
+                {
+                    "id": "gemini-flash",
+                    "model_info": { "supports_vision": true }
+                },
+                {
+                    "id": "hunyuan-image",
+                    "architecture": { "output_modalities": ["image"] }
+                },
+                {
+                    "id": "claude",
+                    "capabilities": { "vision": true }
+                }
+            ]
+        });
+        let models = parse_models_payload(&payload);
+        let vision: Vec<_> = models
+            .iter()
+            .filter(|model| model.supports_vision)
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(
+            vision,
+            vec!["claude", "gemini-flash", "openai/gpt-4o"]
+        );
     }
 
     #[test]

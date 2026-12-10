@@ -54,6 +54,7 @@ use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
 };
 use crate::ui::theme::{apply_theme_mode, is_dark_mode, PiPalette};
+use crate::ui::purge_drawer::{render_purge_drawer, PurgeDrawerAction, PurgeDrawerProps};
 use crate::ui::titlebar::{render_titlebar, SessionTabItem, TitlebarAction, TitlebarViewProps};
 
 struct TabSession {
@@ -81,6 +82,11 @@ struct TabSession {
     stream_tool_slots: HashMap<usize, String>,
     /// Consecutive automatic reconnect attempts for this tab's RPC child.
     reconnect_attempt: u32,
+    /// Last pi-purge switch this session reported (`setStatus` or a `状态:` line).
+    purge_observed: Option<bool>,
+    /// Last `/purge on|off` sent for this session, so a repeat is not fired
+    /// while the extension has not reported back yet.
+    purge_requested: Option<bool>,
 }
 
 impl TabSession {
@@ -117,6 +123,8 @@ impl TabSession {
             thinking_started_at: None,
             stream_tool_slots: HashMap::new(),
             reconnect_attempt: 0,
+            purge_observed: None,
+            purge_requested: None,
         }
     }
 
@@ -190,6 +198,14 @@ pub struct PiDesktopApp {
     plugin_busy: bool,
     plugin_add_open: bool,
     plugin_install_input: Entity<InputState>,
+    /// Latest `/purge status` text for the built-in extension detail.
+    purge_status_text: Option<String>,
+    purge_status_busy: bool,
+    /// The next extension notify is the answer to a status query.
+    purge_status_pending: bool,
+    purge_drawer_open: bool,
+    /// Last `setStatus("pi-purge")` paint: true while the session switch is on.
+    purge_indicator_on: bool,
     proxy_enabled: bool,
     proxy_url_input: Entity<InputState>,
     project_groups: Vec<ProjectGroup>,
@@ -393,6 +409,11 @@ impl PiDesktopApp {
             plugin_busy: false,
             plugin_add_open: false,
             plugin_install_input,
+            purge_status_text: None,
+            purge_status_busy: false,
+            purge_status_pending: false,
+            purge_drawer_open: false,
+            purge_indicator_on: false,
             proxy_enabled,
             proxy_url_input,
             project_groups: Vec::new(),
@@ -532,7 +553,9 @@ impl PiDesktopApp {
 
     fn settings_path_for(&self, scope: McpScope) -> PathBuf {
         match scope {
-            McpScope::Global => pi_config::settings_file_in(&pi_config::resolve_agent_dir()),
+            McpScope::Global | McpScope::Bundled => {
+                pi_config::settings_file_in(&pi_config::resolve_agent_dir())
+            }
             McpScope::Project => pi_config::project_settings_file(&self.active_tab().cwd),
         }
     }
@@ -1009,9 +1032,11 @@ impl PiDesktopApp {
 
         rt.spawn(async move {
             let options = SpawnOptions {
-                cwd: Some(cwd),
+                cwd: Some(cwd.clone()),
                 session_path,
-                extra_args: Vec::new(),
+                // Ship pi-purge with the client. Skipped when the user already
+                // installed it, so `/purge` is not registered twice.
+                extra_args: crate::bundled_ext::pi_purge_extension_args(&cwd),
                 runtime: None,
             };
 
@@ -1060,16 +1085,21 @@ impl PiDesktopApp {
                         if !models.is_empty() {
                             app.available_models = models;
                         }
+                        let mut model_known = false;
                         if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
                             tab.client = Some(client);
                             tab.slash_commands = commands;
                             tab.reconnect_attempt = 0;
                             tab.stream_tool_slots.clear();
+                            // New process: the extension boots with purge off.
+                            tab.purge_observed = None;
+                            tab.purge_requested = None;
                             if let Some(st) = state {
                                 tab.is_streaming = st.is_streaming;
                                 tab.thinking_level = st.thinking_level;
                                 if let Some(m) = st.model {
                                     tab.model_label = format!("{}/{}", m.provider, m.id);
+                                    model_known = true;
                                 }
                                 if let Some(name) = st.session_name {
                                     if !name.is_empty() {
@@ -1090,6 +1120,9 @@ impl PiDesktopApp {
                             if !messages.is_empty() {
                                 tab.messages = chat_items_from_rpc_messages(&messages);
                             }
+                        }
+                        if model_known {
+                            app.sync_session_purge(&tab_id_init, cx);
                         }
                         cx.notify();
                     }
@@ -1185,7 +1218,22 @@ impl PiDesktopApp {
                     ..
                 } => {
                     let is_err = matches!(notify_type, Some(crate::rpc::NotifyType::Error));
-                    self.status_toast = Some((message, is_err));
+                    let is_purge_report = message.lines().any(|line| line.starts_with("状态:"));
+                    if let Some(line) = message.lines().find(|line| line.starts_with("状态:")) {
+                        let on = purge_status_line_is_on(line);
+                        tab.purge_observed = Some(on);
+                        self.purge_indicator_on = on;
+                    }
+                    if self.purge_status_pending || is_purge_report {
+                        self.purge_status_text = Some(message.clone());
+                        self.purge_status_pending = false;
+                        self.purge_status_busy = false;
+                    }
+                    // Status reports belong in the drawer. A toast for them never
+                    // auto-dismissed and sat on screen for the whole session.
+                    if !is_purge_report {
+                        self.show_toast(message, is_err, cx);
+                    }
                 }
                 ExtensionUiRequest::SetTitle { title, .. } => {
                     tab.title = title;
@@ -1195,7 +1243,11 @@ impl PiDesktopApp {
                     status_text,
                     ..
                 } => {
-                    if let Some(txt) = status_text {
+                    if status_key == "pi-purge" {
+                        let on = status_text.as_deref() == Some("PURGE ON");
+                        tab.purge_observed = Some(on);
+                        self.purge_indicator_on = on;
+                    } else if let Some(txt) = status_text {
                         self.status_toast = Some((format!("{}: {}", status_key, txt), false));
                     }
                 }
@@ -1533,6 +1585,23 @@ impl PiDesktopApp {
         }
     }
 
+    fn handle_purge_drawer_action(
+        &mut self,
+        action: PurgeDrawerAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PurgeDrawerAction::Close => {
+                self.purge_drawer_open = false;
+                cx.notify();
+            }
+            PurgeDrawerAction::Refresh => {
+                self.query_purge_status(cx);
+            }
+        }
+    }
+
     fn handle_titlebar_action(
         &mut self,
         action: TitlebarAction,
@@ -1546,6 +1615,13 @@ impl PiDesktopApp {
             }
             TitlebarAction::ToggleInspector => {
                 self.inspector_open = !self.inspector_open;
+                cx.notify();
+            }
+            TitlebarAction::TogglePurgeDrawer => {
+                self.purge_drawer_open = !self.purge_drawer_open;
+                if self.purge_drawer_open {
+                    self.query_purge_status(cx);
+                }
                 cx.notify();
             }
             TitlebarAction::SelectTab(id) => {
@@ -1821,8 +1897,9 @@ impl PiDesktopApp {
                                                 parsed.model.provider, parsed.model.id
                                             );
                                             tab.thinking_level = parsed.thinking_level;
-                                            cx.notify();
                                         }
+                                        app.sync_session_purge(&tab_id, cx);
+                                        cx.notify();
                                     });
                                 }
                             }
@@ -2060,6 +2137,97 @@ impl PiDesktopApp {
         }
         self.chat_scroll_handle.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// Ask the live session for `/purge status`. Extension commands run inside pi
+    /// and answer through `ui.notify`, so this does not send a chat turn.
+    fn query_purge_status(&mut self, cx: &mut Context<Self>) {
+        let tab = self.active_tab();
+        let Some(client) = tab.client.clone() else {
+            self.show_toast("当前会话未连接，无法查看状态", true, cx);
+            return;
+        };
+        if !tab.slash_commands.iter().any(|cmd| cmd.name == "purge") {
+            self.show_toast("当前会话还没有 /purge，重连后再查看状态", true, cx);
+            return;
+        }
+        self.purge_status_busy = true;
+        self.purge_status_pending = true;
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client
+                .prompt("/purge status", None, None)
+                .await
+                .map(|_| ());
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.await {
+                let _ = this.update(cx, |app, cx| {
+                    if let Err(err) = result {
+                        app.purge_status_busy = false;
+                        app.purge_status_pending = false;
+                        app.show_toast(format!("查看状态失败：{err}"), true, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Match pi-purge to the tab's active model. DeepSeek gets `/purge on`;
+    /// any other model gets `/purge off` once this session has turned it on.
+    /// The command is an extension prompt, same as `/purge status`: it does not
+    /// start a model turn and does not insert a user bubble. Missing `/purge`
+    /// is ignored. A repeat is skipped when the switch is already in that state.
+    fn sync_session_purge(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let want = is_deepseek_model_label(&tab.model_label);
+        if tab.purge_observed == Some(want)
+            || (tab.purge_observed.is_none() && tab.purge_requested == Some(want))
+        {
+            return;
+        }
+        // The child boots with PI_PURGE=off. Skip `/purge off` until this
+        // process has actually enabled purge.
+        if !want && tab.purge_observed != Some(true) && tab.purge_requested != Some(true) {
+            return;
+        }
+        if tab.client.is_none() || !tab.slash_commands.iter().any(|cmd| cmd.name == "purge") {
+            return;
+        }
+        let Some(client) = tab.client.clone() else {
+            return;
+        };
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.purge_requested = Some(want);
+        }
+        let command = if want { "/purge on" } else { "/purge off" };
+        let rt = self.tokio_rt.clone();
+        let tab_id = tab_id.to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.prompt(command, None, None).await.map(|_| ());
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                warn!(error = %err, "failed to sync pi-purge with the active model");
+                let _ = this.update(cx, |app, _cx| {
+                    if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                        if tab.purge_requested == Some(want) && tab.purge_observed != Some(want) {
+                            tab.purge_requested = None;
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -2421,6 +2589,12 @@ impl PiDesktopApp {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |app, cx| match result {
                     Ok(_) => {
+                        // session_start turns purge off again inside the same process.
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                            tab.purge_observed = None;
+                            tab.purge_requested = None;
+                        }
+                        app.sync_session_purge(&tab_id, cx);
                         app.reload_tab_messages(tab_id.clone(), cx);
                         app.refresh_tab_stats(tab_id, cx);
                         app.refresh_sessions(cx);
@@ -2447,13 +2621,17 @@ impl PiDesktopApp {
                 self.model_picker_open = false;
                 let label = format!("{provider}/{model_id}");
                 let rt = self.tokio_rt.clone();
-                let tab = self.active_tab_mut();
-                tab.model_label = label;
-                if let Some(client) = tab.client.clone() {
+                let tab_id = self.active_tab_id.clone();
+                let client = self.active_tab().client.clone();
+                if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+                    tab.model_label = label;
+                }
+                if let Some(client) = client {
                     rt.spawn(async move {
                         let _ = client.set_model(provider, model_id).await;
                     });
                 }
+                self.sync_session_purge(&tab_id, cx);
             }
             ModelPickerAction::OpenThirdPartySetup => {
                 self.model_picker_open = false;
@@ -2605,6 +2783,19 @@ impl PiDesktopApp {
                         self.custom_providers = load_custom_provider_items();
                         if self.custom_editing_id.as_deref() == Some(name.as_str()) {
                             self.custom_editing_id = None;
+                            self.custom_test_status = None;
+                            self.custom_discovered_models.clear();
+                            self.custom_models_error = None;
+                            self.custom_name_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            self.custom_base_url_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            self.custom_api_key_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            self.custom_model_ids_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            self.custom_context_window_input
+                                .update(cx, |s, cx| s.set_value("128000", window, cx));
                         }
                         self.show_toast(format!("已删除服务商 {name}"), false, cx);
                         return;
@@ -3157,6 +3348,9 @@ impl PiDesktopApp {
                 })
                 .detach();
             }
+            SettingsModalAction::ViewPurgeStatus => {
+                self.query_purge_status(cx);
+            }
             SettingsModalAction::SelectPlugin(id) => {
                 self.plugin_selected = Some(id);
                 cx.notify();
@@ -3171,10 +3365,18 @@ impl PiDesktopApp {
                     self.show_toast(format!("找不到插件 {id}"), true, cx);
                     return;
                 };
+                if item.scope == McpScope::Bundled {
+                    self.show_toast("内置扩展无法移除或停用", true, cx);
+                    return;
+                }
                 let Some(spec) = item.uninstall_spec.clone() else {
                     self.show_toast("本地文件形式的扩展/Agent 没有开关，删掉文件即停用", true, cx);
                     return;
                 };
+                if crate::bundled_ext::is_pi_purge_package(&spec) {
+                    self.show_toast("内置扩展无法移除或停用", true, cx);
+                    return;
+                }
                 let path = self.settings_path_for(item.scope);
                 match pi_config::set_package_listed_at(&path, &spec, enabled) {
                     Ok(_) => {
@@ -3266,10 +3468,18 @@ impl PiDesktopApp {
                         self.show_toast("找不到要移除的插件", true, cx);
                         return;
                     };
+                    if item.scope == McpScope::Bundled {
+                        self.show_toast("内置扩展无法移除", true, cx);
+                        return;
+                    }
                     let Some(spec) = item.uninstall_spec.clone() else {
                         self.show_toast("本地文件形式的扩展/Agent 不由 pi 管理，请手动删除", true, cx);
                         return;
                     };
+                    if crate::bundled_ext::is_pi_purge_package(&spec) {
+                        self.show_toast("内置扩展无法移除", true, cx);
+                        return;
+                    }
                     let mut args = vec!["remove".to_string(), spec];
                     if item.scope == McpScope::Project {
                         args.push("-l".to_string());
@@ -3665,6 +3875,8 @@ impl Render for PiDesktopApp {
                     sidebar_open: self.sidebar_open,
                     inspector_open: self.inspector_open,
                     changes_count,
+                    purge_drawer_open: self.purge_drawer_open,
+                    purge_on: self.purge_indicator_on,
                 },
                 cx,
                 Self::handle_titlebar_action,
@@ -3799,6 +4011,17 @@ impl Render for PiDesktopApp {
                         ))
                     }),
             )
+            .when(self.purge_drawer_open, |this| {
+                let status = self.purge_status_text.as_deref();
+                this.child(render_purge_drawer(
+                    PurgeDrawerProps {
+                        status_text: status,
+                        busy: self.purge_status_busy,
+                    },
+                    cx,
+                    Self::handle_purge_drawer_action,
+                ))
+            })
             // Floating Toast Pill (top-right, auto-dismissed)
             .when_some(self.status_toast.as_ref(), |this, (msg, is_err)| {
                 this.child(
@@ -3943,6 +4166,8 @@ impl Render for PiDesktopApp {
                         plugin_busy: self.plugin_busy,
                         plugin_add_open: self.plugin_add_open,
                         plugin_install_input: &self.plugin_install_input,
+                        purge_status: self.purge_status_text.as_deref(),
+                        purge_status_busy: self.purge_status_busy,
                         workspace_label: &workspace_label,
                         mcp_servers: &mcp_items,
                         mcp_selected: mcp_selected_ref,
@@ -4143,13 +4368,19 @@ fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
                     .unwrap_or_else(|| res.name.clone());
                 let spec = format!("npm:{pkg_name}");
                 let listed = match scope {
-                    McpScope::Global => &global_packages,
+                    McpScope::Global | McpScope::Bundled => &global_packages,
                     McpScope::Project => &project_packages,
                 };
                 let enabled = listed.iter().any(|entry| entry == &spec);
                 // 既不在 packages 里、又没有 pi manifest 的，是别的包的依赖（acorn / yaml …），
                 // 列出来只会把列表弄脏。
                 if !enabled && !detail.from_manifest {
+                    continue;
+                }
+                // 客户端自带 pi-purge。磁盘上的安装副本不单独列出，否则会出现「移除」。
+                if crate::bundled_ext::is_pi_purge_package(&pkg_name)
+                    || crate::bundled_ext::is_pi_purge_package(&spec)
+                {
                     continue;
                 }
                 items.push(PluginItem {
@@ -4172,6 +4403,9 @@ fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
             DiscoveredResourceKind::Extension | DiscoveredResourceKind::Agent => {
                 // 属于某个 npm 包的文件不单独列（包的详情里能看到它）
                 if package_dirs.iter().any(|dir| res.path.starts_with(dir)) {
+                    continue;
+                }
+                if crate::bundled_ext::is_pi_purge_extension_file(&res.path) {
                     continue;
                 }
                 let detail = pi_config::plugin_detail(res);
@@ -4207,6 +4441,27 @@ fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
             }
         }
     }
+
+    // 始终显示内置项，没有移除开关。已安装的副本在上面被滤掉，避免列表里再出现一条能删的。
+    if let Err(err) = crate::bundled_ext::ensure_pi_purge(&agent_dir) {
+        warn!(error = %err, "failed to materialize bundled pi-purge");
+    }
+    let path = crate::bundled_ext::bundled_pi_purge_path(&agent_dir);
+    items.push(PluginItem {
+        id: "bundled:pi-purge".to_string(),
+        name: "pi-purge".to_string(),
+        scope: McpScope::Bundled,
+        enabled: true,
+        can_toggle: false,
+        kind_label: "扩展",
+        description: "随客户端提供，不能移除，也不能停用。启动会话时自动加载。仅当当前模型是 DeepSeek 时自动开启，其它模型保持关闭。也可在输入框用 /purge 开关。"
+            .to_string(),
+        version: Some(crate::bundled_ext::PI_PURGE_VERSION.to_string()),
+        package: Some("pi-purge".to_string()),
+        install_path: path.to_string_lossy().into_owned(),
+        uninstall_spec: None,
+        resolved: vec![("扩展".to_string(), "pi-purge.ts".to_string())],
+    });
 
     items.sort_by(|a, b| {
         a.scope
@@ -4323,6 +4578,27 @@ fn split_model_label(label: &str) -> (String, String) {
     } else {
         (String::new(), label.to_string())
     }
+}
+
+/// Purge applies only to DeepSeek. A model matches when the provider name or
+/// the model id contains `deepseek`, ASCII case-insensitive. A `provider/id`
+/// label is checked the same way.
+fn is_deepseek_model(provider: &str, model_id: &str) -> bool {
+    contains_deepseek(provider) || contains_deepseek(model_id)
+}
+
+fn is_deepseek_model_label(label: &str) -> bool {
+    let (provider, model_id) = split_model_label(label);
+    is_deepseek_model(&provider, &model_id)
+}
+
+fn contains_deepseek(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("deepseek")
+}
+
+/// `状态: 开启…` is on. `状态: 关闭…` is off (`关闭` does not contain `开启`).
+fn purge_status_line_is_on(line: &str) -> bool {
+    line.contains("开启")
 }
 
 fn next_thinking_level(level: ThinkingLevel) -> ThinkingLevel {
@@ -4712,4 +4988,42 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
     let mut out = Vec::new();
     walk(tree, 0, leaf_id, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_deepseek_model, is_deepseek_model_label};
+
+    #[test]
+    fn deepseek_matches_provider_or_model_id_case_insensitive() {
+        assert!(is_deepseek_model("", "deepseek-v4.1-flash"));
+        assert!(is_deepseek_model("blankgrid", "deepseek-v4.1-flash"));
+        assert!(is_deepseek_model_label("blankgrid/deepseek-v4.1-flash"));
+        assert!(is_deepseek_model("", "DeepSeek-V4.1-Flash"));
+        assert!(is_deepseek_model_label("DeepSeek-V4.1-Flash"));
+        assert!(is_deepseek_model("DeepSeek", "chat"));
+        assert!(is_deepseek_model_label("blankgrid/DeepSeek-V4.1-Flash"));
+
+        for id in [
+            "gemini-2.5-pro",
+            "gemini-2.0-flash",
+            "glm-4.5",
+            "glm-4",
+            "kimi-k2",
+            "gpt-4o",
+            "gpt-4.1",
+            "claude-sonnet-4",
+            "claude-3",
+            "auto",
+            "hunyuan",
+            "hunyuan-turbos",
+        ] {
+            assert!(!is_deepseek_model("other", id), "{id}");
+            assert!(!is_deepseek_model_label(id), "{id}");
+            assert!(
+                !is_deepseek_model_label(&format!("blankgrid/{id}")),
+                "{id}"
+            );
+        }
+    }
 }

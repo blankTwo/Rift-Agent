@@ -150,6 +150,11 @@ impl PiProcess {
             cmd.current_dir(cwd);
         }
 
+        // Boot with purge off, even if the parent environment has PI_PURGE=on.
+        // The desktop client turns it on with `/purge on` only after the live
+        // model is known to be DeepSeek.
+        cmd.env("PI_PURGE", "off");
+
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

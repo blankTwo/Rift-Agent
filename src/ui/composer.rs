@@ -5,9 +5,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::theme::{
-    flowing_prism_border_bg, lg_specular_border_bg, radius_sm, PiPalette, CHAT_MAX_WIDTH,
-};
+use super::glass::{glass_button, glass_emphasis, GLASS_GAP};
+use super::theme::{lg_specular_border_bg, radius_sm, PiPalette, CHAT_MAX_WIDTH};
 
 #[derive(Clone, Debug)]
 pub struct SlashCommandSuggestion {
@@ -53,6 +52,7 @@ pub struct ComposerViewProps<'a> {
     pub changed_added: usize,
     pub changed_removed: usize,
     pub inspector_open: bool,
+    #[allow(dead_code)]
     pub prism_phase: f32,
 }
 
@@ -63,7 +63,6 @@ pub fn render_composer<V: 'static>(
 ) -> impl IntoElement {
     let palette = PiPalette::from_app(cx);
     let has_text = !props.input_text.trim().is_empty();
-    let is_active = has_text || props.is_streaming;
     let show_slash = props.input_text.starts_with('/') && !props.slash_suggestions.is_empty();
     let show_files =
         !show_slash && props.input_text.contains('@') && !props.file_suggestions.is_empty();
@@ -412,8 +411,8 @@ pub fn render_composer<V: 'static>(
                         .w_full()
                         .p(px(1.5))
                         .rounded(px(20.0))
-                        .bg(flowing_prism_border_bg(&palette, props.prism_phase, is_active))
-                        .shadow_lg()
+                        .bg(lg_specular_border_bg(&palette))
+                        .shadow_sm()
                         .child(
                             div()
                                 .flex()
@@ -570,60 +569,71 @@ pub fn render_composer<V: 'static>(
                                                 .child({
                                                     let mut buttons: Vec<AnyElement> = Vec::new();
                                                     if props.is_streaming && has_text {
+                                                        let on_follow = on_primary.clone();
                                                         buttons.push(
-                                                            render_cta_button(
-                                                                "composer-follow-up",
-                                                                "排队",
-                                                                palette.lg_pill,
-                                                                palette.text_secondary,
-                                                                ComposerAction::FollowUp,
-                                                                &palette,
-                                                                cx,
-                                                                on_primary.clone(),
-                                                            )
-                                                            .into_any_element(),
+                                                            glass_button("composer-follow-up", &palette, cx)
+                                                                .small()
+                                                                .label("排队")
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    on_follow(
+                                                                        this,
+                                                                        ComposerAction::FollowUp,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }))
+                                                                .into_any_element(),
                                                         );
                                                     }
-                                                    let (btn_id, label, bg, action) =
-                                                        if props.is_streaming && !has_text {
-                                                            (
+                                                    if props.is_streaming && !has_text {
+                                                        let on_abort = on_primary.clone();
+                                                        buttons.push(
+                                                            render_cta_button(
                                                                 "composer-abort",
                                                                 "中止",
                                                                 palette.danger,
+                                                                gpui_kit::white(),
                                                                 ComposerAction::Abort,
+                                                                &palette,
+                                                                cx,
+                                                                on_abort,
                                                             )
-                                                        } else if props.is_streaming && has_text {
-                                                            (
-                                                                "composer-steer",
-                                                                "转向",
-                                                                palette.prism_cobalt,
-                                                                ComposerAction::Steer,
-                                                            )
-                                                        } else {
-                                                            (
-                                                                "composer-send",
-                                                                "发送",
-                                                                palette.prism_indigo,
-                                                                ComposerAction::Send,
-                                                            )
-                                                        };
-                                                    buttons.push(
-                                                        render_cta_button(
-                                                            btn_id,
-                                                            label,
-                                                            bg,
-                                                            gpui_kit::white(),
-                                                            action,
-                                                            &palette,
-                                                            cx,
-                                                            on_primary,
-                                                        )
-                                                        .into_any_element(),
-                                                    );
+                                                            .into_any_element(),
+                                                        );
+                                                    } else {
+                                                        let (btn_id, label, action) =
+                                                            if props.is_streaming && has_text {
+                                                                (
+                                                                    "composer-steer",
+                                                                    "转向",
+                                                                    ComposerAction::Steer,
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    "composer-send",
+                                                                    "发送",
+                                                                    ComposerAction::Send,
+                                                                )
+                                                            };
+                                                        buttons.push(
+                                                            glass_emphasis(btn_id, &palette, cx)
+                                                                .small()
+                                                                .label(label)
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    on_primary(
+                                                                        this,
+                                                                        action.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }))
+                                                                .into_any_element(),
+                                                        );
+                                                    }
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap_1p5()
+                                                        .gap(px(GLASS_GAP))
                                                         .children(buttons)
                                                 }),
                                         ),
@@ -650,8 +660,8 @@ fn render_cta_button<V: 'static>(
         .items_center()
         .justify_center()
         .gap_1p5()
+        .h(px(32.0))
         .px_3p5()
-        .py_1()
         .rounded_full()
         .bg(bg)
         .border_1()
