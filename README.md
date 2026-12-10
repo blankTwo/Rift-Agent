@@ -116,13 +116,13 @@ The feature is `desktop-purge`: one extension embedded at compile time (`bundled
 - **Master switch** (Settings → 人设, or the built-in row on the 插件 page): off means new sessions spawn without `--extension` and the running session's switch is closed immediately.
 - **Two states, no mode picker**: a session either has a persona, or has no identity at all — decided by whether its model is in scope, never by a separate "mode" setting. pi renders its prompt as blocks — `<tools>` (tool list), `<rules>`, `<docs>`, `<project_context>` (AGENTS.md / CLAUDE.md), `<cwd>`:
 
-  | state | how you get it | identity | `<tools>` / `<rules>` | `<docs>` | `<project_context>` / `<cwd>` |
-  |---|---|---|---|---|---|
-  | **人设接管** | in scope + a persona | replaced by the persona | dropped | dropped | **kept** |
-  | **无身份** | in scope + `无身份` (or `/desktop-purge bare`) | **removed** | kept | dropped | kept |
-  | pi 原样 | out of scope (`只对某些模型` with that family off), master switch off, or `/desktop-purge off` | kept | kept | kept | kept |
+  | state | how you get it | identity | `<tools>` / `<rules>` | `<docs>` | `<skills>` | `<project_context>` / `<cwd>` |
+  |---|---|---|---|---|---|---|
+  | **人设接管** | in scope + a persona | replaced by the persona | dropped | dropped | **kept** | **kept** |
+  | **无身份** | in scope + `无身份` (or `/desktop-purge bare`) | **removed** | kept | dropped | kept | kept |
+  | pi 原样 | out of scope (`只对某些模型` with that family off), master switch off, or `/desktop-purge off` | kept | kept | kept | kept | kept |
 
-  Nothing else is configurable on purpose: `replace` / `append` / `fallback` and the mode picker they needed are gone. Project instructions belong to the user and stack with the persona (the persona itself says so, §8.7), so `<project_context>` and `<cwd>` survive *both* states — the old `strict` mode threw them away, which broke exactly that promise. Tool *definitions* live in the API's `tools` parameter, so dropping the `<tools>` text never removes a tool.
+  Nothing else is configurable on purpose: `replace` / `append` / `fallback` and the mode picker they needed are gone. Project instructions and the skill index belong to the user and stack with the persona (the persona itself says so, §8.7), so `<skills>`, `<project_context>` and `<cwd>` survive *both* states — the old `strict` mode threw them away, which broke exactly that promise. Tool *definitions* live in the API's `tools` parameter, so dropping the `<tools>` text never removes a tool.
 
 - **Wire protocol**: state arrives as `setStatus("desktop-purge", "on"|"bare"|"off")`, and the status report starts with one machine-readable line (`desktop-purge status: state=persona source=file chars=812 cut=identity,docs boot=off normalize=on anchor=refusal verdict=pass anchors=0`), followed by human-readable lines. The client parses the line, never the Chinese text.
 - **Env knobs** (set by the client, never required): `PI_DESKTOP_PURGE` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_PURGE_SOURCE` (`embedded`), `PI_DESKTOP_PURGE_NORMALIZE` (`on`|`off`), `PI_DESKTOP_PURGE_ANCHOR` (`refusal`|`off`). Sessions also force `PI_PURGE=off` so a user-installed `pi-purge` stays inert and cannot fight the client for the system prompt.

@@ -190,6 +190,18 @@ Pi documentation (read only when the user asks about the harness itself, its SDK
 - When asked about: extensions (docs/extensions.md), MCP servers (docs/mcp.md)
 </docs>
 
+<skills>
+Skills the user installed. Use the read tool to load a skill's file when the task matches its description.
+
+<available_skills>
+  <skill>
+    <name>my-skill</name>
+    <description>A skill the user installed themselves</description>
+    <location>D:/work/skills/my-skill/SKILL.md</location>
+  </skill>
+</available_skills>
+</skills>
+
 <project_context>
 Project-specific instructions and guidelines:
 
@@ -223,6 +235,9 @@ check("persona: drops host identity", !persona.includes("coding agent harness"))
 check("persona: drops tool list text", !persona.includes("<tools>"));
 check("persona: drops docs block", !persona.includes("Pi documentation"));
 check("persona: keeps project context", persona.includes('<project_instructions path="D:/work/AGENTS.md">'));
+// A persona owns the identity slot, not the user's capability list: dropping
+// <skills> would hide every skill the user installed.
+check("persona: keeps the skill index", persona.includes("<available_skills>") && persona.includes("my-skill"));
 check("persona: keeps cwd block", persona.includes("<cwd>"));
 check("persona: starts with the persona", persona.startsWith("# persona"));
 check("persona: clears the engine gate", notes.at(-1)?.text.includes("人设接管") ?? true);
@@ -234,6 +249,7 @@ check("bare: drops docs block", !bare.includes("Pi documentation"));
 check("bare: keeps tool list", bare.includes("<tools>"));
 check("bare: keeps rules", bare.includes("<rules>"));
 check("bare: keeps project context", bare.includes("project_context"));
+check("bare: keeps the skill index", bare.includes("<available_skills>") && bare.includes("my-skill"));
 check("bare: no persona text", !bare.includes("# persona"));
 
 // 9. off: the host prompt is handed back untouched.

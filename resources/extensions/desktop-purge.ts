@@ -22,7 +22,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** 版本号：Rust 侧 `bundled_ext::DESKTOP_PURGE_VERSION` 必须与这里一致（有测试）。 */
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 /** 命令名；客户端发 `/desktop-purge on|bare|off|status|source|reload`。 */
 const COMMAND = "desktop-purge";
 /** `ui.setStatus` 的 key；客户端按它读开关状态。 */
@@ -575,9 +575,11 @@ export default function desktopPurge(pi: ExtensionAPI) {
 
 	// 系统提示词只有两种改法，没有第三种：
 	//   persona —— 人设整段占住身份槽；pi 的工具清单/规则/文档段清掉，
-	//              <project_context>（AGENTS.md / CLAUDE.md）与 <cwd> 原样保留：
-	//              项目约定是用户的，跟人设是叠加关系（pi-full §8.7）。
-	//   bare    —— 身份槽空着：只清身份句与文档段，工具清单/规则/项目指令照留。
+	//              <project_context>（AGENTS.md / CLAUDE.md）、<skills>（用户装的
+	//              技能索引）与 <cwd> 原样保留：项目约定和技能清单都是用户的，
+	//              跟人设是叠加关系（pi-full §8.7）。人设只管身份和语体，
+	//              不该顺手把用户的能力清单一起摘掉。
+	//   bare    —— 身份槽空着：只清身份句与文档段，工具清单/规则/技能/项目指令照留。
 	// off 则一个字都不改，pi 原样。
 	pi.on("before_agent_start", async (event) => {
 		if (!enabled) return;
@@ -600,7 +602,8 @@ export default function desktopPurge(pi: ExtensionAPI) {
 ${anchorText()}`;
 		}
 		// 工具 schema 走 API 的 tools 参数，所以丢掉 <tools> 文本不缺工具。
-		const kept = keepTaggedBlocks(hostText, ["project_context", "cwd"]);
+		// <skills> 必须留：它是用户装的技能的索引，模型看不见就等于没装。
+		const kept = keepTaggedBlocks(hostText, ["skills", "project_context", "cwd"]);
 		const host = kept.length > 0 ? kept : cwd ? `Current working directory: ${cwd}` : "";
 		return { systemPrompt: host.length > 0 ? `${persona}
 
