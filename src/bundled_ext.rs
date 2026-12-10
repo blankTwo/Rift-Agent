@@ -521,8 +521,13 @@ pub fn rift_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
     if !enabled {
         return Vec::new();
     }
+    // Without the persona files every `on <spec>` the client sends is refused
+    // by the extension, and the session quietly ends up on the embedded sample.
+    // Fail the whole spawn instead: the caller turns an empty arg list into a
+    // visible "没能写入磁盘" toast.
     if let Err(err) = crate::bundled_prompts::ensure_all(agent_dir) {
         warn!(error = %err, "failed to materialize bundled personas");
+        return Vec::new();
     }
     match ensure_rift(agent_dir) {
         Ok(path) => vec![
