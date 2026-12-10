@@ -71,12 +71,68 @@ Java.perform(function () {
 frida -U -f com.example.app -l hook.js --no-pause
 ```
 
+上面这条要设备上有 `frida-server`（要 root）。**真机没 root 时先看 §2.5**，别在那里反复试 `su`。
+
 - 变会员了 → 校验就在这个类里，可以进 §3 改 smali（真要离线生效），或保留 hook。
 - 没变 → 说明 UI 用的是别处（换成 `getUserInfo` 的 JSON 字段、或服务端下发），`frida-trace` 找真正的数据源：
 
 ```powershell
 frida-trace -U -f com.example.app -j '*!*Vip*' -j '*!*User*'
 ```
+
+## 2.5 真机没 root 时的三条路
+
+`frida -U` 连不上、`adb shell su` 报 `not found`，就是没 root。按代价从小到大选：
+
+**A. 可 root 的模拟器（最省事，先试这个）**
+
+```powershell
+# AVD 管理器里用 "Google APIs" 镜像，不要用 "Google Play" 镜像
+emulator -avd Pixel_API_34 &
+adb root && adb remount          # Google APIs 镜像返回 "restarting adbd as root"
+adb push frida-server /data/local/tmp/ && adb shell "/data/local/tmp/frida-server &"
+frida-ps -U
+```
+
+Play 镜像的 `adb root` 会返回 `adbd cannot run as root in production builds` —— 换镜像，不要在这个镜像上浪费时间。模拟器跑不了 arm 专用 so（`lib/arm64-v8a` 缺失或只有 x86 翻译层）时，这条也堵死，转 B。
+
+**B. 重打包注入 gadget：`objection patchapk`（真机、免 root）**
+
+```powershell
+pip install objection
+objection patchapk -s app.apk          # 注入 frida-gadget 并重签，产物 app.objection.apk
+adb install -r app.objection.apk
+objection -g com.example.app explore     # 走 gadget 连上，用法和 frida 一样
+```
+
+代价必须提前说清楚：
+
+| 代价 | 后果 |
+|---|---|
+| 签名变了 | 应用自己的签名校验（§5）会挂；依赖原签名的服务端登录/支付可能失效 |
+| 加固包常直接失败 | 强壳（§6）的 `libjiagu` 等会拒绝 gadget 加载；先脱壳，或改用 A 路线 |
+| Play Integrity / 安全网 | 会判为篡改环境，银行、游戏类应用基本不可用 |
+| gadget 版本要对齐 | `objection` 与 `frida-tools` 主版本不一致会连不上，`pip install -U objection frida-tools` 一起升 |
+
+**C. 本身就是 debuggable 的包：借 `run-as` 起 server（免 root、不改包）**
+
+先确认前提，一条命令就能判断：
+
+```powershell
+adb shell run-as com.example.app id     # 报 "package not debuggable" 就是不行，直接放弃 C
+```
+
+```powershell
+adb push frida-server /data/local/tmp/frida-server
+adb shell "run-as com.example.app cp /data/local/tmp/frida-server ./fs && chmod 755 ./fs"
+adb shell "run-as com.example.app ./fs &"     # 以应用自身 UID 起，同一 UID 内 ptrace 是允许的
+adb forward tcp:27042 tcp:27042
+frida -H 127.0.0.1:27042 -n com.example.app -l hook.js
+```
+
+只对自研/测试包有效（`android:debuggable="true"`）。第三方正式包几乎都不是 debuggable。
+
+**三条都不通时**：退回「纯静态 + 打补丁重签」（§3 / §4），或者只做 §1 的静态读码给结论，**明确告诉用户"没有动态验证条件，以下结论只来自静态"**。
 
 ## 3. 改 smali 再重打包
 
@@ -215,6 +271,7 @@ CRC/自身 dex 校验：搜 `CRC32`、`getEntryName`、`ZipEntry`、`MessageDige
 ```
 [ ] DIE/jadx 每家都确认过：壳、加固、框架（Java / IL2CPP / Flutter）
 [ ] 校验类型判定：本地 / 远端 / 服务端强校验（决定了改本地是否有意义）
+[ ] 动态条件确认过：有 root / 模拟器 / gadget 重签，还是只能纯静态（决定了结论强度）
 [ ] 先用 frida hook 验证，再改包
 [ ] 改包后 zipalign → apksigner verify --print-certs 都过
 [ ] 安装用 adb install -r，卸载前提示会清数据

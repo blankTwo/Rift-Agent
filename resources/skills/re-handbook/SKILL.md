@@ -23,6 +23,8 @@ description: 逆向手册（EXE / APK）：授权与试用校验的定位、APK 
 
 混合任务按顺序切：先定壳/定保护（静态），再动态验证，再改或还原。**不要在没看清保护层的前提下直接开 IDA 读入口点**。
 
+APK 真机没 root（`frida -U` 连不上、`su` 不存在）：见 `ref/02-apk-mod.md` §2.5 的三条路（可 root 的模拟器 / `objection patchapk` 重签 / debuggable 包借 `run-as`）以及各自的代价，不要在那反复试 `su`。
+
 ## 硬规则
 
 - **先看现场，再动手**：`file` 为准确认格式（`.txt` 可能是 APK，`.sh` 可能是 ELF），不要按扩展名猜。
@@ -55,11 +57,29 @@ for t in java jadx apktool adb frida python3 7z upx r2 file; do printf '%-8s %s\
 | 结果 | 下一步 |
 |---|---|
 | 只缺 `jadx` / `apktool` / `adb` | 这三样都是 jar/zip，读 `ref/00-tooling.md` 装，两分钟 |
-| 缺 `frida` 但要做动态 | 装 `frida-tools`；Android 端还要 `frida-server`（要 root 或可重启的模拟器） |
+| 缺 `frida` 但要做动态 | 装 `frida-tools`；Android 端还要 `frida-server`（要 root；没 root 走 `ref/02-apk-mod.md` §2.5） |
 | 缺 `x64dbg` / IDA / Ghidra | EXE 动态或反编译要用；先问用户是否已有，没有就给安装选项 |
 | `java` 都没有 | 先装 JDK 17+，否则 jadx/apktool 全跑不起来 |
 
 装什么、怎么装、装完怎么验证，全在 `ref/00-tooling.md`。**把"缺 X"当成任务的一部分说出来，不要静默降级去猜。**
+
+### 开工第一件事：把缺的工具一次性报完
+
+任务开始（不是每一轮）跑一次上面的自检，然后**一次说完**，别挤牙膏：
+
+```
+环境：java ✓  python ✓  7z ✓   frida ✓
+缺：  jadx、apktool、adb
+装：  curl -L -o jadx.zip …（见 ref/00-tooling.md §2）、apktool.jar + wrapper（§3）、
+      winget install --id Google.PlatformTools -e（§4）
+影响：没有 adb 就取不到待改的包；没有 apktool 就只能给结论不能出成品
+```
+
+规矩：
+
+- 一个会话只报一次；用户补装了再更新这一行，不重复念。
+- 用户没确认前，**不假装命令已经跑过**，也不许编造 `jadx --version` 之类的输出来"证明"装好了。
+- 装完必须自己验证一遍（`jadx --version` / `apktool --version` / `frida --version`），把真实输出贴出来再继续。
 
 ## 输出纪律
 

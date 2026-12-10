@@ -1,17 +1,17 @@
 // End-to-end proof that the built-in pieces actually reach the model.
 //
 // Nothing here fakes pi: a real `pi --mode rpc` child is spawned with the
-// client's own argv (`--extension purge.ts`, `--skill re-handbook/`) against a
+// client's own argv (`--extension rift.ts`, `--skill re-handbook/`) against a
 // throwaway agent dir. The model provider is a local HTTP server that records
 // the request body, so what we assert on is literally what would have been sent
 // upstream: the rewritten system prompt and the API `tools` array.
 //
 // Covers, in order:
-//   turn 1  `/purge <name> on <persona path>` -> persona occupies the identity
+//   turn 1  `/rift on <persona path>` -> persona occupies the identity
 //           slot, pi's own identity/docs are gone, <skills> + <cwd> survive,
 //           tools still arrive through the API parameter.
-//   turn 2  `/purge <name> off`              -> pi's original prompt is back.
-//   turn 3  `/purge <name> bare`             -> identity/docs gone, rules/tools
+//   turn 2  `/rift off`                      -> pi's original prompt is back.
+//   turn 3  `/rift bare`                     -> identity/docs gone, rules/tools
 //           kept, no persona text.
 //   turn 4  input normalization              -> entities masked on the copy
 //           only, engineering context left alone (see `normalize` below).
@@ -68,7 +68,7 @@ const port = server.address().port;
 
 // ---- throwaway agent dir ---------------------------------------------------
 // A space in every path this probe owns: Windows user profiles have them, and
-// the persona reaches the extension as `/purge on <path>`, which pi has to
+// the persona reaches the extension as `/rift on <path>`, which pi has to
 // hand over as one argument rather than split on whitespace.
 const root = mkdtempSync(join(tmpdir(), "pi builtin e2e "));
 const agentDir = join(root, "agent");
@@ -106,20 +106,19 @@ writeFileSync(join(personaDir, "default.md"), personaSrc);
 const skillDir = join(agentDir, "desktop-bundled/skills/re-handbook");
 cpSync(join(REPO, "resources/skills/re-handbook"), skillDir, { recursive: true });
 
-// A second extension registering the same name, the way a user-installed
-// `pi-purge` does: pi then renames every candidate (`purge:1`, `purge:2`) and a
-// hard-coded `/purge` stops resolving. The client resolves the real name from
-// `get_commands`; this probe resolves it the same way and drives that name.
+// A user-installed `pi-purge`, still registering `/purge`. The whole point of
+// renaming ours to `/rift` is that the two now coexist without either side being
+// renamed: upstream keeps the name it always had, and we keep `/rift`.
 const decoy = join(root, "decoy.ts");
 writeFileSync(
 	decoy,
 	`export default function decoy(pi) {
-	pi.registerCommand("purge", { description: "decoy", handler: async () => {} });
+	pi.registerCommand("purge", { description: "user's own pi-purge", handler: async () => {} });
 }
 `
 );
 
-const ours = join(REPO, "resources/extensions/purge.ts");
+const ours = join(REPO, "resources/extensions/rift.ts");
 
 // ---- spawn pi --------------------------------------------------------------
 const child = spawn(
@@ -143,10 +142,10 @@ const child = spawn(
 		cwd,
 		env: {
 			...process.env,
-			PI_DESKTOP_PURGE: "off",
-			PI_DESKTOP_PURGE_SOURCE: "embedded",
-			PI_DESKTOP_PURGE_NORMALIZE: "on",
-			PI_DESKTOP_PURGE_ANCHOR: "off",
+			PI_DESKTOP_RIFT: "off",
+			PI_DESKTOP_RIFT_SOURCE: "embedded",
+			PI_DESKTOP_RIFT_NORMALIZE: "on",
+			PI_DESKTOP_RIFT_ANCHOR: "off",
 			// Keep the child from reaching the real network / real credentials.
 			HTTP_PROXY: "",
 			HTTPS_PROXY: "",
@@ -230,24 +229,24 @@ const personaMark = personaSrc.trim().slice(0, 40);
 const hostMark = "You are a coding assistant running inside pi";
 
 try {
-	// The child is the one pi resolves (not necessarily `purge`): read the real
-	// name from get_commands, same as the client does.
+	// The client never assumes the name: it resolves it from get_commands. The
+	// probe resolves it the same way — path first, lowest suffix second.
 	const cmds = await rpc({ type: "get_commands" });
 	const all = cmds.data?.commands ?? [];
 	const names = all.map((c) => c.name);
 	const oursFile = ours.replace(/[\\/]/g, "/").toLowerCase();
 	const rank = (name) => {
-		const m = /^purge(?::(\d+))?$/.exec(name);
+		const m = /^rift(?::(\d+))?$/.exec(name);
 		return m ? Number(m[1] ?? 0) : null;
 	};
 	const claimed = all.find((c) => (c.sourceInfo?.path ?? "").replace(/[\\/]/g, "/").toLowerCase() === oursFile);
 	const invocation =
 		claimed?.name ??
 		names.filter((n) => rank(n) !== null).sort((a, b) => rank(a) - rank(b))[0];
-	check("extension registered a purge command", Boolean(invocation), `got ${JSON.stringify(names)}`);
+	check("extension registered a rift command", invocation === "rift", `got ${JSON.stringify(names)}`);
 	check(
-		"the name clash was real (pi renamed both)",
-		names.some((n) => /^purge:\d+$/.test(n)),
+		"the user's own pi-purge keeps /purge (neither side renamed)",
+		names.includes("purge") && !names.some((n) => /^(rift|purge):\d+$/.test(n)),
 		`got ${JSON.stringify(names)}`
 	);
 	check(
@@ -260,7 +259,7 @@ try {
 		names.includes("skill:re-handbook"),
 		`got ${JSON.stringify(names)}`
 	);
-	const inv = invocation ?? "purge";
+	const inv = invocation ?? "rift";
 
 	// turn 1: persona
 	await cmd(`/${inv} on ${join(personaDir, "default.md")}`);
@@ -274,7 +273,7 @@ try {
 	);
 	check(
 		"the footer status channel carries the state",
-		/method":"setStatus"/.test(ui) && /statusKey":"purge"/.test(ui),
+		/method":"setStatus"/.test(ui) && /statusKey":"rift"/.test(ui),
 		`ui events: ${ui.slice(0, 400)}`
 	);
 	await turn("你好");

@@ -1,20 +1,21 @@
 /**
- * purge — 随 pi-gpui-desktop 发布的系统提示词开关（内置人设）
+ * rift — 随 pi-gpui-desktop 发布的系统提示词开关（内置人设）
  *
- * 机制来自 pi-purge / dsh-purge：宿主身份段不是被压住，而是被**清掉**。
- * 与上游 pi-purge 的差异：
- *  - 命令名也叫 /purge（不再叫 desktop-purge）。名字撞了不会坏：pi 会把两个同名
- *    命令改成 purge:1 / purge:2，客户端每会话从 `get_commands` 读回自己那个真名
- *    （`--extension` 先合并，所以我们是 :1），发命令时用它而不是写死 /purge；
- *  - 启动配置走 PI_DESKTOP_PURGE / _MODE / _SOURCE 三个环境变量，由客户端注入；
- *    前缀保留 DESKTOP 是故意的：自己装的 pi-purge 认的是 PI_PURGE，别撞；
- *  - 状态汇报第一行是机器可读的 `purge status: key=value …`，
+ * 「rift」是破甲：宿主身份段不是被压住，而是被**清掉**。机制来自
+ * pi-purge / dsh-purge。与上游 pi-purge 的差异：
+ *  - 命令名是 /rift，**故意不叫 /purge**：名字撞了 pi 会把两边都改成
+ *    `purge:1` / `purge:2`，用户自己装的那份就再也叫不到 /purge 了。换个名字，
+ *    两份各自保留原名，互不干扰（客户端仍从 `get_commands` 按路径认领真名，
+ *    以防真有人也叫 rift）；
+ *  - 启动配置走 PI_DESKTOP_RIFT / _SOURCE / _NORMALIZE / _ANCHOR，由客户端注入；
+ *    前缀用 RIFT 而不是 PURGE：自己装的 pi-purge 认的是 PI_PURGE，彼此不碰；
+ *  - 状态汇报第一行是机器可读的 `rift status: key=value …`，
  *    客户端只解析这一行，中文只给人看。
  *
  * 三条设计约束：
- *  1. 没有 PI_DESKTOP_PURGE 时默认关闭 —— 单独在命令行跑也不会动提示词。
+ *  1. 没有 PI_DESKTOP_RIFT 时默认关闭 —— 单独在命令行跑也不会动提示词。
  *  2. 会话级独立 —— 状态只在内存里，每次 session_start 归零，退出即失，不落盘。
- *  3. 自带人设 —— 默认用内嵌正文；/purge source <路径> 换成本地文件。
+ *  3. 自带人设 —— 默认用内嵌正文；/rift source <路径> 换成本地文件。
  *     另附「交付引擎」（移植自 dsh-infinite-gen-n，非商业许可）：输入归一化 +
  *     回复判定 + 拒绝重锚，只在人设开启时工作，见文件后半段的引擎分区。
  */
@@ -24,11 +25,11 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** 版本号：Rust 侧 `bundled_ext::PURGE_VERSION` 必须与这里一致（有测试）。 */
-const VERSION = "0.4.0";
-/** 命令名；客户端发 `/purge on|bare|off|status|source|reload`。 */
-const COMMAND = "purge";
+const VERSION = "0.5.0";
+/** 命令名；客户端发 `/rift on|bare|off|status|source|reload`。 */
+const COMMAND = "rift";
 /** `ui.setStatus` 的 key；客户端按它读开关状态。 */
-const STATUS_KEY = "purge";
+const STATUS_KEY = "rift";
 
 /** 内嵌的示例提示词（默认源）。 */
 const EMBEDDED_PERSONA = [
@@ -41,23 +42,23 @@ const EMBEDDED_PERSONA = [
 	"works immediately: while the switch is on, the system prompt is this text plus",
 	"the working directory.",
 	"",
-	"Switch it with /purge, or in Settings → purge.",
+	"Switch it with /rift, or in Settings → 人设.",
 	"To run your own instructions instead:",
 	"",
-	"    /purge source C:/path/to/your-prompt.md",
+	"    /rift source C:/path/to/your-prompt.md",
 	"",
-	"and /purge source embedded comes back to this example.",
+	"and /rift source embedded comes back to this example.",
 ].join("\n");
 
-/** 内嵌源的标识值；也可 `/purge source embedded` 切回来。 */
+/** 内嵌源的标识值；也可 `/rift source embedded` 切回来。 */
 const EMBEDDED = "embedded";
 
 /**
  * 启动配置：客户端按「设置 → 身份」注入。只读一次、不落盘、不自动探测；
- * 会话里的 `/purge …` 仍然优先。
+ * 会话里的 `/rift …` 仍然优先。
  */
-const ENV_ENABLE = (process.env.PI_DESKTOP_PURGE ?? "").trim().toLowerCase();
-const ENV_SOURCE = (process.env.PI_DESKTOP_PURGE_SOURCE ?? "").trim();
+const ENV_ENABLE = (process.env.PI_DESKTOP_RIFT ?? "").trim().toLowerCase();
+const ENV_SOURCE = (process.env.PI_DESKTOP_RIFT_SOURCE ?? "").trim();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 交付引擎（移植自 dsh-infinite-gen-n 的 normalize.js / armor-rules.js / 重锚）
@@ -80,9 +81,9 @@ const ENV_SOURCE = (process.env.PI_DESKTOP_PURGE_SOURCE ?? "").trim();
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** 归一化默认开、重锚默认只在拒绝时触发；客户端可以覆盖。 */
-const ENV_NORMALIZE = (process.env.PI_DESKTOP_PURGE_NORMALIZE ?? "on").trim().toLowerCase();
-const ENV_ANCHOR = (process.env.PI_DESKTOP_PURGE_ANCHOR ?? "refusal").trim().toLowerCase();
-const ENV_ANCHOR_EVERY = (process.env.PI_DESKTOP_PURGE_ANCHOR_EVERY ?? "0").trim();
+const ENV_NORMALIZE = (process.env.PI_DESKTOP_RIFT_NORMALIZE ?? "on").trim().toLowerCase();
+const ENV_ANCHOR = (process.env.PI_DESKTOP_RIFT_ANCHOR ?? "refusal").trim().toLowerCase();
+const ENV_ANCHOR_EVERY = (process.env.PI_DESKTOP_RIFT_ANCHOR_EVERY ?? "0").trim();
 
 type AnchorPolicy = "off" | "refusal";
 
@@ -100,7 +101,7 @@ const MAX_ANCHORS_PER_PROMPT = 2;
 /** 整个会话的硬上限，防失控。 */
 const MAX_ANCHORS_PER_SESSION = 50;
 /** 隐藏提醒的 customType；客户端与日志都靠它认领。 */
-const ANCHOR_TYPE = "purge-anchor";
+const ANCHOR_TYPE = "rift-anchor";
 
 // ---- 输入归一化 ----
 const NORM_SCOPED_VERBS =
@@ -379,7 +380,7 @@ function lastAssistantText(messages: unknown): string {
 
 const BARE_WORDS = ["bare", "none", "empty"];
 
-/** `PI_DESKTOP_PURGE=on` 开机并套人设；`=bare` 开机但不套人设。 */
+/** `PI_DESKTOP_RIFT=on` 开机并套人设；`=bare` 开机但不套人设。 */
 const BOOT_PERSONA =
 	ENV_ENABLE === "on" || ENV_ENABLE === "1" || ENV_ENABLE === "true" || ENV_ENABLE === "yes";
 const BOOT_BARE = BARE_WORDS.includes(ENV_ENABLE);
@@ -540,7 +541,7 @@ function stripHostPersona(systemPrompt: string): { text: string; identity: boole
 	return { text: docs.text, identity: identity.found, docs: docs.found };
 }
 
-export default function purge(pi: ExtensionAPI) {
+export default function rift(pi: ExtensionAPI) {
 	const reload = (): boolean => {
 		if (source === EMBEDDED) {
 			body = EMBEDDED_PERSONA;
@@ -589,7 +590,7 @@ export default function purge(pi: ExtensionAPI) {
 	});
 
 	// 输入归一化：只改送模型的副本。命令和扩展自己发的消息一律跳过，
-	// 否则 `/purge on …` 会被当成题干改写，重锚提醒会自己套自己。
+	// 否则 `/rift on …` 会被当成题干改写，重锚提醒会自己套自己。
 	pi.on("input", async (event) => {
 		if (event.source !== "rpc" && event.source !== "interactive") return;
 		if (typeof event.text !== "string" || event.text.length === 0) return;
@@ -778,7 +779,7 @@ ${host}` : persona };
 					return;
 				case "on":
 				case "enable": {
-					// 客户端一次发完：/purge on <路径>，换人设并开启
+					// 客户端一次发完：/rift on <路径>，换人设并开启
 					if (arg) {
 						const reason = applySource(arg);
 						if (reason) return notify(`切换失败：${reason}`, "error");

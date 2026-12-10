@@ -110,7 +110,7 @@ pub fn ensure_one(agent_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-/// Turn a stored persona spec into what `/purge source` takes.
+/// Turn a stored persona spec into what `/rift source` takes.
 ///
 /// - `embedded` → the extension's built-in example (no file)
 /// - `custom` → the user's own absolute path, empty means "nothing to load"

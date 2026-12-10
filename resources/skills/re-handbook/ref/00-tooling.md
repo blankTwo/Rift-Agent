@@ -72,7 +72,7 @@ adb shell "su -c '/data/local/tmp/frida-server &'"
 frida-ps -U            # 能看到进程列表就是通了
 ```
 
-没有 root 的替代方案：用可 root 的模拟器（`frida-ps -U` 同样可用），或用 `objection` 的 patched APK 路线。
+没有 root 的替代方案三条，判断与代价写在 `02-apk-mod.md` §2.5：可 root 的模拟器（Google APIs 镜像，不是 Play 镜像）、`objection patchapk` 注入 gadget 重签、debuggable 包借 `run-as` 起 server。
 
 ## 6. EXE 侧：静态与动态
 
@@ -115,7 +115,7 @@ strings -n 8 target.exe | head -50
 | 情况 | 退路 |
 |---|---|
 | 公司网络拦 GitHub | 让用户提供离线包；不要假装下载成功 |
-| 没 root、装不了 frida-server | 用模拟器；或退回"纯静态 + 打补丁验证" |
+| 没 root、装不了 frida-server | 见 `02-apk-mod.md` §2.5 的三条路；都不通就退回"纯静态 + 打补丁验证"，并说明结论强度 |
 | 没有 IDA/Ghidra | 用 `radare2 -A -q -c 'aaa; afl'` 做基础反汇编，够定位 |
 | JDK 版本冲突出错 | 用 `JAVA_HOME` 临时指向 17，别动全局 |
 

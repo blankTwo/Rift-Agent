@@ -18,7 +18,7 @@ use crate::config::model_discovery::DiscoveredModel;
 pub enum SettingsTab {
     Appearance,
     ModelsProviders,
-    /// purge：随客户端内置的「人设」，按模型族各一行。
+    /// rift（破甲）：随客户端内置的「人设」，按模型族各一行。
     Purge,
     /// Extensions / Agents / NPM 包：改变 pi 自身行为的插件。
     Plugins,
@@ -346,9 +346,9 @@ impl PurgeSessionCommand {
     /// 发给 pi 的扩展命令。扩展命令在 `session.prompt()` 里执行，不产生模型轮次。
     ///
     /// `invocation` 必须是 `get_commands` 报回来的名字（见
-    /// [`crate::bundled_ext::purge_invocation`]）：用户自己装了 `pi-purge` 时，
-    /// pi 会把两个同名命令改成 `purge:1` / `purge:2`，写死 `/purge` 只会变成
-    /// 一条普通用户消息。
+    /// [`crate::bundled_ext::rift_invocation`]）：我们的命令叫 `rift`，不和
+    /// 上游 `pi-purge` 的 `purge` 抢名字；但真有人也注册 `rift` 时 pi 会把两边
+    /// 改成 `rift:1` / `rift:2`，写死 `/rift` 只会变成一条普通用户消息。
     pub fn command(self, invocation: &str) -> String {
         format!("/{invocation} {}", self.arg())
     }
@@ -397,7 +397,7 @@ pub enum SettingsModalAction {
     InstallPlugin,
     TogglePluginAddForm,
     // Tab: purge（身份）
-    /// 关掉后客户端不再加载内置扩展，`/purge` 随之消失（新会话生效）。
+    /// 关掉后客户端不再加载内置扩展，`/rift` 随之消失（新会话生效）。
     SetPurgeEnabled(bool),
     /// Switch one model-family row on or off.
     SetPurgeFamilyEnabled(crate::bundled_ext::ModelFamily, bool),
@@ -410,7 +410,7 @@ pub enum SettingsModalAction {
     SetPurgeAnchor(bool),
     /// 把输入框里的路径存进 `desktop-ui.json`；空串表示回到内嵌示例。
     SavePurgeCustomSource,
-    /// 向当前会话发一条 `/purge …`。
+    /// 向当前会话发一条 `/rift …`。
     RunPurge(PurgeSessionCommand),
     // Tab 5: MCP (master-detail)
     SelectMcpServer(String),
@@ -445,9 +445,9 @@ pub struct SettingsModalProps<'a> {
     pub plugin_busy: bool,
     pub plugin_add_open: bool,
     pub plugin_install_input: &'a Entity<InputState>,
-    /// Last `/purge status` report, shown on the 人设 page.
+    /// Last `/rift status` report, shown on the 人设 page.（命令名是 rift；`purge_*` 是内部旧名，等项目改名时一起动。）
     pub purge_status: Option<&'a str>,
-    /// 人设那一页的 `/purge status` 查询是否在跑（状态按钮的“查询中…”）。
+    /// 人设那一页的 `/rift status` 查询是否在跑（状态按钮的“查询中…”）。
     pub purge_status_busy: bool,
     /// 内置逆向手册开没开（开关在插件页，技能页只读地列出来）。
     pub re_handbook: bool,
@@ -465,7 +465,7 @@ pub struct SettingsModalProps<'a> {
     pub purge_normalize: bool,
     pub purge_anchor: bool,
     pub purge_source_input: &'a Entity<InputState>,
-    /// 当前会话里扩展汇报的开关状态（`setStatus("purge")`）。
+    /// 当前会话里扩展汇报的开关状态（`setStatus("rift")`）。
     pub purge_session_on: bool,
     // Tab 5: MCP (master-detail)
     pub mcp_servers: &'a [McpServerItem],
@@ -3460,8 +3460,8 @@ fn render_purge_tab<V: 'static>(
                                         .text_xs()
                                         .text_color(palette.text_muted)
                                         .child(format!(
-                                            "内置扩展 purge {}",
-                                            crate::bundled_ext::PURGE_VERSION
+                                            "内置扩展 rift（破甲）{}",
+                                            crate::bundled_ext::RIFT_VERSION
                                         )),
                                 ),
                         )
@@ -3628,7 +3628,7 @@ fn render_purge_tab<V: 'static>(
         .child(setting_row_card(
             "拒绝重锚",
             if anchor_on {
-                "开：每条回复都过一遍拒绝/弃单/回正判定；判成婉拒时本轮结束后补一条隐藏提醒并续跑一次（每轮最多 2 次，每会话 50 次）。判定结果在 `/purge status` 里能看。"
+                "开：每条回复都过一遍拒绝/弃单/回正判定；判成婉拒时本轮结束后补一条隐藏提醒并续跑一次（每轮最多 2 次，每会话 50 次）。判定结果在 `/rift status` 里能看。"
             } else {
                 "关：只判定不动作，婉拒就停在原地"
             },

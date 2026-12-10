@@ -39,7 +39,7 @@ pub enum TitlebarAction {
     NewTab,
     OpenCommandSearch,
     ToggleInspector,
-    /// Open or close the right-hand pi-purge status drawer.
+    /// Open or close the right-hand rift status drawer.
     TogglePurgeDrawer,
     PickWorkspace,
 }

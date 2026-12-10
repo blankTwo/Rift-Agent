@@ -83,15 +83,15 @@ struct TabSession {
     stream_tool_slots: HashMap<usize, String>,
     /// Consecutive automatic reconnect attempts for this tab's RPC child.
     reconnect_attempt: u32,
-    /// Last `setStatus("purge")` paint: true while the session switch is on.
+    /// Last `setStatus("rift")` paint: true while the session switch is on.
     purge_on: bool,
-    /// Persona spec already sent to `/purge on <spec>` for this session,
+    /// Persona spec already sent to `/rift on <spec>` for this session,
     /// so switching models only re-sends when the file actually changes.
     purge_persona: Option<String>,
-    /// Last `/purge on|off` sent for this session, so a repeat is not fired
+    /// Last `/rift on|off` sent for this session, so a repeat is not fired
     /// while the extension has not reported back yet.
     purge_requested: Option<bool>,
-    /// Human-readable part of the last `/purge status` report (machine
+    /// Human-readable part of the last `/rift status` report (machine
     /// line stripped). Session-scoped: switching tabs shows that tab's report.
     purge_status_text: Option<String>,
     purge_status_busy: bool,
@@ -1077,12 +1077,12 @@ impl PiDesktopApp {
         // Resolve the bundled extension before moving into the async block:
         // the file is written on demand and the env tells it how to boot.
         let purge_cfg = self.purge.clone();
-        let mut purge_args = crate::bundled_ext::purge_extension_args(purge_cfg.enabled);
+        let mut purge_args = crate::bundled_ext::rift_extension_args(purge_cfg.enabled);
         // Both are written on demand; an unwritable agent dir would otherwise
         // fail silently and the session would just look "off".
         if purge_cfg.enabled && purge_args.is_empty() {
             self.show_toast(
-                "内置 purge 没能写入磁盘，本会话没有 /purge（检查 agent 目录是否可写）",
+                "内置破甲没能写入磁盘，本会话没有 /rift（检查 agent 目录是否可写）",
                 true,
                 cx,
             );
@@ -1108,10 +1108,10 @@ impl PiDesktopApp {
             let options = SpawnOptions {
                 cwd: Some(cwd.clone()),
                 session_path,
-                // purge ships with the client. It registers the same command
-                // name as the upstream `pi-purge`; the name this session really
-                // got is resolved from `get_commands` (see
-                // `purge_invocation`), not assumed.
+                // rift ships with the client. It registers `/rift`, which is
+                // deliberately not the upstream's `/purge`; the name this
+                // session really got is still resolved from `get_commands`
+                // (see `rift_invocation`) rather than assumed.
                 extra_args: purge_args,
                 extra_env: purge_env,
                 runtime: None,
@@ -1324,7 +1324,7 @@ impl PiDesktopApp {
                     status_text,
                     ..
                 } => {
-                    if status_key == crate::bundled_ext::PURGE_STATUS_KEY {
+                    if status_key == crate::bundled_ext::RIFT_STATUS_KEY {
                         // The extension answers every paint with `on`, `bare`
                         // or `off`; that is the whole wire protocol, no text
                         // parsing. `bare` is active, just without a persona.
@@ -1686,9 +1686,9 @@ impl PiDesktopApp {
             PurgeDrawerAction::On | PurgeDrawerAction::Bare | PurgeDrawerAction::Off => {
                 let want = matches!(action, PurgeDrawerAction::On);
                 let tab_id = self.active_tab_id.clone();
-                let Some(invocation) = purge_invocation(self.active_tab()) else {
+                let Some(invocation) = rift_invocation(self.active_tab()) else {
                     self.show_toast(
-                        "当前会话没有 /purge：可能已在「设置 → 人设」停用",
+                        "当前会话没有 /rift：可能已在「设置 → 人设」停用",
                         true,
                         cx,
                     );
@@ -2247,7 +2247,7 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    /// Ask the live session for `/purge status`. Extension commands run
+    /// Ask the live session for `/rift status`. Extension commands run
     /// inside pi and answer through `ui.notify`, so this sends no chat turn.
     fn query_purge_status(&mut self, cx: &mut Context<Self>) {
         let tab_id = self.active_tab_id.clone();
@@ -2256,9 +2256,9 @@ impl PiDesktopApp {
             self.show_toast("当前会话未连接，无法查看状态", true, cx);
             return;
         }
-        let Some(invocation) = purge_invocation(tab) else {
+        let Some(invocation) = rift_invocation(tab) else {
             self.show_toast(
-                "当前会话没有 /purge：可能已在「设置 → 人设」停用，重连后再看",
+                "当前会话没有 /rift：可能已在「设置 → 人设」停用，重连后再看",
                 true,
                 cx,
             );
@@ -2334,7 +2334,7 @@ impl PiDesktopApp {
                 .iter()
                 .filter(|tab| tab.purge_on)
                 .filter_map(|tab| {
-                    purge_invocation(tab).map(|invocation| (tab.id.clone(), invocation))
+                    rift_invocation(tab).map(|invocation| (tab.id.clone(), invocation))
                 })
                 .collect()
         };
@@ -2359,7 +2359,7 @@ impl PiDesktopApp {
         self.reload_plugins(&cwd);
         self.show_toast(
             if enabled {
-                "purge 已启用：这个会话立刻套上人设；启动时没加载扩展的话，下个会话才有 /purge"
+                "破甲已启用：这个会话立刻套上人设；启动时没加载扩展的话，下个会话才有 /rift"
             } else {
                 "purge 已停用：当前会话已关闭提示词切换，新会话不再加载"
             },
@@ -2369,7 +2369,7 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    /// Send one `/purge …` command to a tab. `expect` is what the switch
+    /// Send one `/rift …` command to a tab. `expect` is what the switch
     /// should become, so a second request is suppressed until the extension
     /// paints. Extension prompts do not start a model turn or insert a bubble.
     /// Apply an engine flag to the live session. The env vars in [`child_env`]
@@ -2380,7 +2380,7 @@ impl PiDesktopApp {
         let targets: Vec<(String, String)> = self
             .tabs
             .iter()
-            .filter_map(|tab| purge_invocation(tab).map(|invocation| (tab.id.clone(), invocation)))
+            .filter_map(|tab| rift_invocation(tab).map(|invocation| (tab.id.clone(), invocation)))
             .collect();
         for (tab_id, invocation) in targets {
             self.send_purge_command(&tab_id, format!("/{invocation} {arg}"), None, true, cx);
@@ -2450,7 +2450,7 @@ impl PiDesktopApp {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        let Some(invocation) = purge_invocation(tab) else {
+        let Some(invocation) = rift_invocation(tab) else {
             return;
         };
         let want = self.purge.persona_for(&agent_dir, &tab.model_label);
@@ -3757,9 +3757,9 @@ impl PiDesktopApp {
             }
             SettingsModalAction::RunPurge(command) => {
                 let tab_id = self.active_tab_id.clone();
-                let Some(invocation) = purge_invocation(self.active_tab()) else {
+                let Some(invocation) = rift_invocation(self.active_tab()) else {
                     self.show_toast(
-                        "当前会话没有 /purge：启用后需重连（或新建会话）才会加载",
+                        "当前会话没有 /rift：启用后需重连（或新建会话）才会加载",
                         true,
                         cx,
                     );
@@ -5037,19 +5037,20 @@ fn split_model_label(label: &str) -> (String, String) {
 
 /// The name pi actually gave the bundled command in this tab.
 ///
-/// Usually `purge`. A user-installed `pi-purge` registers the same name, and pi
-/// then renames *both* candidates (`purge:1` / `purge:2`), so every outgoing
+/// Usually `rift`. It stops being that the moment anything else registers the
+/// same name — pi then renames every candidate (`rift:1` / `rift:2`) and a
+/// hard-coded `/rift` would land in the prompt as plain text. So every outgoing
 /// command is built from this resolved name rather than a constant. `None`
 /// means the tab was spawned with the bundled extension switched off.
-fn purge_invocation(tab: &TabSession) -> Option<String> {
-    crate::bundled_ext::purge_invocation(&tab.slash_commands, &pi_config::resolve_agent_dir())
+fn rift_invocation(tab: &TabSession) -> Option<String> {
+    crate::bundled_ext::rift_invocation(&tab.slash_commands, &pi_config::resolve_agent_dir())
 }
 
-/// Answer to a `/purge status` query, parsed from the machine line the
+/// Answer to a `/rift status` query, parsed from the machine line the
 /// extension prints first:
 ///
 /// ```text
-/// purge status: state=persona source=embedded chars=524 cut=identity,docs boot=off
+/// rift status: state=persona source=embedded chars=524 cut=identity,docs boot=off
 /// 状态: 开启（仅本会话）
 /// …
 /// ```
@@ -5071,7 +5072,7 @@ struct PurgeStatus {
 }
 
 fn parse_purge_status(message: &str) -> Option<PurgeStatus> {
-    let marker = format!("{} status:", crate::bundled_ext::PURGE_COMMAND);
+    let marker = format!("{} status:", crate::bundled_ext::RIFT_COMMAND);
     let mut lines = message.lines();
     let line = lines.find(|line| line.trim_start().starts_with(&marker))?;
     let fields = line.trim_start()[marker.len()..].trim();
@@ -5512,7 +5513,7 @@ mod tests {
 
     #[test]
     fn purge_status_parses_the_machine_line_and_keeps_human_lines() {
-        let report = "purge status: state=persona source=file chars=812 cut=identity,docs boot=off
+        let report = "rift status: state=persona source=file chars=812 cut=identity,docs boot=off
 状态: 人设接管（…）（仅本会话）
 人设: C:/prompts/me.md  812 字符";
         let status = parse_purge_status(report).expect("machine line");
@@ -5523,19 +5524,19 @@ mod tests {
         assert_eq!(status.cut.as_deref(), Some("identity,docs"));
         assert_eq!(status.boot, Some(false));
         assert!(status.human.starts_with("状态: 人设接管"));
-        assert!(!status.human.contains("purge status"));
+        assert!(!status.human.contains("rift status"));
     }
 
     #[test]
     fn bare_is_active_but_not_a_persona() {
-        let bare = parse_purge_status("purge status: state=bare source=embedded chars=0")
+        let bare = parse_purge_status("rift status: state=bare source=embedded chars=0")
             .expect("bare report");
         assert_eq!(bare.state, "bare");
         // The extension is working (pi's identity is gone), so the switch is on.
         assert!(bare.enabled);
         assert!(bare.human.contains("无身份"));
 
-        let off = parse_purge_status("purge status: state=off").expect("off report");
+        let off = parse_purge_status("rift status: state=off").expect("off report");
         assert!(!off.enabled);
         assert!(off.human.contains("关闭"));
     }
@@ -5545,14 +5546,16 @@ mod tests {
         // Error notices (bad persona path, empty file) must reach a toast.
         assert!(parse_purge_status("切换失败：文件不存在: C:/nope.md").is_none());
         assert!(parse_purge_status("pi-purge status: state=persona").is_none());
+        // The upstream's own report is not ours.
+        assert!(parse_purge_status("purge status: state=persona").is_none());
         // A machine line without a state is not an answer.
-        assert!(parse_purge_status("purge status: mode=strict").is_none());
+        assert!(parse_purge_status("rift status: mode=strict").is_none());
         // Fields may arrive in any order and unknown keys are ignored.
-        let status = parse_purge_status("purge status: source=file state=persona who=knows")
+        let status = parse_purge_status("rift status: source=file state=persona who=knows")
             .expect("reordered report");
         assert_eq!(status.state, "persona");
         // The pre-0.4 spelling still parses.
-        let legacy = parse_purge_status("purge status: enabled=on mode=strict")
+        let legacy = parse_purge_status("rift status: enabled=on mode=strict")
             .expect("legacy report");
         assert!(legacy.enabled);
     }

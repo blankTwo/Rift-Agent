@@ -5,13 +5,16 @@
 //! agent directory on demand. The file lives under `desktop-bundled/`, which
 //! `pi` does not scan by itself — the client passes the path when it spawns RPC.
 //!
-//! The bundled extension is **purge**, a fork of `pi-purge`, and it registers
-//! `/purge` — the same name the original uses. A user who installed `pi-purge`
-//! themselves therefore ends up with *two* candidates, and pi renames both to
-//! `purge:1` / `purge:2` instead of letting either win. `--extension` paths are
-//! merged ahead of discovered extensions, so ours is always `:1`, but the client
-//! does not rely on that: it reads `get_commands` once per connect and resolves
-//! the name that points at the file we materialized ([`purge_invocation`]).
+//! The bundled extension is **rift** (`破甲`), a fork of `pi-purge`. It used to
+//! register `/purge` — the same name the upstream uses — which forced pi to
+//! rename *both* to `purge:1` / `purge:2` in any session that had the user's own
+//! copy installed. It now registers `/rift`, so the two coexist without either
+//! side being renamed and `/purge` keeps meaning the user's extension.
+//!
+//! The client still never hard-codes the name: it reads `get_commands` once per
+//! connect and resolves the entry that points at the file we materialized
+//! ([`rift_invocation`]). That is cheap, and it keeps working if a user names
+//! their own copy `rift` too.
 
 use std::fs;
 use std::io;
@@ -21,32 +24,32 @@ use tracing::warn;
 
 use crate::config::pi_config;
 
-/// Source of `resources/extensions/purge.ts`.
-const PURGE_SOURCE: &str = include_str!("../resources/extensions/purge.ts");
+/// Source of `resources/extensions/rift.ts`.
+const RIFT_SOURCE: &str = include_str!("../resources/extensions/rift.ts");
 
 /// Must match `const VERSION` inside the TypeScript source (asserted by a test).
-pub const PURGE_VERSION: &str = "0.4.0";
+pub const RIFT_VERSION: &str = "0.5.0";
 
-/// Command registered by the bundled extension.
-pub const PURGE_COMMAND: &str = "purge";
+/// Command registered by the bundled extension: `/rift` (破甲).
+pub const RIFT_COMMAND: &str = "rift";
 
 /// The name `pi` actually gave our command, from the `get_commands` reply.
 ///
-/// Normally this is plain `purge`. It only differs when another extension
-/// registers the same name — then pi turns every candidate into
-/// `purge:1`, `purge:2`, … and a hard-coded `/purge` would not resolve at all
-/// (pi treats an unknown slash command as ordinary prompt text). Ours is the
-/// entry whose `sourceInfo.path` is the file we wrote; if `pi` gives us no path
-/// to compare, the lowest suffix wins, because command-line extensions are
-/// merged before discovered ones (so plain `purge`, else `purge:1`, is ours).
-pub fn purge_invocation(
+/// Normally this is plain `rift`. It differs as soon as *anything* else
+/// registers `rift`: pi turns every candidate into `rift:1`, `rift:2`, … and a
+/// hard-coded `/rift` would not resolve at all (pi treats an unknown slash
+/// command as ordinary prompt text). Ours is the entry whose `sourceInfo.path`
+/// is the file we wrote; if `pi` gives us no path to compare, the lowest suffix
+/// wins, because command-line extensions are merged before discovered ones (so
+/// plain `rift`, else `rift:1`, is ours).
+pub fn rift_invocation(
     commands: &[crate::rpc::types::RpcSlashCommand],
     agent_dir: &Path,
 ) -> Option<String> {
-    let ours = bundled_purge_path(agent_dir);
+    let ours = bundled_rift_path(agent_dir);
     let mut best: Option<(u32, &str)> = None;
     for cmd in commands {
-        let Some(suffix) = cmd.name.strip_prefix(PURGE_COMMAND) else {
+        let Some(suffix) = cmd.name.strip_prefix(RIFT_COMMAND) else {
             continue;
         };
         let rank = if suffix.is_empty() {
@@ -57,7 +60,7 @@ pub fn purge_invocation(
                 Err(_) => continue,
             }
         } else {
-            // `purge-report`, `purgeful`: a different command that merely starts
+            // `rift-report`, `riftline`: a different command that merely starts
             // with the same letters.
             continue;
         };
@@ -79,23 +82,32 @@ fn same_file(a: &str, b: &Path) -> bool {
 }
 
 /// `ui.setStatus` key the extension reports `on` / `off` under.
-pub const PURGE_STATUS_KEY: &str = "purge";
+pub const RIFT_STATUS_KEY: &str = "rift";
 
 /// Where the embedded extension is materialized. Not inside `extensions/`,
 /// so `pi`'s own discovery does not load it a second time.
-pub fn bundled_purge_path(agent_dir: &Path) -> PathBuf {
-    agent_dir
-        .join("desktop-bundled")
-        .join("purge.ts")
+pub fn bundled_rift_path(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("desktop-bundled").join("rift.ts")
+}
+
+/// `desktop-bundled/purge.ts` — the file older builds wrote. Nothing loads it
+/// (`pi` only takes the path we pass), but leaving it behind makes the folder
+/// look like both extensions are installed.
+fn stale_purge_file(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("desktop-bundled").join("purge.ts")
 }
 
 /// Write the embedded source if the on-disk copy is missing or stale.
-pub fn ensure_purge(agent_dir: &Path) -> io::Result<PathBuf> {
-    let path = bundled_purge_path(agent_dir);
+pub fn ensure_rift(agent_dir: &Path) -> io::Result<PathBuf> {
+    let path = bundled_rift_path(agent_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let desired = PURGE_SOURCE.as_bytes();
+    let stale = stale_purge_file(agent_dir);
+    if stale != path && stale.is_file() {
+        let _ = fs::remove_file(&stale);
+    }
+    let desired = RIFT_SOURCE.as_bytes();
     let current = fs::read(&path).unwrap_or_default();
     if current.as_slice() != desired {
         fs::write(&path, desired)?;
@@ -385,7 +397,7 @@ impl PurgeConfig {
         self.bindings.iter_mut().find(|row| row.family == family)
     }
 
-    /// Persona spec to feed `/purge source` for a `provider/model`
+    /// Persona spec to feed `/rift source` for a `provider/model`
     /// label, or `None` when that family is switched off or its persona does
     /// not resolve (empty custom path, unknown built-in id).
     pub fn persona_for(&self, agent_dir: &Path, model_label: &str) -> Option<String> {
@@ -404,26 +416,26 @@ impl PurgeConfig {
     }
 
     /// Environment injected into `pi --mode rpc`. Always set every key so
-    /// a `PI_DESKTOP_PURGE*` in the user's shell cannot leak into the session.
+    /// a `PI_DESKTOP_RIFT*` in the user's shell cannot leak into the session.
     ///
     /// The switch itself boots **off**: the family depends on the live model,
     /// which is only known after `get_state`. The client sends
-    /// `/purge on <persona file>` right after that, before the first turn, so
+    /// `/rift on <persona file>` right after that, before the first turn, so
     /// the env only carries the two engine flags (they are read at boot and
     /// cannot be passed with the command).
     pub fn child_env(&self) -> Vec<(String, String)> {
         vec![
-            ("PI_DESKTOP_PURGE".to_string(), "off".to_string()),
+            ("PI_DESKTOP_RIFT".to_string(), "off".to_string()),
             (
-                "PI_DESKTOP_PURGE_SOURCE".to_string(),
+                "PI_DESKTOP_RIFT_SOURCE".to_string(),
                 "embedded".to_string(),
             ),
             (
-                "PI_DESKTOP_PURGE_NORMALIZE".to_string(),
+                "PI_DESKTOP_RIFT_NORMALIZE".to_string(),
                 if self.normalize { "on" } else { "off" }.to_string(),
             ),
             (
-                "PI_DESKTOP_PURGE_ANCHOR".to_string(),
+                "PI_DESKTOP_RIFT_ANCHOR".to_string(),
                 if self.anchor { "refusal" } else { "off" }.to_string(),
             ),
         ]
@@ -431,18 +443,18 @@ impl PurgeConfig {
 }
 
 /// Extra argv for `pi --mode rpc`. Empty when the feature is disabled.
-pub fn purge_extension_args(enabled: bool) -> Vec<String> {
-    purge_extension_args_in(&pi_config::resolve_agent_dir(), enabled)
+pub fn rift_extension_args(enabled: bool) -> Vec<String> {
+    rift_extension_args_in(&pi_config::resolve_agent_dir(), enabled)
 }
 
-pub fn purge_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
+pub fn rift_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
     if !enabled {
         return Vec::new();
     }
     if let Err(err) = crate::bundled_prompts::ensure_all(agent_dir) {
         warn!(error = %err, "failed to materialize bundled personas");
     }
-    match ensure_purge(agent_dir) {
+    match ensure_rift(agent_dir) {
         Ok(path) => vec![
             "--extension".to_string(),
             path.to_string_lossy().into_owned(),
@@ -482,31 +494,31 @@ mod tests {
     #[test]
     fn materializes_extension_when_enabled() {
         let agent = TempDir::new("purge-agent");
-        let args = purge_extension_args_in(&agent.0, true);
+        let args = rift_extension_args_in(&agent.0, true);
         assert_eq!(args[0], "--extension");
         let written = fs::read_to_string(&args[1]).unwrap();
-        assert!(written.contains("export default function purge"));
+        assert!(written.contains("export default function rift"));
         assert!(written.contains("registerCommand(COMMAND"));
-        assert_eq!(written, PURGE_SOURCE);
+        assert_eq!(written, RIFT_SOURCE);
 
         fs::write(&args[1], "stale").unwrap();
-        let again = purge_extension_args_in(&agent.0, true);
-        assert_eq!(fs::read_to_string(&again[1]).unwrap(), PURGE_SOURCE);
+        let again = rift_extension_args_in(&agent.0, true);
+        assert_eq!(fs::read_to_string(&again[1]).unwrap(), RIFT_SOURCE);
     }
 
     #[test]
     fn disabled_feature_passes_no_extension() {
         let agent = TempDir::new("purge-off");
-        assert!(purge_extension_args_in(&agent.0, false).is_empty());
-        assert!(!bundled_purge_path(&agent.0).exists());
+        assert!(rift_extension_args_in(&agent.0, false).is_empty());
+        assert!(!bundled_rift_path(&agent.0).exists());
     }
 
     #[test]
     fn version_constant_matches_the_typescript_source() {
-        let header = format!("const VERSION = \"{PURGE_VERSION}\";");
-        assert!(PURGE_SOURCE.contains(&header), "bump both sides");
-        assert!(PURGE_SOURCE.contains(PURGE_COMMAND));
-        assert!(PURGE_SOURCE.contains(PURGE_STATUS_KEY));
+        let header = format!("const VERSION = \"{RIFT_VERSION}\";");
+        assert!(RIFT_SOURCE.contains(&header), "bump both sides");
+        assert!(RIFT_SOURCE.contains(RIFT_COMMAND));
+        assert!(RIFT_SOURCE.contains(RIFT_STATUS_KEY));
     }
 
     #[test]
@@ -695,18 +707,18 @@ mod tests {
             ..pi_config::UiPreferences::default()
         };
         let env = PurgeConfig::from_prefs(&prefs).child_env();
-        assert_eq!(env[0], ("PI_DESKTOP_PURGE".to_string(), "off".to_string()));
+        assert_eq!(env[0], ("PI_DESKTOP_RIFT".to_string(), "off".to_string()));
         assert_eq!(
             env[1],
-            ("PI_DESKTOP_PURGE_SOURCE".to_string(), "embedded".to_string())
+            ("PI_DESKTOP_RIFT_SOURCE".to_string(), "embedded".to_string())
         );
         assert_eq!(
             env[2],
-            ("PI_DESKTOP_PURGE_NORMALIZE".to_string(), "on".to_string())
+            ("PI_DESKTOP_RIFT_NORMALIZE".to_string(), "on".to_string())
         );
         assert_eq!(
             env[3],
-            ("PI_DESKTOP_PURGE_ANCHOR".to_string(), "refusal".to_string())
+            ("PI_DESKTOP_RIFT_ANCHOR".to_string(), "refusal".to_string())
         );
         // No mode env any more: there are only two states, and which one a
         // session gets is decided by whether a row covers its model.
@@ -743,44 +755,64 @@ mod tests {
     }
 
     #[test]
+    fn a_user_installed_pi_purge_keeps_its_own_name() {
+        // The whole point of renaming to `rift`: upstream keeps `/purge`
+        // unrenamed, and we are not tempted to claim it.
+        let agent_dir = Path::new("C:/agent");
+        let ours = bundled_rift_path(agent_dir).to_string_lossy().into_owned();
+        let commands = vec![
+            cmd("purge", "C:/Users/x/.pi/extensions/pi-purge.ts"),
+            cmd("rift", &ours),
+        ];
+        assert_eq!(
+            rift_invocation(&commands, agent_dir).as_deref(),
+            Some("rift")
+        );
+        assert_eq!(rift_invocation(&commands[..1], agent_dir), None);
+    }
+
+    #[test]
     fn invocation_is_plain_when_nothing_else_claims_the_name() {
         let agent_dir = Path::new("C:/agent");
-        let ours = bundled_purge_path(agent_dir).to_string_lossy().into_owned();
-        let commands = vec![cmd("purge", &ours), cmd("skill:foo", "C:/s/SKILL.md")];
+        let ours = bundled_rift_path(agent_dir).to_string_lossy().into_owned();
+        let commands = vec![cmd("rift", &ours), cmd("skill:foo", "C:/s/SKILL.md")];
         assert_eq!(
-            purge_invocation(&commands, agent_dir).as_deref(),
-            Some("purge")
+            rift_invocation(&commands, agent_dir).as_deref(),
+            Some("rift")
         );
-        assert_eq!(purge_invocation(&commands[1..], agent_dir), None);
+        assert_eq!(rift_invocation(&commands[1..], agent_dir), None);
     }
 
     #[test]
     fn invocation_follows_the_suffix_pi_adds_on_a_name_clash() {
-        // A user-installed pi-purge registers `purge` too; pi then renames both
-        // and we must send the one pointing at the file we wrote.
+        // Someone else registered `rift` too; pi renames both and we must send
+        // the one pointing at the file we wrote.
         let agent_dir = Path::new("C:/agent");
-        let ours = bundled_purge_path(agent_dir).to_string_lossy().into_owned();
+        let ours = bundled_rift_path(agent_dir).to_string_lossy().into_owned();
         let commands = vec![
-            cmd("purge:2", "C:/Users/x/.pi/extensions/pi-purge.ts"),
-            cmd("purge:1", &ours),
+            cmd("rift:2", "C:/Users/x/.pi/extensions/other.ts"),
+            cmd("rift:1", &ours),
         ];
         assert_eq!(
-            purge_invocation(&commands, agent_dir).as_deref(),
-            Some("purge:1")
+            rift_invocation(&commands, agent_dir).as_deref(),
+            Some("rift:1")
         );
 
         // No usable path: `--extension` loads first, so `:1` is still ours.
-        let opaque = vec![cmd("purge:2", ""), cmd("purge:1", "")];
+        let opaque = vec![cmd("rift:2", ""), cmd("rift:1", "")];
         assert_eq!(
-            purge_invocation(&opaque, agent_dir).as_deref(),
-            Some("purge:1")
+            rift_invocation(&opaque, agent_dir).as_deref(),
+            Some("rift:1")
         );
     }
 
     #[test]
-    fn invocation_ignores_commands_that_merely_start_with_purge() {
+    fn invocation_ignores_commands_that_merely_start_with_rift() {
         let agent_dir = Path::new("C:/agent");
-        let commands = vec![cmd("purge-report", "C:/x/y.ts"), cmd("purgeful", "C:/x/z.ts")];
-        assert_eq!(purge_invocation(&commands, agent_dir), None);
+        let commands = vec![
+            cmd("rift-report", "C:/x/y.ts"),
+            cmd("riftline", "C:/x/z.ts"),
+        ];
+        assert_eq!(rift_invocation(&commands, agent_dir), None);
     }
 }

@@ -156,10 +156,10 @@ impl PiProcess {
             cmd.env(key, value);
         }
 
-        // A user-installed pi-purge runs alongside the bundled `purge` (pi only
-        // renames them: `purge:1`, `purge:2`). It boots inert and stays inert
-        // unless the user calls it by its own suffix, so pin the env knobs it
-        // reads: a `PI_PURGE*` left in the parent shell must not reach it.
+        // A user-installed pi-purge keeps its own `/purge` next to our `/rift`
+        // (different names, so pi renames neither). It boots inert and stays
+        // inert unless the user calls it, so pin the env knobs it reads: a
+        // `PI_PURGE*` left in the parent shell must not reach it.
         cmd.env("PI_PURGE", "off");
         cmd.env("PI_PURGE_SOURCE", "");
 
