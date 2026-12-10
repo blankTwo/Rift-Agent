@@ -18,3 +18,7 @@ tests/manual/_e2e_events_*.json
 
 # 拆人设脚本的缓存
 __pycache__/
+# one-off patch scripts, never part of the crate
+_patch*.py
+_fixtests*.py
+_e2e_bare*.py
