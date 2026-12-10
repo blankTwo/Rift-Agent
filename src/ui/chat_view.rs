@@ -62,7 +62,6 @@ pub enum ChatAction {
     ToggleAllTools(String),
     CopyCode(String),
     CopyMessage(String),
-    ForkFromMessage(String),
     QuickPrompt(String),
     ScrollToBottom,
 }
@@ -391,14 +390,10 @@ fn render_chat_item<V: 'static>(
 ) -> AnyElement {
     match item {
         ChatItem::User {
-            id,
-            text,
-            timestamp,
+            text, timestamp, ..
         } => {
-            let msg_id_fork = id.clone();
             let text_for_copy = text.clone();
             let on_copy = on_action.clone();
-            let on_fork = on_action.clone();
             let group_name: SharedString = format!("user-msg-{}", m_idx).into();
 
             div()
@@ -483,36 +478,6 @@ fn render_chat_item<V: 'static>(
                                                         .child(Icon::new(IconName::Copy).xsmall())
                                                         .child("复制"),
                                                 ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("user-fork", m_idx))
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(radius_sm())
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(palette.hover_bg)
-                                                        .text_color(palette.text_primary)
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        on_fork(
-                                                            this,
-                                                            ChatAction::ForkFromMessage(
-                                                                msg_id_fork.clone(),
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child("分支"),
                                         ),
                                 )
                                 .when_some(timestamp.as_ref(), |this, ts| {
@@ -576,12 +541,10 @@ fn render_chat_item<V: 'static>(
         } => {
             let msg_id_thinking = id.clone();
             let msg_id_all_tools = id.clone();
-            let msg_id_fork = id.clone();
             let text_for_copy = text.clone();
             let on_toggle_thinking = on_action.clone();
             let on_toggle_all_tools = on_action.clone();
             let on_copy_msg = on_action.clone();
-            let on_fork_msg = on_action.clone();
             let asst_group: SharedString = format!("asst-msg-{}", m_idx).into();
             // Label and action must come from the same predicate: "any expanded"
             // for the label against "any collapsed" for the click meant two of
@@ -818,31 +781,6 @@ fn render_chat_item<V: 'static>(
                                             .child(Icon::new(IconName::Copy).xsmall())
                                             .child("复制"),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .id(("asst-fork", m_idx))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(radius_sm())
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .hover(|s| {
-                                        s.bg(palette.hover_bg).text_color(palette.text_primary)
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_fork_msg(
-                                            this,
-                                            ChatAction::ForkFromMessage(msg_id_fork.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("从此处分支"),
                             ),
                     )
                 })

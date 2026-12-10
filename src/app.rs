@@ -2050,50 +2050,6 @@ impl RiftAgentApp {
                     }
                 }
             }
-            ChatAction::ForkFromMessage(msg_id) => {
-                let rt = self.tokio_rt.clone();
-                let forked_tab = {
-                    let tab = self.active_tab();
-                    if let Some(client) = tab.client.clone() {
-                        let fork_id = msg_id.clone();
-                        rt.spawn(async move {
-                            let _ = client.request(RpcCommand::Fork { entry_id: fork_id }).await;
-                        });
-                    }
-                    let cutoff = tab
-                        .messages
-                        .iter()
-                        .position(|m| match m {
-                            ChatItem::User { id, .. }
-                            | ChatItem::Assistant { id, .. }
-                            | ChatItem::SystemNotice { id, .. } => id == &msg_id,
-                        })
-                        .map(|idx| idx + 1)
-                        .unwrap_or(tab.messages.len());
-
-                    let mut forked = TabSession::new(
-                        tab.cwd.clone(),
-                        format!("{} (分支)", tab.title),
-                        None,
-                        &tab.model_label,
-                        tab.thinking_level,
-                    );
-                    forked.context_usage_label = tab.context_usage_label.clone();
-                    forked.messages = tab.messages[..cutoff].to_vec();
-                    forked.slash_commands = tab.slash_commands.clone();
-                    forked.git_changes = tab.git_changes.clone();
-                    forked.workspace_files = tab.workspace_files.clone();
-                    forked.selected_diff_file = tab.selected_diff_file.clone();
-                    forked
-                };
-                let forked_id = forked_tab.id.clone();
-                self.tabs.push(forked_tab);
-                self.active_tab_id = forked_id.clone();
-                self.connect_tab_rpc(forked_id.clone(), cx);
-                self.refresh_tab_workspace(forked_id, cx);
-                self.show_toast("已从该消息创建分支会话", false, cx);
-                return;
-            }
             ChatAction::QuickPrompt(prompt) => {
                 self.submit_prompt(prompt, PromptDispatch::Prompt, cx);
                 return;
@@ -6183,9 +6139,15 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
                 .cloned()
                 .unwrap_or_default();
 
+            let forkable = node
+                .get("message")
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("user");
             out.push(TreeRow {
                 is_current: leaf_id == Some(entry_id.as_str()),
                 entry_id,
+                forkable,
                 depth,
                 label: kind,
                 detail: preview_text(&detail, 70),

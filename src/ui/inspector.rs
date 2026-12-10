@@ -25,6 +25,10 @@ pub enum InspectorTab {
 pub struct TreeRow {
     pub entry_id: String,
     pub depth: usize,
+    /// pi's `fork` (position "before") only accepts user messages; every other
+    /// entry is rejected by the child. Rows are still listed, they just are not
+    /// clickable, instead of offering an action that always errors.
+    pub forkable: bool,
     pub label: String,
     pub detail: String,
     pub is_leaf: bool,
@@ -281,7 +285,7 @@ fn render_tree_tab<V: 'static>(
                 .child(
                     div()
                         .text_color(palette.text_muted)
-                        .child("点击任意条目从该处分叉"),
+                        .child("点击用户消息条目从该处分叉"),
                 ),
         )
         .child(
@@ -295,6 +299,7 @@ fn render_tree_tab<V: 'static>(
                 .gap_0p5()
                 .children(rows.iter().enumerate().map(|(idx, row)| {
                     let entry_id = row.entry_id.clone();
+                    let forkable = row.forkable;
                     let on_pick = on_action.clone();
                     let indent = 8.0 + row.depth as f32 * 12.0;
                     let accent = if row.is_current {
@@ -314,23 +319,27 @@ fn render_tree_tab<V: 'static>(
                         .pr_2()
                         .py_1p5()
                         .rounded(radius_sm())
-                        .cursor_pointer()
+                        .when(forkable, |this| this.cursor_pointer())
                         .when(row.is_current, |s| s.bg(palette.selected_bg))
-                        .hover(|s| {
-                            if row.is_current {
-                                s.bg(palette.selected_bg)
-                            } else {
-                                s.bg(palette.hover_bg)
-                            }
+                        .when(forkable, |this| {
+                            this.hover(|s| {
+                                if row.is_current {
+                                    s.bg(palette.selected_bg)
+                                } else {
+                                    s.bg(palette.hover_bg)
+                                }
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    on_pick(
+                                        this,
+                                        InspectorAction::ForkFromEntry(entry_id.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_pick(
-                                this,
-                                InspectorAction::ForkFromEntry(entry_id.clone()),
-                                window,
-                                cx,
-                            );
-                        }))
                         .child(
                             div()
                                 .w(px(6.0))
