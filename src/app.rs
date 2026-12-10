@@ -113,6 +113,10 @@ struct TabSession {
     rift_status_busy: bool,
     /// The next extension notify whose machine line answers our status query.
     rift_status_pending: bool,
+    /// A spec the extension refused (missing file, empty body). Remembered so
+    /// the next sync does not re-send it every turn — and so it is retried only
+    /// when the wanted spec actually changes.
+    rift_failed_spec: Option<String>,
     /// Session branch tree, per tab: it used to be one global vector, so the
     /// Tree tab kept rendering the previous tab's entries and clicking one
     /// forked the *current* tab at an entry id it does not own.
@@ -163,6 +167,7 @@ impl TabSession {
             rift_status_text: None,
             rift_status_busy: false,
             rift_status_pending: false,
+            rift_failed_spec: None,
             tree_rows: Vec::new(),
         }
     }
@@ -1580,6 +1585,18 @@ impl RiftAgentApp {
                     // auto-dismissed and sat on screen for the whole session.
                     // Everything else (bad persona path, empty file, …) must
                     // reach the user.
+                    // A refused persona switch answers with a plain error
+                    // notify, not a status line: the child keeps its previous
+                    // source and stays off. Record the spec it refused so the
+                    // next sync retries it only if the wanted spec changed, and
+                    // never mistake "on" for "that persona is now applied".
+                    if is_err && status.is_none() && tab.rift_requested.is_some() {
+                        tab.rift_failed_spec = tab.rift_persona.clone();
+                        tab.rift_requested = None;
+                        tab.rift_state = RiftState::Off;
+                        tab.rift_status_busy = false;
+                        tab.rift_status_pending = false;
+                    }
                     if status.is_none() || is_err {
                         self.show_toast(message, is_err, cx);
                     }
@@ -2817,19 +2834,25 @@ impl RiftAgentApp {
                 if !persona_changed && switched_on {
                     return;
                 }
+                if tab.rift_failed_spec.as_deref() == Some(spec.as_str()) {
+                    // It was refused for this exact spec and nothing changed
+                    // since; re-sending only repeats the same error.
+                    return;
+                }
                 // One command does both: swap the persona and switch on. Two
-                // separate prompts could race each other in the child. A row
-                // set to `none` asks for no identity at all, which is `bare`
-                // (there is nothing to load).
+                // separate prompts could race each other in the child. The spec
+                // is always named: a bare `on` turns on whatever source the
+                // child still holds, which after a refused switch is the
+                // embedded sample — a persona nobody chose. A row set to `none`
+                // asks for no identity at all, which is `bare` (nothing to load).
                 let command = if spec == crate::bundled_ext::BARE_SPEC {
                     RiftSessionCommand::Bare.command(&invocation)
-                } else if persona_changed {
-                    format!("/{invocation} on {spec}")
                 } else {
-                    RiftSessionCommand::On.command(&invocation)
+                    format!("/{invocation} on {spec}")
                 };
                 if let Some(tab) = self.tab_by_id_mut(tab_id) {
                     tab.rift_persona = Some(spec);
+                    tab.rift_failed_spec = None;
                 }
                 self.send_rift_command(tab_id, command, Some(true), true, cx);
             }
