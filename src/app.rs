@@ -76,6 +76,9 @@ struct TabSession {
     slash_commands: Vec<RpcSlashCommand>,
     git_changes: GitChanges,
     workspace_files: Vec<String>,
+    /// True when `workspace_files` hit `WORKSPACE_FILE_LIMIT`; the file list then
+    /// is a subset, and the pane has to say so.
+    workspace_files_truncated: bool,
     selected_diff_file: Option<String>,
     collapsed_diff_files: HashSet<String>,
     collapsed_file_dirs: HashSet<String>,
@@ -134,6 +137,7 @@ impl TabSession {
             slash_commands: Vec::new(),
             git_changes: GitChanges::default(),
             workspace_files: Vec::new(),
+            workspace_files_truncated: false,
             selected_diff_file: None,
             collapsed_diff_files: HashSet::new(),
             collapsed_file_dirs: HashSet::new(),
@@ -742,12 +746,12 @@ impl RiftAgentApp {
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let git_changes = git::inspect_changes(&cwd).await;
-            let files = collect_workspace_files(&cwd, 300);
-            let _ = tx.send((git_changes, files));
+            let (files, truncated) = collect_workspace_files(&cwd, WORKSPACE_FILE_LIMIT);
+            let _ = tx.send((git_changes, files, truncated));
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok((git_changes, files)) = rx.await {
+            if let Ok((git_changes, files, truncated)) = rx.await {
                 let _ = this.update(cx, |app, cx| {
                     if let Some(tab) = app.tab_by_id_mut(&tab_id) {
                         // Diff collapse state is a set of paths: a file that was
@@ -759,6 +763,7 @@ impl RiftAgentApp {
                             .retain(|path| live.contains(path.as_str()));
                         tab.git_changes = git_changes;
                         tab.workspace_files = files;
+                        tab.workspace_files_truncated = truncated;
                         cx.notify();
                     }
                 });
@@ -4581,6 +4586,7 @@ impl Render for RiftAgentApp {
         let collapsed_diff_files = &active_tab.collapsed_diff_files;
         let collapsed_file_dirs = &active_tab.collapsed_file_dirs;
         let workspace_files = active_tab.workspace_files.as_slice();
+        let workspace_files_truncated = active_tab.workspace_files_truncated;
         let active_dialog = active_tab.active_extension_dialog.as_ref();
         let is_dark = is_dark_mode(cx);
         let palette_query = self.command_palette_input.read(cx).value().to_string();
@@ -4925,6 +4931,7 @@ impl Render for RiftAgentApp {
                                 selected_diff_file,
                                 collapsed_diff_files,
                                 workspace_files,
+                                workspace_files_truncated,
                                 files_search_input: &self.files_search_input,
                                 files_search_query: &files_search_query,
                                 collapsed_file_dirs,
@@ -5790,7 +5797,11 @@ fn format_relative_ms(modified_ms: u64) -> String {
     }
 }
 
-fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
+/// How many workspace paths the inspector indexes. Hitting it is reported, not
+/// hidden: an `@` mention of a file outside the cap would silently not exist.
+const WORKSPACE_FILE_LIMIT: usize = 300;
+
+fn collect_workspace_files(root: &Path, limit: usize) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -5815,14 +5826,14 @@ fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
                 if out.len() >= limit {
                     out.sort();
-                    return out;
+                    return (out, true);
                 }
             }
         }
     }
 
     out.sort();
-    out
+    (out, false)
 }
 
 fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {

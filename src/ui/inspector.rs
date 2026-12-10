@@ -55,6 +55,9 @@ pub struct InspectorViewProps<'a> {
     pub selected_diff_file: Option<&'a str>,
     pub collapsed_diff_files: &'a HashSet<String>,
     pub workspace_files: &'a [String],
+    /// The list was cut at the indexer's cap; say so instead of implying these
+    /// are all the files in the workspace.
+    pub workspace_files_truncated: bool,
     pub files_search_input: &'a Entity<InputState>,
     pub files_search_query: &'a str,
     pub collapsed_file_dirs: &'a HashSet<String>,
@@ -179,6 +182,7 @@ pub fn render_inspector<V: 'static>(
             .into_any_element(),
             InspectorTab::Files => render_files_tab(
                 props.workspace_files,
+                props.workspace_files_truncated,
                 props.files_search_input,
                 props.files_search_query,
                 props.collapsed_file_dirs,
@@ -862,6 +866,7 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
 
 fn render_files_tab<V: 'static>(
     files: &[String],
+    truncated: bool,
     search_input: &Entity<InputState>,
     search_query: &str,
     collapsed_dirs: &HashSet<String>,
@@ -924,6 +929,11 @@ fn render_files_tab<V: 'static>(
                             .text_color(palette.text_muted)
                             .child(format!("找到 {} 个匹配文件", match_count)),
                     )
+                })
+                .when(truncated && !is_searching, |this| {
+                    this.child(div().px_1().text_xs().text_color(palette.text_muted).child(
+                        format!("只索引了前 {} 个文件，搜索也只在这些文件里找", files.len()),
+                    ))
                 }),
         )
         // Collapsible directory sections
@@ -948,13 +958,17 @@ fn render_files_tab<V: 'static>(
                 .when(
                     !files.is_empty() && is_searching && match_count == 0,
                     |this| {
-                        this.child(
-                            div()
-                                .p_3()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(format!("没有匹配的文件 \"{}\"", query_trimmed)),
-                        )
+                        this.child(div().p_3().text_xs().text_color(palette.text_muted).child(
+                            if truncated {
+                                format!(
+                                    "已索引的文件里没有匹配项 \"{}\"（索引只覆盖前 {} 个文件）",
+                                    query_trimmed,
+                                    files.len()
+                                )
+                            } else {
+                                format!("没有匹配的文件 \"{}\"", query_trimmed)
+                            },
+                        ))
                     },
                 )
                 .children(
