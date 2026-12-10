@@ -2124,6 +2124,7 @@ impl RiftAgentApp {
             SidebarAction::OpenSettings => {
                 self.command_palette_open = false;
                 self.reload_pi_config(window, cx);
+                self.hydrate_settings_inputs(window, cx);
                 self.settings_modal_open = true;
                 cx.notify();
             }
@@ -3023,6 +3024,7 @@ impl RiftAgentApp {
             }
             CommandPaletteAction::OpenSettings => {
                 self.reload_pi_config(window, cx);
+                self.hydrate_settings_inputs(window, cx);
                 self.settings_modal_open = true;
             }
             CommandPaletteAction::OpenSettingsTab(tab) => {
@@ -3036,6 +3038,7 @@ impl RiftAgentApp {
                     CommandSettingsTab::RuntimeProxy => SettingsTab::RuntimeProxy,
                 };
                 self.reload_pi_config(window, cx);
+                self.hydrate_settings_inputs(window, cx);
                 self.settings_modal_open = true;
             }
             CommandPaletteAction::OpenWorkspace(cwd) => {
@@ -3379,6 +3382,15 @@ impl RiftAgentApp {
             }
         }
         cx.notify();
+    }
+
+    /// Prefill the fields that hold a value the config already has. The custom
+    /// persona path is saved but was never put back into its input, so the page
+    /// always looked unset and any edit meant retyping the whole path.
+    fn hydrate_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.rift.custom_source.clone();
+        self.rift_source_input
+            .update(cx, |state, cx| state.set_value(source, window, cx));
     }
 
     fn handle_settings_modal_action(

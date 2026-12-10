@@ -3948,6 +3948,24 @@ fn render_rift_tab<V: 'static>(
                                 })),
                         ),
                 )
+                .child({
+                    // The input starts empty, so without this the page never
+                    // showed which file is actually saved: the box looked
+                    // "unset" even when a path was in use.
+                    let saved = props.rift_custom_source.trim();
+                    div()
+                        .text_xs()
+                        .text_color(if saved.is_empty() {
+                            palette.warning
+                        } else {
+                            palette.text_secondary
+                        })
+                        .child(if saved.is_empty() {
+                            "当前没填：选「自定义文件」的模型会一直因为没有路径而关着".to_string()
+                        } else {
+                            format!("当前保存：{saved}")
+                        })
+                })
                 .child(
                     div()
                         .text_xs()
