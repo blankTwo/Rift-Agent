@@ -233,6 +233,13 @@ pub struct RiftAgentApp {
     custom_context_window_input: Entity<InputState>,
     custom_protocol: ProviderProtocol,
     custom_reasoning: bool,
+    /// What the form was prefilled with when editing started. A provider-level
+    /// field is only "the user's choice" if it differs from these; otherwise
+    /// rewriting every model from it would erase per-model values nobody
+    /// touched (names, windows, and thinking support all live per model in
+    /// `models.json`).
+    custom_prefill_ctx: Option<String>,
+    custom_prefill_reasoning: Option<bool>,
     custom_test_status: Option<(String, bool)>,
     /// Models discovered from the provider's `/models` endpoint.
     custom_discovered_models: Vec<DiscoveredModel>,
@@ -498,6 +505,8 @@ impl RiftAgentApp {
             custom_context_window_input,
             custom_protocol: ProviderProtocol::OpenAiCompletions,
             custom_reasoning: true,
+            custom_prefill_ctx: None,
+            custom_prefill_reasoning: None,
             custom_test_status: None,
             custom_discovered_models: Vec::new(),
             custom_models_fetching: false,
@@ -3469,6 +3478,8 @@ impl RiftAgentApp {
                     self.custom_editing_id = Some(p.id);
                     self.custom_protocol = p.protocol;
                     self.custom_reasoning = p.reasoning;
+                    self.custom_prefill_ctx = Some(p.context_window.clone());
+                    self.custom_prefill_reasoning = Some(p.reasoning);
                     self.custom_test_status = None;
                     self.custom_discovered_models.clear();
                     self.custom_models_error = None;
@@ -3490,6 +3501,8 @@ impl RiftAgentApp {
                         self.custom_providers = load_custom_provider_items();
                         if self.custom_editing_id.as_deref() == Some(name.as_str()) {
                             self.custom_editing_id = None;
+                            self.custom_prefill_ctx = None;
+                            self.custom_prefill_reasoning = None;
                             self.custom_test_status = None;
                             self.custom_discovered_models.clear();
                             self.custom_models_error = None;
@@ -3734,16 +3747,72 @@ impl RiftAgentApp {
                     return;
                 }
 
-                let ctx_num = context_window_str.parse::<u64>().ok().or(Some(128000));
+                // An unparsable window used to fall back to 128000 and be
+                // written over every model. Refuse it instead.
+                let ctx_num = if context_window_str.is_empty() {
+                    None
+                } else {
+                    match context_window_str.parse::<u64>() {
+                        Ok(n) if n > 0 => Some(n),
+                        _ => {
+                            self.custom_test_status = Some((
+                                format!("上下文窗口必须是正整数（现在是「{context_window_str}」）"),
+                                false,
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                };
+                let prev_edit = self.custom_editing_id.clone();
+                // Per-model values the form does not edit survive a save; the
+                // provider-level window/thinking fields only override them when
+                // the user actually changed those fields.
+                let existing_models: HashMap<String, CustomModelConfig> = prev_edit
+                    .as_deref()
+                    .and_then(|id| {
+                        pi_config::load_custom_providers()
+                            .ok()?
+                            .into_iter()
+                            .find(|p| p.name == id)
+                    })
+                    .map(|p| {
+                        p.models
+                            .into_iter()
+                            .map(|m| (m.id.clone(), m))
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .unwrap_or_default();
+                let ctx_changed =
+                    self.custom_prefill_ctx.as_deref() != Some(context_window_str.as_str());
+                let reasoning_changed =
+                    self.custom_prefill_reasoning != Some(self.custom_reasoning);
+
                 let models: Vec<CustomModelConfig> = model_ids
                     .split(',')
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
-                    .map(|mid| CustomModelConfig {
-                        id: mid.to_string(),
-                        name: Some(mid.to_string()),
-                        reasoning: self.custom_reasoning,
-                        context_window: ctx_num,
+                    .map(|mid| match existing_models.get(mid) {
+                        Some(prev) => CustomModelConfig {
+                            id: mid.to_string(),
+                            name: prev.name.clone(),
+                            reasoning: if reasoning_changed {
+                                self.custom_reasoning
+                            } else {
+                                prev.reasoning
+                            },
+                            context_window: if ctx_changed {
+                                ctx_num
+                            } else {
+                                prev.context_window
+                            },
+                        },
+                        None => CustomModelConfig {
+                            id: mid.to_string(),
+                            name: None,
+                            reasoning: self.custom_reasoning,
+                            context_window: ctx_num,
+                        },
                     })
                     .collect();
 
@@ -3754,7 +3823,6 @@ impl RiftAgentApp {
                     return;
                 }
 
-                let prev_edit = self.custom_editing_id.clone();
                 let cfg = CustomProviderConfig {
                     name: name.clone(),
                     base_url: Some(base_url),
@@ -3776,6 +3844,8 @@ impl RiftAgentApp {
                             }
                         }
                         self.custom_editing_id = None;
+                        self.custom_prefill_ctx = None;
+                        self.custom_prefill_reasoning = None;
                         self.custom_providers = load_custom_provider_items();
                         self.custom_discovered_models.clear();
                         self.custom_models_error = None;
@@ -3798,6 +3868,8 @@ impl RiftAgentApp {
             }
             SettingsModalAction::ResetCustomProviderForm => {
                 self.custom_editing_id = None;
+                self.custom_prefill_ctx = None;
+                self.custom_prefill_reasoning = None;
                 self.custom_test_status = None;
                 self.custom_discovered_models.clear();
                 self.custom_models_error = None;
