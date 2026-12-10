@@ -715,7 +715,7 @@ impl RiftAgentApp {
         let rt = self.tokio_rt.clone();
         if let Some(tab) = self.tab_by_id_mut(&tab_id) {
             tab.reconnect_attempt = 0;
-            tab.stream_tool_slots.clear();
+            end_stream(tab);
             if let Some(client) = tab.client.take() {
                 rt.spawn(async move {
                     let _ = client.shutdown().await;
@@ -977,11 +977,16 @@ impl RiftAgentApp {
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let _ = tx.send(
+                // No deadline: the response carries the output, and a long
+                // `!npm test` must not be badged as failed while it runs.
                 client
-                    .request_typed::<BashResult>(RpcCommand::Bash {
-                        command,
-                        exclude_from_context: Some(false),
-                    })
+                    .request_typed_with_timeout::<BashResult>(
+                        RpcCommand::Bash {
+                            command,
+                            exclude_from_context: Some(false),
+                        },
+                        None,
+                    )
                     .await,
             );
         });
@@ -1169,7 +1174,7 @@ impl RiftAgentApp {
                             tab.client = Some(client);
                             tab.slash_commands = commands;
                             tab.reconnect_attempt = 0;
-                            tab.stream_tool_slots.clear();
+                            end_stream(tab);
                             // New process: session_start has already reset the
                             // extension to its boot state (env, or off).
                             tab.rift_state = RiftState::Off;
@@ -1253,12 +1258,8 @@ impl RiftAgentApp {
 
         match notif {
             RpcNotification::Disconnected => {
-                tab.is_streaming = false;
+                end_stream(tab);
                 tab.client = None;
-                tab.stream_tool_slots.clear();
-                if let Some(ChatItem::Assistant { is_streaming, .. }) = tab.messages.last_mut() {
-                    *is_streaming = false;
-                }
                 tab.messages.push(ChatItem::SystemNotice {
                     id: Uuid::new_v4().to_string(),
                     text: "pi RPC 子进程已断开，正在尝试自动重连…".to_string(),
@@ -1342,8 +1343,10 @@ impl RiftAgentApp {
             },
             RpcNotification::Event(event) => match event {
                 AgentEvent::AgentStart { .. } => {
+                    close_live_assistant(tab);
                     tab.is_streaming = true;
                     tab.stream_tool_slots.clear();
+                    tab.thinking_started_at = None;
                     let msg_id = Uuid::new_v4().to_string();
                     tab.streaming_msg_id = Some(msg_id.clone());
                     tab.messages.push(ChatItem::Assistant {
@@ -1359,6 +1362,10 @@ impl RiftAgentApp {
                     ..
                 } => {
                     if let AssistantMessageEvent::Error { reason, .. } = assistant_message_event {
+                        // The notice lands after the bubble, so stopping the
+                        // spinner has to happen on the bubble itself first —
+                        // otherwise it spins forever with no message actions.
+                        end_stream(tab);
                         tab.messages.push(ChatItem::SystemNotice {
                             id: Uuid::new_v4().to_string(),
                             text: format!("Model error: {}", reason),
@@ -1368,12 +1375,13 @@ impl RiftAgentApp {
                     }
 
                     ensure_streaming_assistant(tab);
+                    let live_id = tab.streaming_msg_id.clone();
                     let Some(ChatItem::Assistant {
                         thinking,
                         tool_calls,
                         text,
                         ..
-                    }) = tab.messages.last_mut()
+                    }) = live_assistant_in(&mut tab.messages, live_id.as_deref())
                     else {
                         return;
                     };
@@ -1558,7 +1566,7 @@ impl RiftAgentApp {
                     ..
                 } => {
                     ensure_streaming_assistant(tab);
-                    if let Some(ChatItem::Assistant { tool_calls, .. }) = tab.messages.last_mut() {
+                    if let Some(tool_calls) = live_tools_mut(tab) {
                         let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
                         let args_summary = summarize_args(&args);
                         if let Some(existing) =
@@ -1599,10 +1607,8 @@ impl RiftAgentApp {
                     partial_result,
                     ..
                 } => {
-                    if let Some(ChatItem::Assistant { tool_calls, .. }) = tab.messages.last_mut() {
-                        if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_call_id) {
-                            tc.output = format_tool_result(&partial_result);
-                        }
+                    if let Some(tc) = tool_call_mut(tab, &tool_call_id) {
+                        tc.output = format_tool_result(&partial_result);
                     }
                 }
                 AgentEvent::ToolExecutionEnd {
@@ -1612,29 +1618,21 @@ impl RiftAgentApp {
                     duration_ms,
                     ..
                 } => {
-                    if let Some(ChatItem::Assistant { tool_calls, .. }) = tab.messages.last_mut() {
-                        if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_call_id) {
-                            tc.status = if is_error {
-                                ToolStatus::Error
-                            } else {
-                                ToolStatus::Done
-                            };
-                            tc.duration_ms = duration_ms;
-                            let formatted = format_tool_result(&result);
-                            if !formatted.is_empty() {
-                                tc.output = formatted;
-                            }
+                    if let Some(tc) = tool_call_mut(tab, &tool_call_id) {
+                        tc.status = if is_error {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Done
+                        };
+                        tc.duration_ms = duration_ms;
+                        let formatted = format_tool_result(&result);
+                        if !formatted.is_empty() {
+                            tc.output = formatted;
                         }
                     }
                 }
                 AgentEvent::AgentEnd { .. } | AgentEvent::AgentSettled { .. } => {
-                    tab.is_streaming = false;
-                    tab.streaming_msg_id = None;
-                    tab.stream_tool_slots.clear();
-                    if let Some(ChatItem::Assistant { is_streaming, .. }) = tab.messages.last_mut()
-                    {
-                        *is_streaming = false;
-                    }
+                    end_stream(tab);
                     let id = tab.id.clone();
                     self.refresh_tab_workspace(id.clone(), cx);
                     self.refresh_sessions(cx);
@@ -1645,7 +1643,10 @@ impl RiftAgentApp {
                     tab.is_streaming = true;
                 }
                 AgentEvent::CompactionEnd { .. } => {
-                    tab.is_streaming = false;
+                    // Same reset as every other terminal arm: a compaction that
+                    // lands inside a thinking block would otherwise leave the
+                    // timer running into the next turn's 已思考 Ns.
+                    end_stream(tab);
                     let id = tab.id.clone();
                     self.refresh_tab_stats(id.clone(), cx);
                     self.reload_tab_messages(id, cx);
@@ -2209,7 +2210,13 @@ impl RiftAgentApp {
         }
 
         let rt = self.tokio_rt.clone();
+        let tab_id = self.active_tab_id.clone();
         let tab = self.active_tab_mut();
+        // 转向/排队 arrive mid-turn: close the live bubble, or the reply that
+        // follows lands in the bubble *above* the message just added.
+        if mode != PromptDispatch::Prompt && tab.is_streaming {
+            close_live_assistant(tab);
+        }
         tab.messages.push(ChatItem::User {
             id: Uuid::new_v4().to_string(),
             text: trimmed.clone(),
@@ -2217,16 +2224,35 @@ impl RiftAgentApp {
         });
 
         if let Some(client) = tab.client.clone() {
+            // The dispatch result was fire-and-forget: pi answers a rejected
+            // prompt with a real error ("Agent is already processing…"), the
+            // optimistic bubble stayed in the transcript and the user got no
+            // reply and no reason.
+            let (tx, rx) = tokio::sync::oneshot::channel();
             rt.spawn(async move {
                 let res = match mode {
                     PromptDispatch::Prompt => client.prompt(trimmed, None, None).await.map(|_| ()),
                     PromptDispatch::Steer => client.steer(trimmed, None).await.map(|_| ()),
                     PromptDispatch::FollowUp => client.follow_up(trimmed, None).await.map(|_| ()),
                 };
-                if let Err(e) = res {
-                    warn!(error = %e, "failed to dispatch prompt");
-                }
+                let _ = tx.send(res);
             });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(err)) = rx.await {
+                    let _ = this.update(cx, |app, cx| {
+                        let text = format!("这条消息没能送出：{err}");
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                            tab.messages.push(ChatItem::SystemNotice {
+                                id: Uuid::new_v4().to_string(),
+                                text: text.clone(),
+                                is_error: true,
+                            });
+                        }
+                        app.show_toast(text, true, cx);
+                    });
+                }
+            })
+            .detach();
         } else {
             tab.messages.push(ChatItem::SystemNotice {
                 id: Uuid::new_v4().to_string(),
@@ -2780,9 +2806,10 @@ impl RiftAgentApp {
         rt.spawn(async move {
             let _ = tx.send(
                 client
-                    .request_typed::<crate::rpc::ExportHtmlData>(RpcCommand::ExportHtml {
-                        output_path: None,
-                    })
+                    .request_typed_with_timeout::<crate::rpc::ExportHtmlData>(
+                        RpcCommand::ExportHtml { output_path: None },
+                        None,
+                    )
                     .await,
             );
         });
@@ -5200,19 +5227,101 @@ fn next_thinking_level(level: ThinkingLevel) -> ThinkingLevel {
     }
 }
 
-fn ensure_streaming_assistant(tab: &mut TabSession) {
-    let needs_new = !matches!(tab.messages.last(), Some(ChatItem::Assistant { .. }));
-    if needs_new {
-        let msg_id = Uuid::new_v4().to_string();
-        tab.streaming_msg_id = Some(msg_id.clone());
-        tab.messages.push(ChatItem::Assistant {
-            id: msg_id,
-            thinking: None,
-            tool_calls: Vec::new(),
-            text: String::new(),
-            is_streaming: true,
+/// The assistant bubble the stream is writing into.
+///
+/// Found by id, not by `messages.last_mut()`: a 转向/排队 appends a user item
+/// mid-turn and a model error appends a notice, so "the last item" stops being
+/// the streaming bubble while the turn is still running. Every `last_mut()`
+/// that assumed otherwise silently dropped its event.
+fn live_assistant_mut(tab: &mut TabSession) -> Option<&mut ChatItem> {
+    let live = tab.streaming_msg_id.clone();
+    live_assistant_in(&mut tab.messages, live.as_deref())
+}
+
+/// Same lookup, but borrowing only the transcript.
+///
+/// Streaming handlers touch other fields of the tab (`thinking_started_at`,
+/// `stream_tool_slots`) while holding the bubble, so they must not take the
+/// whole `TabSession` — Rust would refuse the second borrow.
+fn live_assistant_in<'a>(
+    messages: &'a mut Vec<ChatItem>,
+    live: Option<&str>,
+) -> Option<&'a mut ChatItem> {
+    let index = live
+        .and_then(|live| {
+            messages
+                .iter()
+                .position(|item| matches!(item, ChatItem::Assistant { id, .. } if id == live))
+        })
+        // No usable id (a reload replaced the transcript): newest bubble wins.
+        .or_else(|| {
+            messages
+                .iter()
+                .rposition(|item| matches!(item, ChatItem::Assistant { .. }))
         });
+    messages.get_mut(index?)
+}
+
+fn live_tools_mut(tab: &mut TabSession) -> Option<&mut Vec<ToolCallItem>> {
+    match live_assistant_mut(tab)? {
+        ChatItem::Assistant { tool_calls, .. } => Some(tool_calls),
+        _ => None,
     }
+}
+
+/// A tool card, wherever it is.
+///
+/// A steered turn spans two assistant bubbles: tools started before the steer
+/// live in the earlier one, so a card must be looked up by id, not by position.
+fn tool_call_mut<'a>(tab: &'a mut TabSession, tool_call_id: &str) -> Option<&'a mut ToolCallItem> {
+    tab.messages.iter_mut().rev().find_map(|item| match item {
+        ChatItem::Assistant { tool_calls, .. } => {
+            tool_calls.iter_mut().find(|tc| tc.id == tool_call_id)
+        }
+        _ => None,
+    })
+}
+
+/// Stop the live bubble claiming to stream, and release the id.
+fn close_live_assistant(tab: &mut TabSession) {
+    if let Some(ChatItem::Assistant { is_streaming, .. }) = live_assistant_mut(tab) {
+        *is_streaming = false;
+    }
+    tab.streaming_msg_id = None;
+}
+
+/// A turn reached a terminal event: spinner off, timers off, nothing dangling.
+fn end_stream(tab: &mut TabSession) {
+    close_live_assistant(tab);
+    tab.is_streaming = false;
+    tab.stream_tool_slots.clear();
+    tab.thinking_started_at = None;
+}
+
+fn ensure_streaming_assistant(tab: &mut TabSession) {
+    // A live bubble is still there: reuse it. Creating a second one would
+    // abandon the first mid-stream, leaving a permanent spinner.
+    let has_live = tab.streaming_msg_id.as_deref().is_some_and(|live| {
+        tab.messages
+            .iter()
+            .any(|item| matches!(item, ChatItem::Assistant { id, .. } if id == live))
+    });
+    if has_live {
+        return;
+    }
+    // The newest bubble may still be flagged as streaming (a steer, an error
+    // notice): close it before opening the next one so the transcript stays in
+    // order and no old spinner is left behind.
+    close_live_assistant(tab);
+    let msg_id = Uuid::new_v4().to_string();
+    tab.streaming_msg_id = Some(msg_id.clone());
+    tab.messages.push(ChatItem::Assistant {
+        id: msg_id,
+        thinking: None,
+        tool_calls: Vec::new(),
+        text: String::new(),
+        is_streaming: true,
+    });
 }
 
 fn summarize_args(args: &serde_json::Value) -> String {
@@ -5241,13 +5350,25 @@ fn format_tool_result(val: &serde_json::Value) -> String {
     if let Some(s) = val.as_str() {
         return s.to_string();
     }
-    if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
+    // A tool result is either `{content: [...]}` (live event) or the content
+    // array itself (`get_messages`). Both mean the same thing.
+    let parts = match val.as_array() {
+        Some(arr) => Some(arr.as_slice()),
+        None => val
+            .get("content")
+            .and_then(|c| c.as_array())
+            .map(|a| a.as_slice()),
+    };
+    if let Some(arr) = parts {
         let texts: Vec<&str> = arr
             .iter()
             .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
             .collect();
         if !texts.is_empty() {
             return texts.join("\n");
+        }
+        if arr.is_empty() {
+            return String::new();
         }
     }
     serde_json::to_string_pretty(val).unwrap_or_default()
@@ -5449,9 +5570,37 @@ fn clamp_inspector_width(width: f32) -> f32 {
 }
 
 /// Flatten an RPC `get_messages` payload into renderable chat items.
+/// Project pi's `get_messages` into chat items.
+///
+/// Only `text` parts used to be kept, so every reload deleted the tool cards
+/// and thinking blocks — and `/compact` reloads the transcript, i.e. the
+/// history disappeared at the moment it is most wanted. Tool results arrive as
+/// separate `toolResult` messages, so they are collected first and folded back
+/// into the card of the call they answered.
 fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem> {
-    let mut items = Vec::new();
+    let mut results: HashMap<String, (String, bool)> = HashMap::new();
+    for msg in messages {
+        if msg.get("role").and_then(|v| v.as_str()) != Some("toolResult") {
+            continue;
+        }
+        let Some(tool_call_id) = msg.get("toolCallId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let content = msg
+            .get("content")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let is_error = msg
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        results.insert(
+            tool_call_id.to_string(),
+            (format_tool_result(&content), is_error),
+        );
+    }
 
+    let mut items = Vec::new();
     for (idx, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let id = msg
@@ -5460,34 +5609,96 @@ fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem>
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("msg-{idx}"));
 
+        let parts: Vec<&serde_json::Value> = match msg.get("content") {
+            Some(serde_json::Value::Array(parts)) => parts.iter().collect(),
+            _ => Vec::new(),
+        };
         let text = match msg.get("content") {
             Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Array(arr)) => arr
+            _ => parts
                 .iter()
                 .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("text"))
                 .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            _ => String::new(),
         };
 
-        if text.trim().is_empty() {
-            continue;
-        }
-
         match role {
-            "user" => items.push(ChatItem::User {
-                id,
-                text,
-                timestamp: None,
-            }),
-            "assistant" => items.push(ChatItem::Assistant {
-                id,
-                thinking: None,
-                tool_calls: Vec::new(),
-                text,
-                is_streaming: false,
-            }),
+            "user" => {
+                if !text.trim().is_empty() {
+                    items.push(ChatItem::User {
+                        id,
+                        text,
+                        timestamp: None,
+                    });
+                }
+            }
+            "assistant" => {
+                let thinking = parts
+                    .iter()
+                    .find(|part| {
+                        matches!(
+                            part.get("type").and_then(|t| t.as_str()),
+                            Some("thinking") | Some("reasoning")
+                        )
+                    })
+                    .map(|part| ThinkingBlock {
+                        text: part
+                            .get("thinking")
+                            .or_else(|| part.get("text"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        duration_secs: None,
+                        is_streaming: false,
+                        expanded: false,
+                    })
+                    .filter(|block| !block.text.trim().is_empty());
+
+                let tool_calls: Vec<ToolCallItem> = parts
+                    .iter()
+                    .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("toolCall"))
+                    .map(|part| {
+                        let tool_id = part
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let args = part.get("arguments").cloned().unwrap_or_default();
+                        let result = results.get(&tool_id);
+                        ToolCallItem {
+                            id: tool_id,
+                            name: part
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool")
+                                .to_string(),
+                            args_summary: summarize_args(&args),
+                            args_pretty: serde_json::to_string_pretty(&args).unwrap_or_default(),
+                            output: result.map(|(out, _)| out.clone()).unwrap_or_default(),
+                            duration_ms: None,
+                            // No recorded result: the call happened, nothing came
+                            // back to show. `Running` would be a lie forever.
+                            status: match result.map(|(_, is_error)| *is_error) {
+                                Some(true) => ToolStatus::Error,
+                                _ => ToolStatus::Done,
+                            },
+                            expanded: false,
+                        }
+                    })
+                    .collect();
+
+                if text.trim().is_empty() && thinking.is_none() && tool_calls.is_empty() {
+                    continue;
+                }
+                items.push(ChatItem::Assistant {
+                    id,
+                    thinking,
+                    tool_calls,
+                    text,
+                    is_streaming: false,
+                });
+            }
             _ => {}
         }
     }
@@ -5577,7 +5788,82 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rift_status;
+    use super::{chat_items_from_rpc_messages, parse_rift_status};
+    use crate::ui::chat_view::{ChatItem, ToolStatus};
+
+    #[test]
+    fn reloading_the_transcript_keeps_tool_cards_and_thinking() {
+        // The shape pi's `get_messages` returns: content parts for the call, a
+        // separate toolResult message for the answer.
+        let raw = serde_json::json!([
+            { "role": "user", "content": [{ "type": "text", "text": "看看这个文件" }] },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "先读文件" },
+                    { "type": "text", "text": "我读一下。" },
+                    { "type": "toolCall", "id": "call-1", "name": "read", "arguments": { "path": "a.txt" } }
+                ]
+            },
+            {
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "isError": false,
+                "content": [{ "type": "text", "text": "文件内容" }]
+            }
+        ]);
+        let items = chat_items_from_rpc_messages(raw.as_array().expect("array of messages"));
+
+        // One user item and one assistant item — the toolResult is folded into
+        // the card, not rendered as a message of its own.
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], ChatItem::User { text, .. } if text == "看看这个文件"));
+
+        let ChatItem::Assistant {
+            thinking,
+            tool_calls,
+            text,
+            is_streaming,
+            ..
+        } = &items[1]
+        else {
+            panic!("second item must be the assistant turn");
+        };
+        assert_eq!(text, "我读一下。");
+        assert!(!is_streaming);
+        assert_eq!(
+            thinking.as_ref().map(|t| t.text.as_str()),
+            Some("先读文件"),
+            "思考块在重载后必须还在"
+        );
+        assert_eq!(tool_calls.len(), 1, "工具卡片在重载后必须还在");
+        let card = &tool_calls[0];
+        assert_eq!(card.id, "call-1");
+        assert_eq!(card.name, "read");
+        assert_eq!(card.args_summary, "a.txt");
+        assert_eq!(card.output, "文件内容");
+        assert_eq!(card.status, ToolStatus::Done);
+    }
+
+    #[test]
+    fn a_tool_call_without_a_recorded_result_is_not_left_running() {
+        // Truncated history: the call is there, its result was dropped.
+        let raw = serde_json::json!([
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "toolCall", "id": "call-9", "name": "bash", "arguments": { "command": "make" } }
+                ]
+            }
+        ]);
+        let items = chat_items_from_rpc_messages(raw.as_array().unwrap());
+        let ChatItem::Assistant { tool_calls, .. } = &items[0] else {
+            panic!("tool-only assistant turns must survive the projection");
+        };
+        assert_eq!(tool_calls[0].status, ToolStatus::Done);
+        assert_eq!(tool_calls[0].args_summary, "make");
+        assert!(tool_calls[0].output.is_empty());
+    }
 
     #[test]
     fn rift_status_parses_the_machine_line_and_keeps_human_lines() {

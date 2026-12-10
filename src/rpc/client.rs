@@ -211,6 +211,22 @@ impl RpcClient {
 
     /// Send an [`RpcCommand`] with a generated correlation `id` and await its [`RpcResponse`].
     pub async fn request(&self, command: RpcCommand) -> Result<RpcResponse, RpcClientError> {
+        self.request_with_timeout(command, Some(self.config.request_timeout))
+            .await
+    }
+
+    /// Same, with an explicit deadline.
+    ///
+    /// `None` waits as long as the command takes. `bash`, `compact` and
+    /// `export_html` block inside pi for the duration of real work and the
+    /// response is the only place their output arrives, so the 30s default
+    /// reported failure for a command that then kept running (and threw the
+    /// output away).
+    pub async fn request_with_timeout(
+        &self,
+        command: RpcCommand,
+        timeout: Option<Duration>,
+    ) -> Result<RpcResponse, RpcClientError> {
         let id = Uuid::new_v4().to_string();
         let envelope = RpcCommandEnvelope {
             id: Some(id.clone()),
@@ -230,16 +246,22 @@ impl RpcClient {
             return Err(RpcClientError::Disconnected);
         }
 
-        let resp = match tokio::time::timeout(self.config.request_timeout, rx).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(_)) => {
-                return Err(RpcClientError::Disconnected);
-            }
-            Err(_) => {
-                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                map.remove(&id);
-                return Err(RpcClientError::Timeout(self.config.request_timeout));
-            }
+        let resp = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(_)) => {
+                    return Err(RpcClientError::Disconnected);
+                }
+                Err(_) => {
+                    let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&id);
+                    return Err(RpcClientError::Timeout(limit));
+                }
+            },
+            None => match rx.await {
+                Ok(resp) => resp,
+                Err(_) => return Err(RpcClientError::Disconnected),
+            },
         };
 
         if !resp.success {
@@ -259,7 +281,17 @@ impl RpcClient {
         &self,
         command: RpcCommand,
     ) -> Result<T, RpcClientError> {
-        let resp = self.request(command).await?;
+        self.request_typed_with_timeout(command, Some(self.config.request_timeout))
+            .await
+    }
+
+    /// Same, with an explicit deadline (`None` = no deadline).
+    pub async fn request_typed_with_timeout<T: DeserializeOwned>(
+        &self,
+        command: RpcCommand,
+        timeout: Option<Duration>,
+    ) -> Result<T, RpcClientError> {
+        let resp = self.request_with_timeout(command, timeout).await?;
         Ok(resp.parse_data::<T>()?)
     }
 
@@ -417,9 +449,13 @@ impl RpcClient {
         &self,
         custom_instructions: Option<String>,
     ) -> Result<CompactionResult, RpcClientError> {
-        self.request_typed(RpcCommand::Compact {
-            custom_instructions,
-        })
+        // Compaction summarises the whole context: seconds to minutes.
+        self.request_typed_with_timeout(
+            RpcCommand::Compact {
+                custom_instructions,
+            },
+            None,
+        )
         .await
     }
 
