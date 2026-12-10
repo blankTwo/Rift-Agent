@@ -338,6 +338,12 @@ pub struct RiftConfig {
     pub custom_source: String,
     /// Which models the persona applies to.
     pub scope: RiftScope,
+    /// The `riftScope` text exactly as it was on disk, and the value this build
+    /// made of it. Both are needed to write back what we read when the user
+    /// never touched the switch: an unknown value (a newer build's, or a
+    /// hand-edit) would otherwise be coerced to `all` on the first save.
+    pub raw_scope: String,
+    pub scope_at_load: RiftScope,
     /// One row per model family, in [`ModelFamily::ALL`] order.
     pub bindings: Vec<PersonaBinding>,
     /// Input normalization inside the extension (entity placeholders).
@@ -352,6 +358,8 @@ impl Default for RiftConfig {
             enabled: true,
             custom_source: String::new(),
             scope: RiftScope::All,
+            raw_scope: "all".to_string(),
+            scope_at_load: RiftScope::All,
             bindings: ModelFamily::ALL
                 .iter()
                 .copied()
@@ -367,13 +375,16 @@ impl RiftConfig {
     pub fn from_prefs(prefs: &pi_config::UiPreferences) -> Self {
         // `deepseek` is the pre-0.2 switch: a single persona on one family.
         let raw_scope = prefs.rift_scope.trim().to_ascii_lowercase();
+        let scope_at_load = match raw_scope.as_str() {
+            "custom" | "deepseek" => RiftScope::Custom,
+            _ => RiftScope::All,
+        };
         let mut config = Self {
             enabled: prefs.rift_enabled,
             custom_source: prefs.rift_source.trim().to_string(),
-            scope: match raw_scope.as_str() {
-                "custom" | "deepseek" => RiftScope::Custom,
-                _ => RiftScope::All,
-            },
+            scope: scope_at_load,
+            raw_scope,
+            scope_at_load,
             bindings: Vec::new(),
             normalize: prefs.rift_normalize,
             anchor: prefs.rift_anchor,
@@ -382,7 +393,7 @@ impl RiftConfig {
         if prefs.rift_profiles.is_empty() {
             // `deepseek` is the only pre-0.2 value that cannot also be read as
             // a current one; anything else falls through to product defaults.
-            let scope = raw_scope.as_str();
+            let scope = config.raw_scope.as_str();
             if scope != "deepseek" {
                 // Fresh `desktop-ui.json`: product defaults (every row off,
                 // pointing at the bundled persona).
@@ -439,6 +450,20 @@ impl RiftConfig {
 
     pub fn binding_mut(&mut self, family: ModelFamily) -> Option<&mut PersonaBinding> {
         self.bindings.iter_mut().find(|row| row.family == family)
+    }
+
+    /// The text to persist for `riftScope`.
+    ///
+    /// Unchanged + a value this build cannot name = write it back verbatim: we
+    /// read it as "every model" anyway, and a build that knows what it means
+    /// should still find it there.
+    pub fn scope_text(&self) -> String {
+        let understood =
+            RiftScope::from_key(&self.raw_scope).is_some() || self.raw_scope == "deepseek";
+        if !understood && self.scope == self.scope_at_load {
+            return self.raw_scope.clone();
+        }
+        self.scope.key().to_string()
     }
 
     /// Persona spec to feed `/rift source` for a `provider/model`
@@ -742,6 +767,30 @@ mod tests {
             cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
             None
         );
+    }
+
+    #[test]
+    fn the_scope_switch_is_written_back_as_it_was_read() {
+        let prefs = pi_config::UiPreferences {
+            rift_scope: "video-model-only".to_string(),
+            ..pi_config::UiPreferences::default()
+        };
+        let config = RiftConfig::from_prefs(&prefs);
+        // We read it as "every model", because we cannot name it...
+        assert_eq!(config.scope, RiftScope::All);
+        // ...but a save must not rewrite it: a build that knows the value should
+        // still find it, and coercing it destroys information we never had.
+        assert_eq!(config.scope_text(), "video-model-only");
+
+        let mut switched = config.clone();
+        switched.scope = RiftScope::Custom;
+        assert_eq!(switched.scope_text(), "custom", "an explicit choice wins");
+
+        let legacy = pi_config::UiPreferences {
+            rift_scope: "deepseek".to_string(),
+            ..pi_config::UiPreferences::default()
+        };
+        assert_eq!(RiftConfig::from_prefs(&legacy).scope_text(), "custom");
     }
 
     #[test]

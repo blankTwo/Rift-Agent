@@ -410,7 +410,7 @@ pub fn load_ui_prefs() -> UiPreferences {
     load_ui_prefs_from(&ui_prefs_path())
 }
 
-/// Load UI preferences from an explicit path.
+/// Load UI preferences from an explicit path. Never touches the file.
 pub fn load_ui_prefs_from(path: &Path) -> UiPreferences {
     match read_json_object_or_empty(path, true) {
         Ok(obj) => UiPreferences::from_object(&obj),
@@ -419,6 +419,61 @@ pub fn load_ui_prefs_from(path: &Path) -> UiPreferences {
             UiPreferences::default()
         }
     }
+}
+
+/// Load UI preferences, and say where an unreadable file was moved to.
+///
+/// A file that parses is loaded as-is. One that does **not** parse is renamed
+/// to `<name>.bad` before defaults are returned — because the alternative is
+/// worse than defaults: the app holds `UiPreferences::default()` in memory and
+/// the next unrelated toggle writes it over the file, so a single corrupted
+/// byte silently deletes every setting the user had. Moving the file aside
+/// keeps the damaged copy reachable and makes the fresh write honest.
+pub fn load_ui_prefs_checked(path: &Path) -> (UiPreferences, Option<PathBuf>) {
+    if !path.exists() {
+        return (UiPreferences::default(), None);
+    }
+    match read_json_object_or_empty(path, true) {
+        Ok(obj) => (UiPreferences::from_object(&obj), None),
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "failed to read desktop UI prefs");
+            (UiPreferences::default(), quarantine(path))
+        }
+    }
+}
+
+/// Move an unreadable file to a sibling `<name>.bad` (numbered if that is taken).
+///
+/// Best-effort: if it cannot move, the caller still runs on defaults, and the
+/// next save overwrites the file — which is no worse than not trying.
+fn quarantine(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let base = format!("{}.bad", path.display());
+    for attempt in 0..100 {
+        let target = if attempt == 0 {
+            PathBuf::from(&base)
+        } else {
+            PathBuf::from(format!("{base}{attempt}"))
+        };
+        if target.exists() {
+            continue;
+        }
+        return match fs::rename(path, &target) {
+            Ok(()) => Some(target),
+            Err(err) => {
+                tracing::warn!(
+                    from = %path.display(),
+                    to = %target.display(),
+                    error = %err,
+                    "could not set the unreadable UI prefs aside"
+                );
+                None
+            }
+        };
+    }
+    None
 }
 
 /// Persist UI preferences to `<agentDir>/desktop-ui.json` atomically.
@@ -436,8 +491,27 @@ pub fn save_ui_prefs_to(path: &Path, prefs: &UiPreferences) -> Result<()> {
 /// The first name present wins; older ones are still honoured so an existing
 /// `desktop-ui.json` keeps its switches after a rename. Writes only ever use
 /// the newest name, so the old keys disappear on the next save.
+///
+/// A JSON `null` counts as absent: an editor that adds the new key as `null`
+/// would otherwise shadow the old key that still holds the user's choice.
 fn renamed<'a>(obj: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
-    names.iter().find_map(|name| obj.get(*name))
+    names
+        .iter()
+        .filter_map(|name| obj.get(*name))
+        .find(|value| !value.is_null())
+}
+
+/// A positive integer that may be written as `131072` or `131072.0`.
+///
+/// JSON has one number type; hand-edited files and other writers emit `131072.0`
+/// and `Value::as_u64` returns `None` for it, silently dropping the window.
+fn read_positive_u64(obj: &Map<String, Value>, key: &str) -> Option<u64> {
+    let value = obj.get(key)?;
+    if let Some(int) = value.as_u64() {
+        return (int > 0).then_some(int);
+    }
+    let float = value.as_f64()?;
+    (float.is_finite() && float >= 1.0).then(|| float.round() as u64)
 }
 
 fn read_non_empty_f32(obj: &Map<String, Value>, key: &str) -> Option<f32> {
@@ -676,7 +750,7 @@ pub fn load_custom_providers_in(agent_dir: &Path) -> Result<Vec<CustomProviderCo
                         let name = read_non_empty_str(m, "name");
                         let reasoning =
                             m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
-                        let context_window = m.get("contextWindow").and_then(Value::as_u64);
+                        let context_window = read_positive_u64(m, "contextWindow");
                         Some(CustomModelConfig {
                             id,
                             name,
@@ -1482,31 +1556,46 @@ pub fn set_package_listed_at(path: &Path, spec: &str, listed: bool) -> Result<bo
         return Err(anyhow!("包名为空"));
     }
     let mut obj = read_json_object_or_empty(path, true)?;
-    let mut packages: Vec<String> = obj
-        .get("packages")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let present = packages.iter().any(|p| p == spec);
+    let mut packages = match obj.get("packages") {
+        None => Vec::new(),
+        // Entries can be objects (`{spec, source}`) as well as strings. Rewriting
+        // the array as `Vec<String>` would drop every object entry, i.e. a toggle
+        // of one package would silently uninstall the others.
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => return Ok(false),
+    };
+    let wanted = spec_identity(spec);
+    let matches = |value: &Value| value.as_str().is_some_and(|s| spec_identity(s) == wanted);
+    let present = packages.iter().any(matches);
     if present == listed {
         return Ok(false);
     }
     if listed {
-        packages.push(spec.to_string());
+        packages.push(Value::String(spec.to_string()));
     } else {
-        packages.retain(|p| p != spec);
+        packages.retain(|value| !matches(value));
     }
-    obj.insert(
-        "packages".to_string(),
-        Value::Array(packages.into_iter().map(Value::String).collect()),
-    );
+    obj.insert("packages".to_string(), Value::Array(packages));
     write_json_object_atomic(path, &obj, false)?;
     Ok(true)
+}
+
+/// The part of a package spec that identifies the package, without `@version`.
+///
+/// `pi install` records exactly what the user typed, so the same package is
+/// often listed twice — `npm:foo` and `npm:foo@1.2.0`. Comparing raw strings
+/// made the toggle append a duplicate instead of flipping the existing one.
+/// Local paths and scoped names are returned untouched: only a trailing
+/// `@something` on a spec that is not a path can be a version.
+fn spec_identity(spec: &str) -> &str {
+    let spec = spec.trim();
+    if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with("file:") {
+        return spec;
+    }
+    match spec.rfind('@') {
+        Some(at) if at > 0 => &spec[..at],
+        _ => spec,
+    }
 }
 
 /// What the plugin detail pane shows beyond the discovered resource itself.
@@ -2334,6 +2423,95 @@ mod tests {
         assert_eq!(local.scope, ResourceScope::Project);
         assert!(!local.overridden);
         assert_eq!(local.command_line().as_deref(), Some("local-mcp"));
+    }
+
+    #[test]
+    fn an_unreadable_ui_prefs_file_is_set_aside_not_overwritten() {
+        let dir = TempDir::new("ui-prefs");
+        let path = dir.path().join(DESKTOP_UI_FILE);
+        fs::write(&path, r#"{"darkMode": true, "riftEnabled""#).unwrap();
+
+        let (prefs, bad) = load_ui_prefs_checked(&path);
+        assert_eq!(prefs, UiPreferences::default());
+        let bad = bad.expect("the damaged file must be kept somewhere");
+        assert!(bad.is_file(), "{}", bad.display());
+        assert!(
+            !path.exists(),
+            "the damaged file must not be left to be overwritten"
+        );
+        // The defaults we fell back to now have a clean path to be written to.
+        save_ui_prefs_to(&path, &prefs).unwrap();
+        assert_eq!(load_ui_prefs_from(&path), prefs);
+    }
+
+    #[test]
+    fn a_missing_ui_prefs_file_is_not_an_error() {
+        let dir = TempDir::new("ui-prefs");
+        let path = dir.path().join(DESKTOP_UI_FILE);
+        let (prefs, bad) = load_ui_prefs_checked(&path);
+        assert_eq!(prefs, UiPreferences::default());
+        assert!(bad.is_none());
+    }
+
+    #[test]
+    fn a_null_newer_key_does_not_shadow_an_older_one() {
+        // An editor that adds the new key as `null` must not erase the old key
+        // that still holds the user's choice.
+        let obj: Map<String, Value> = serde_json::from_str(
+            r#"{"riftEnabled": null, "purgeEnabled": false, "riftScope": null, "purgeScope": "custom"}"#,
+        )
+        .unwrap();
+        let prefs = UiPreferences::from_object(&obj);
+        assert!(!prefs.rift_enabled);
+        assert_eq!(prefs.rift_scope, "custom");
+    }
+
+    #[test]
+    fn toggling_one_package_keeps_object_entries_and_matches_the_version() {
+        let dir = TempDir::new("ui-prefs");
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::write(
+            &path,
+            r#"{"packages": ["npm:alpha@1.2.0", {"spec": "npm:beta", "source": "project"}, "npm:gamma"]}"#,
+        )
+        .unwrap();
+
+        // Disabling the versioned spelling must flip the entry, not add a second one.
+        assert!(set_package_listed_at(&path, "npm:alpha", false).unwrap());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let list = raw["packages"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        // The object entry survives verbatim.
+        assert_eq!(list[0]["spec"], "npm:beta");
+        assert!(!set_package_listed_at(&path, "npm:alpha", false).unwrap());
+
+        // Re-enabling appends the plain spelling; the object stays put.
+        assert!(set_package_listed_at(&path, "npm:alpha", true).unwrap());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let list = raw["packages"].as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["spec"], "npm:beta");
+        assert_eq!(
+            load_installed_packages_at(&path),
+            vec!["npm:gamma".to_string(), "npm:alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_context_window_written_as_a_float_is_still_read() {
+        let dir = TempDir::new("ui-prefs");
+        fs::write(
+            dir.path().join(MODELS_FILE),
+            r#"{"providers": {"p": {"models": [{"id": "m", "contextWindow": 131072.0}]}}}"#,
+        )
+        .unwrap();
+        let providers = load_custom_providers_in(dir.path()).unwrap();
+        let model = providers
+            .iter()
+            .flat_map(|provider| provider.models.iter())
+            .find(|model| model.id == "m")
+            .expect("model parsed");
+        assert_eq!(model.context_window, Some(131072));
     }
 
     #[test]

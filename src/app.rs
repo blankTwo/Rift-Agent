@@ -217,6 +217,9 @@ pub struct RiftAgentApp {
     rift: crate::bundled_ext::RiftConfig,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
     re_handbook: bool,
+    /// `riftProfiles` rows for families this build does not know. Kept so a save
+    /// from here does not delete a newer build's settings.
+    foreign_rift_profiles: Vec<pi_config::RiftProfilePref>,
     rift_source_input: Entity<InputState>,
     rift_drawer_open: bool,
     proxy_enabled: bool,
@@ -359,7 +362,8 @@ impl RiftAgentApp {
         // Restore the persisted appearance before the first frame so the window
         // never flashes the wrong theme. The window chrome is already themed in
         // `main`, this only syncs the in-app state.
-        let ui_prefs = pi_config::load_ui_prefs();
+        let (ui_prefs, ui_prefs_bad) =
+            pi_config::load_ui_prefs_checked(&pi_config::ui_prefs_path());
         let ui_font_scale = UiFontScale::from_key(&ui_prefs.font_scale);
         apply_font_scale(ui_font_scale, window, cx);
 
@@ -450,7 +454,21 @@ impl RiftAgentApp {
             available_models: Vec::new(),
             default_model_label,
             default_thinking,
-            status_toast: None,
+            status_toast: ui_prefs_bad.as_ref().map(|bad| {
+                (
+                    format!(
+                        "设置文件读不了，已备份为 {}，本次按默认值启动",
+                        bad.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    true,
+                )
+            }),
+            foreign_rift_profiles: ui_prefs
+                .rift_profiles
+                .iter()
+                .filter(|row| crate::bundled_ext::ModelFamily::from_key(&row.family).is_none())
+                .cloned()
+                .collect(),
             prism_phase: 0.0,
             fork_points: Vec::new(),
             tree_rows: Vec::new(),
@@ -1038,7 +1056,7 @@ impl RiftAgentApp {
             inspector_width: Some(self.inspector_width),
             rift_enabled: self.rift.enabled,
             rift_source: self.rift.custom_source.clone(),
-            rift_scope: self.rift.scope.key().to_string(),
+            rift_scope: self.rift.scope_text(),
             rift_normalize: self.rift.normalize,
             rift_anchor: self.rift.anchor,
             re_handbook: self.re_handbook,
@@ -1051,6 +1069,7 @@ impl RiftAgentApp {
                     enabled: row.enabled,
                     persona: row.persona.clone(),
                 })
+                .chain(self.foreign_rift_profiles.iter().cloned())
                 .collect(),
             ..UiPreferences::default()
         };
