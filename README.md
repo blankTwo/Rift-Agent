@@ -151,6 +151,16 @@ Adding another bundled persona: drop the `.md` into `resources/prompts/`, add an
 
 The status drawer (the persona icon in the title bar) shows the active session's report and has 开启 / 关闭 / 刷新 buttons; the settings page adds the master switch, the per-model rows, the mode, and the custom path.
 
+## 逆向手册 — bundled skill pack (Settings → 插件)
+
+The persona decides *how the model talks*; the handbook decides *what it knows how to do*. It is one skill, not a prompt: `pi --skill <dir>` lists a single line in the system prompt and reads the body only when a task matches, so the pack costs ~100 tokens of index instead of 30k of resident context.
+
+- **Shape**: `resources/skills/re-handbook/SKILL.md` (entry point + routing + environment self-check + output discipline) and `ref/*.md` (five playbooks: tooling/install, EXE license & trial checks, APK repack & signature bypass, algorithm & protocol recovery, malware triage). pi stops recursing as soon as a directory holds a `SKILL.md`, so the five references are **not** registered as skills — the model reads them by path on demand. That is the whole point: one index line, five playbooks.
+- **Bundling**: compiled in with `include_str!` (`src/bundled_skills.rs`), written to `<agentDir>/desktop-bundled/skills/re-handbook/` before each spawn, passed as `--skill <dir>`. Nothing to install, and the folder sits outside `skills/` so `pi` never loads it twice.
+- **Independent switch**: Settings → 插件 → `re-handbook`. Off means the flag is not passed and new sessions do not see it; sessions already running keep it (`pi` reads `--skill` at spawn only). It is stored as `desktopReHandbook` in `desktop-ui.json`, **on** by default.
+- **Missing tools are part of the job**: the handbook opens with an environment self-check and a table of install commands (`jadx`, `apktool`, `adb`, `frida`, `x64dbg`, IDA/Ghidra, `ilspycmd`), and the skill's rules forbid pretending a tool exists or inventing output. Expect the model to say "this needs X, install it like this" instead of silently degrading.
+- **Scope note**: the handbook targets software and apps the user owns or is authorised to analyse, and the malware track is defensive (detection, IOCs, containment). It refuses to help attack third-party services.
+
 ## Persisted UI Preferences
 
 Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>/desktop-ui.json` — deliberately separate from `settings.json` so the `pi` CLI never sees unknown fields:
@@ -164,6 +174,7 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
   "desktopPurgeEnabled": true,
   "desktopPurgeNormalize": true,
   "desktopPurgeAnchor": true,
+  "desktopReHandbook": true,
   "desktopPurgeSource": "C:/prompts/me.md",
   "desktopPurgeProfiles": [
     { "family": "deepseek", "enabled": true, "persona": "builtin:default" },

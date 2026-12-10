@@ -259,6 +259,8 @@ pub struct UiPreferences {
     pub desktop_purge_anchor: bool,
     /// Legacy pre-0.2 switch (`deepseek` | `all` | `none`), migrated on load.
     pub desktop_purge_scope: String,
+    /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
+    pub desktop_re_handbook: bool,
 }
 
 impl Default for UiPreferences {
@@ -274,6 +276,7 @@ impl Default for UiPreferences {
             desktop_purge_normalize: true,
             desktop_purge_anchor: true,
             desktop_purge_scope: "all".to_string(),
+            desktop_re_handbook: true,
         }
     }
 }
@@ -303,6 +306,9 @@ impl UiPreferences {
         }
         if let Some(normalize) = obj.get("desktopPurgeNormalize").and_then(|v| v.as_bool()) {
             prefs.desktop_purge_normalize = normalize;
+        }
+        if let Some(on) = obj.get("desktopReHandbook").and_then(|v| v.as_bool()) {
+            prefs.desktop_re_handbook = on;
         }
         if let Some(anchor) = obj.get("desktopPurgeAnchor").and_then(|v| v.as_bool()) {
             prefs.desktop_purge_anchor = anchor;
@@ -363,6 +369,10 @@ impl UiPreferences {
         obj.insert(
             "desktopPurgeAnchor".to_string(),
             Value::Bool(self.desktop_purge_anchor),
+        );
+        obj.insert(
+            "desktopReHandbook".to_string(),
+            Value::Bool(self.desktop_re_handbook),
         );
         if !self.desktop_purge_source.is_empty() {
             obj.insert(

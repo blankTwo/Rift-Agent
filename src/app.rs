@@ -214,6 +214,8 @@ pub struct PiDesktopApp {
     plugin_install_input: Entity<InputState>,
     /// Settings → 身份 (desktop-purge). Persisted to `desktop-ui.json`.
     desktop_purge: crate::bundled_ext::DesktopPurgeConfig,
+    /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
+    re_handbook: bool,
     desktop_purge_source_input: Entity<InputState>,
     purge_drawer_open: bool,
     proxy_enabled: bool,
@@ -365,6 +367,7 @@ impl PiDesktopApp {
 
         // Settings → 人设 (desktop-purge): the master switch and the per-model rows.
         let desktop_purge = crate::bundled_ext::DesktopPurgeConfig::from_prefs(&ui_prefs);
+        let re_handbook = ui_prefs.desktop_re_handbook;
         let desktop_purge_source_input = {
             let initial = desktop_purge.custom_source.clone();
             cx.new(|cx| {
@@ -435,6 +438,7 @@ impl PiDesktopApp {
             plugin_install_input,
             purge_drawer_open: false,
             desktop_purge,
+            re_handbook,
             desktop_purge_source_input,
             proxy_enabled,
             proxy_url_input,
@@ -563,7 +567,8 @@ impl PiDesktopApp {
     /// 重扫插件列表（盘 + `settings.json` 的 `packages`），保留选中项。
     fn reload_plugins(&mut self, cwd: &Path) {
         let previous = self.plugin_selected.clone();
-        self.plugin_entries = build_plugin_items(cwd, &self.desktop_purge);
+        self.plugin_entries =
+            build_plugin_items(cwd, &self.desktop_purge, self.re_handbook);
         let still_there = previous
             .as_deref()
             .map(|id| self.plugin_entries.iter().any(|item| item.id == id))
@@ -1040,6 +1045,7 @@ impl PiDesktopApp {
             desktop_purge_scope: self.desktop_purge.scope.key().to_string(),
             desktop_purge_normalize: self.desktop_purge.normalize,
             desktop_purge_anchor: self.desktop_purge.anchor,
+            desktop_re_handbook: self.re_handbook,
             desktop_purge_profiles: self
                 .desktop_purge
                 .bindings
@@ -1071,7 +1077,10 @@ impl PiDesktopApp {
         // Resolve the bundled extension before moving into the async block:
         // the file is written on demand and the env tells it how to boot.
         let purge_cfg = self.desktop_purge.clone();
-        let purge_args = crate::bundled_ext::desktop_purge_extension_args(purge_cfg.enabled);
+        let mut purge_args = crate::bundled_ext::desktop_purge_extension_args(purge_cfg.enabled);
+        // The handbook is an independent decision: a session can have the
+        // persona off and the skills on, or the other way round.
+        purge_args.extend(crate::bundled_skills::re_handbook_args(self.re_handbook));
         let purge_env = if purge_cfg.enabled {
             purge_cfg.child_env()
         } else {
@@ -2270,6 +2279,27 @@ impl PiDesktopApp {
     /// Turn the bundled extension on or off. Disabling closes the switch in the
     /// live session right away; enabling needs a reconnect (or a new session),
     /// because `pi` only loads extensions at spawn time.
+    /// The handbook only reaches new sessions: `pi` reads `--skill` at spawn.
+    fn set_re_handbook_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.re_handbook == enabled {
+            return;
+        }
+        let cwd = self.active_tab().cwd.clone();
+        self.re_handbook = enabled;
+        self.persist_ui_prefs(cx);
+        self.reload_plugins(&cwd);
+        self.show_toast(
+            if enabled {
+                "逆向手册已启用：新会话（或重连）后出现在技能列表里"
+            } else {
+                "逆向手册已停用：新会话不再加载，已开的会话保留"
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
     fn set_desktop_purge_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.desktop_purge.enabled == enabled {
             return;
@@ -3721,7 +3751,11 @@ impl PiDesktopApp {
                     return;
                 };
                 if item.scope == McpScope::Bundled {
-                    self.set_desktop_purge_enabled(enabled, cx);
+                    if item.id == "bundled:re-handbook" {
+                        self.set_re_handbook_enabled(enabled, cx);
+                    } else {
+                        self.set_desktop_purge_enabled(enabled, cx);
+                    }
                     return;
                 }
                 let Some(spec) = item.uninstall_spec.clone() else {
@@ -4706,6 +4740,7 @@ async fn probe_mcp_servers(cwd: &Path) -> Result<HashMap<String, McpProbe>, Stri
 fn build_plugin_items(
     cwd: &Path,
     purge: &crate::bundled_ext::DesktopPurgeConfig,
+    re_handbook: bool,
 ) -> Vec<PluginItem> {
     let agent_dir = pi_config::resolve_agent_dir();
     let resources = pi_config::discover_extensions_and_skills_in(&agent_dir, cwd);
@@ -4842,6 +4877,30 @@ fn build_plugin_items(
         install_path: path.to_string_lossy().into_owned(),
         uninstall_spec: None,
         resolved: vec![("扩展".to_string(), "desktop-purge.ts".to_string())],
+    });
+
+    // The skill pack is a separate decision from the persona switch: keep it
+    // listed even when off, so the row is how you turn it back on.
+    if let Err(err) = crate::bundled_skills::ensure_re_handbook(&agent_dir) {
+        warn!(error = %err, "failed to materialize bundled re-handbook skill");
+    }
+    let skill_dir = crate::bundled_skills::re_handbook_dir(&agent_dir);
+    items.push(PluginItem {
+        id: "bundled:re-handbook".to_string(),
+        name: "re-handbook".to_string(),
+        scope: McpScope::Bundled,
+        enabled: re_handbook,
+        can_toggle: true,
+        kind_label: "技能",
+        description: "随客户端内置的逆向手册（EXE / APK）：授权与试用校验、APK 改包重签、算法与协议、恶意样本。给模型一份按需读的打法索引，缺什么工具它会先告诉你要装什么。".to_string(),
+        version: Some(crate::bundled_skills::RE_HANDBOOK_VERSION.to_string()),
+        package: None,
+        install_path: skill_dir.to_string_lossy().into_owned(),
+        uninstall_spec: None,
+        resolved: vec![
+            ("技能".to_string(), "re-handbook/SKILL.md".to_string()),
+            ("参考".to_string(), "re-handbook/ref/*.md".to_string()),
+        ],
     });
 
     items.sort_by(|a, b| {

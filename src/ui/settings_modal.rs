@@ -1915,13 +1915,16 @@ fn render_plugins_tab<V: 'static>(
                         )
                     })
                     .when(item.scope == McpScope::Bundled, |line| {
+                        let hint = if item.id == "bundled:re-handbook" {
+                            "随客户端内置；开关就是上面那个，新会话生效"
+                        } else {
+                            "随客户端加载，开关在「设置 → 人设」；不能移除也不该移除"
+                        };
                         line.child(
                             div()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child(
-                                    "随客户端加载，开关在「设置 → 人设」；不能移除也不该移除",
-                                ),
+                                .child(hint),
                         )
                     })
                     .into_any_element(),

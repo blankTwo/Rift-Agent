@@ -3,3 +3,5 @@
 resources/extensions/*.ts text eol=lf
 # Same for the bundled personas: include_str! + a byte-for-byte rewrite.
 resources/prompts/*.md text eol=lf
+# The bundled skill pack is included the same way.
+resources/skills/**/*.md text eol=lf

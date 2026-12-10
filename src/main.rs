@@ -3,6 +3,7 @@
 mod app;
 mod bundled_ext;
 mod bundled_prompts;
+mod bundled_skills;
 mod config;
 mod platform;
 mod rpc;
