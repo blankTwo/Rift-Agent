@@ -5350,20 +5350,6 @@ fn parse_thinking_level(raw: Option<&str>) -> ThinkingLevel {
     }
 }
 
-fn format_auth_status(status: Option<&pi_config::AuthStatus>) -> (String, bool) {
-    match status {
-        Some(s) if s.has_key => {
-            let label = if s.auth_type == "oauth" {
-                "OAuth 已登录".to_string()
-            } else {
-                format!("已配置 ({})", s.auth_type)
-            };
-            (label, true)
-        }
-        _ => ("未配置".to_string(), false),
-    }
-}
-
 fn load_custom_provider_items() -> Vec<CustomProviderItem> {
     pi_config::load_custom_providers()
         .unwrap_or_default()

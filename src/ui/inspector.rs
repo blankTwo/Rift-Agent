@@ -864,6 +864,10 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((old_start, new_start))
 }
 
+// Eight positional parameters, all of them distinct pieces of the file index
+// (the list, its cap flag, the search box, the query, collapse state, three
+// callbacks). Bundling them into a struct would only move the argument list.
+#[allow(clippy::too_many_arguments)]
 fn render_files_tab<V: 'static>(
     files: &[String],
     truncated: bool,
