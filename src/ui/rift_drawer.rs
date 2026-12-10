@@ -7,7 +7,7 @@ use super::glass::{glass_button, GLASS_GAP};
 use super::theme::{radius_md, radius_sm, PiPalette, TITLEBAR_HEIGHT};
 
 #[derive(Clone, Debug)]
-pub enum PurgeDrawerAction {
+pub enum RiftDrawerAction {
     Close,
     Refresh,
     /// 向当前会话发 `/rift on`。
@@ -18,15 +18,15 @@ pub enum PurgeDrawerAction {
     Off,
 }
 
-pub struct PurgeDrawerProps<'a> {
+pub struct RiftDrawerProps<'a> {
     pub status_text: Option<&'a str>,
     pub busy: bool,
 }
 
-pub fn render_purge_drawer<V: 'static>(
-    props: PurgeDrawerProps<'_>,
+pub fn render_rift_drawer<V: 'static>(
+    props: RiftDrawerProps<'_>,
     cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, PurgeDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_action: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
     let palette = PiPalette::from_app(cx);
     let on_backdrop = on_action.clone();
@@ -35,7 +35,7 @@ pub fn render_purge_drawer<V: 'static>(
     let busy = props.busy;
 
     div()
-        .id("purge-drawer-layer")
+        .id("rift-drawer-layer")
         .absolute()
         .top(px(TITLEBAR_HEIGHT))
         .left(px(0.0))
@@ -45,11 +45,11 @@ pub fn render_purge_drawer<V: 'static>(
         .justify_end()
         .bg(palette.scrim_bg)
         .on_click(cx.listener(move |this, _, window, cx| {
-            on_backdrop(this, PurgeDrawerAction::Close, window, cx);
+            on_backdrop(this, RiftDrawerAction::Close, window, cx);
         }))
         .child(
             div()
-                .id("purge-drawer")
+                .id("rift-drawer")
                 .occlude()
                 .w(px(368.0))
                 .h_full()
@@ -72,8 +72,8 @@ fn drawer_header<V: 'static>(
     palette: PiPalette,
     busy: bool,
     cx: &mut Context<V>,
-    on_close: impl Fn(&mut V, PurgeDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
-    on_refresh: impl Fn(&mut V, PurgeDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_close: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_refresh: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
     let on_close_click = on_close;
     div()
@@ -119,7 +119,7 @@ fn drawer_header<V: 'static>(
         .child(div().flex_1())
         .child(
             div()
-                .id("purge-drawer-refresh")
+                .id("rift-drawer-refresh")
                 .p_1p5()
                 .rounded(radius_sm())
                 .cursor_pointer()
@@ -132,13 +132,13 @@ fn drawer_header<V: 'static>(
                     if busy {
                         return;
                     }
-                    on_refresh(this, PurgeDrawerAction::Refresh, window, cx);
+                    on_refresh(this, RiftDrawerAction::Refresh, window, cx);
                 }))
                 .child(Icon::new(IconName::RefreshCw).xsmall()),
         )
         .child(
             div()
-                .id("purge-drawer-close")
+                .id("rift-drawer-close")
                 .p_1p5()
                 .rounded(radius_sm())
                 .cursor_pointer()
@@ -148,7 +148,7 @@ fn drawer_header<V: 'static>(
                     cx.stop_propagation();
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    on_close_click(this, PurgeDrawerAction::Close, window, cx);
+                    on_close_click(this, RiftDrawerAction::Close, window, cx);
                 }))
                 .child(Icon::new(IconName::Close).xsmall()),
         )
@@ -157,7 +157,7 @@ fn drawer_header<V: 'static>(
 fn drawer_footer<V: 'static>(
     palette: PiPalette,
     cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, PurgeDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_action: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
     let on_on = on_action.clone();
     let on_bare = on_action.clone();
@@ -172,30 +172,30 @@ fn drawer_footer<V: 'static>(
         .border_t_1()
         .border_color(palette.border_subtle)
         .child(
-            glass_button("purge-drawer-on", &palette, cx)
+            glass_button("rift-drawer-on", &palette, cx)
                 .small()
                 .w_full()
                 .label("套人设")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    on_on(this, PurgeDrawerAction::On, window, cx);
+                    on_on(this, RiftDrawerAction::On, window, cx);
                 })),
         )
         .child(
-            glass_button("purge-drawer-bare", &palette, cx)
+            glass_button("rift-drawer-bare", &palette, cx)
                 .small()
                 .w_full()
                 .label("无身份")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    on_bare(this, PurgeDrawerAction::Bare, window, cx);
+                    on_bare(this, RiftDrawerAction::Bare, window, cx);
                 })),
         )
         .child(
-            glass_button("purge-drawer-off", &palette, cx)
+            glass_button("rift-drawer-off", &palette, cx)
                 .small()
                 .w_full()
                 .label("关闭")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    on_off(this, PurgeDrawerAction::Off, window, cx);
+                    on_off(this, RiftDrawerAction::Off, window, cx);
                 })),
         )
 }

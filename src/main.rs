@@ -17,7 +17,7 @@ use gpui_kit::component::Root;
 use gpui_kit::*;
 use tracing_subscriber::EnvFilter;
 
-use crate::app::PiDesktopApp;
+use crate::app::RiftAgentApp;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -43,7 +43,7 @@ fn main() {
 
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("pi".into()),
+                    title: Some("rift-agent".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
@@ -57,9 +57,9 @@ fn main() {
 
             let rt = tokio_rt.clone();
             cx.open_window(options, move |window, cx| {
-                let app_view = cx.new(|cx| PiDesktopApp::new(rt.clone(), window, cx));
+                let app_view = cx.new(|cx| RiftAgentApp::new(rt.clone(), window, cx));
                 cx.new(|cx| Root::new(app_view, window, cx))
             })
-            .expect("failed to open pi desktop window");
+            .expect("failed to open the rift-agent window");
         });
 }

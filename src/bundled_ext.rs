@@ -93,7 +93,7 @@ pub fn bundled_rift_path(agent_dir: &Path) -> PathBuf {
 /// `desktop-bundled/purge.ts` — the file older builds wrote. Nothing loads it
 /// (`pi` only takes the path we pass), but leaving it behind makes the folder
 /// look like both extensions are installed.
-fn stale_purge_file(agent_dir: &Path) -> PathBuf {
+fn stale_rift_file(agent_dir: &Path) -> PathBuf {
     agent_dir.join("desktop-bundled").join("purge.ts")
 }
 
@@ -103,7 +103,7 @@ pub fn ensure_rift(agent_dir: &Path) -> io::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stale = stale_purge_file(agent_dir);
+    let stale = stale_rift_file(agent_dir);
     if stale != path && stale.is_file() {
         let _ = fs::remove_file(&stale);
     }
@@ -254,14 +254,14 @@ impl PersonaBinding {
 /// Which models a persona applies to. Not a per-model decision: one persona,
 /// and either every model gets it or only the ones switched on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PurgeScope {
+pub enum RiftScope {
     /// Every model, including ones this build has never heard of.
     All,
     /// Only the family rows that are switched on.
     Custom,
 }
 
-impl PurgeScope {
+impl RiftScope {
     pub fn key(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -287,13 +287,13 @@ impl PurgeScope {
 
 /// Settings shown on the 人设 page, resolved from `desktop-ui.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PurgeConfig {
+pub struct RiftConfig {
     /// Load the extension at all. The off switch for the whole feature.
     pub enabled: bool,
     /// Path used by every row whose persona is `custom`.
     pub custom_source: String,
     /// Which models the persona applies to.
-    pub scope: PurgeScope,
+    pub scope: RiftScope,
     /// One row per model family, in [`ModelFamily::ALL`] order.
     pub bindings: Vec<PersonaBinding>,
     /// Input normalization inside the extension (entity placeholders).
@@ -302,12 +302,12 @@ pub struct PurgeConfig {
     pub anchor: bool,
 }
 
-impl Default for PurgeConfig {
+impl Default for RiftConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             custom_source: String::new(),
-            scope: PurgeScope::All,
+            scope: RiftScope::All,
             bindings: ModelFamily::ALL
                 .iter()
                 .copied()
@@ -319,23 +319,23 @@ impl Default for PurgeConfig {
     }
 }
 
-impl PurgeConfig {
+impl RiftConfig {
     pub fn from_prefs(prefs: &pi_config::UiPreferences) -> Self {
         // `deepseek` is the pre-0.2 switch: a single persona on one family.
-        let raw_scope = prefs.purge_scope.trim().to_ascii_lowercase();
+        let raw_scope = prefs.rift_scope.trim().to_ascii_lowercase();
         let mut config = Self {
-            enabled: prefs.purge_enabled,
-            custom_source: prefs.purge_source.trim().to_string(),
+            enabled: prefs.rift_enabled,
+            custom_source: prefs.rift_source.trim().to_string(),
             scope: match raw_scope.as_str() {
-                "custom" | "deepseek" => PurgeScope::Custom,
-                _ => PurgeScope::All,
+                "custom" | "deepseek" => RiftScope::Custom,
+                _ => RiftScope::All,
             },
             bindings: Vec::new(),
-            normalize: prefs.purge_normalize,
-            anchor: prefs.purge_anchor,
+            normalize: prefs.rift_normalize,
+            anchor: prefs.rift_anchor,
         };
 
-        if prefs.purge_profiles.is_empty() {
+        if prefs.rift_profiles.is_empty() {
             // `deepseek` is the only pre-0.2 value that cannot also be read as
             // a current one; anything else falls through to product defaults.
             let scope = raw_scope.as_str();
@@ -369,7 +369,7 @@ impl PurgeConfig {
 
         for family in ModelFamily::ALL.iter().copied() {
             let stored = prefs
-                .purge_profiles
+                .rift_profiles
                 .iter()
                 .find(|profile| ModelFamily::from_key(&profile.family) == Some(family));
             config.bindings.push(match stored {
@@ -406,7 +406,7 @@ impl PurgeConfig {
         }
         let family = ModelFamily::detect(model_label);
         let row = self.binding(family)?;
-        if self.scope == PurgeScope::Custom && !row.enabled {
+        if self.scope == RiftScope::Custom && !row.enabled {
             return None;
         }
         if row.persona.trim() == BARE_SPEC {
@@ -460,7 +460,7 @@ pub fn rift_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
             path.to_string_lossy().into_owned(),
         ],
         Err(err) => {
-            warn!(error = %err, "failed to materialize bundled purge");
+            warn!(error = %err, "failed to materialize bundled rift");
             Vec::new()
         }
     }
@@ -479,7 +479,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!("pi-desktop-bundled-{tag}-{nanos}"));
+            let path = std::env::temp_dir().join(format!("rift-agent-bundled-{tag}-{nanos}"));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn materializes_extension_when_enabled() {
-        let agent = TempDir::new("purge-agent");
+        let agent = TempDir::new("rift-agent");
         let args = rift_extension_args_in(&agent.0, true);
         assert_eq!(args[0], "--extension");
         let written = fs::read_to_string(&args[1]).unwrap();
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn disabled_feature_passes_no_extension() {
-        let agent = TempDir::new("purge-off");
+        let agent = TempDir::new("rift-off");
         assert!(rift_extension_args_in(&agent.0, false).is_empty());
         assert!(!bundled_rift_path(&agent.0).exists());
     }
@@ -541,11 +541,11 @@ mod tests {
     #[test]
     fn config_defaults_to_every_family_off() {
         let prefs = pi_config::UiPreferences::default();
-        let cfg = PurgeConfig::from_prefs(&prefs);
+        let cfg = RiftConfig::from_prefs(&prefs);
         assert!(cfg.enabled, "the feature is installed by default");
         assert_eq!(
             cfg.scope,
-            PurgeScope::All,
+            RiftScope::All,
             "one persona, every model, out of the box"
         );
         assert_eq!(cfg.bindings.len(), ModelFamily::ALL.len());
@@ -557,14 +557,14 @@ mod tests {
 
     #[test]
     fn legacy_scope_preferences_migrate_to_family_rows() {
-        // `purge: deepseek` was the pre-0.2 single-family switch.
+        // `rift: deepseek` was the pre-0.2 single-family switch.
         let mut prefs = pi_config::UiPreferences {
-            purge_scope: "deepseek".to_string(),
-            purge_source: "C:/prompts/me.md".to_string(),
+            rift_scope: "deepseek".to_string(),
+            rift_source: "C:/prompts/me.md".to_string(),
             ..pi_config::UiPreferences::default()
         };
-        let cfg = PurgeConfig::from_prefs(&prefs);
-        assert_eq!(cfg.scope, PurgeScope::Custom);
+        let cfg = RiftConfig::from_prefs(&prefs);
+        assert_eq!(cfg.scope, RiftScope::Custom);
         assert!(cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
         assert!(!cfg.binding(ModelFamily::Claude).unwrap().enabled);
         assert_eq!(cfg.custom_source, "C:/prompts/me.md");
@@ -576,21 +576,21 @@ mod tests {
         // No path stored: the old `all` switch migrates to the bundled default,
         // not to the upstream's placeholder text.
         let bare_prefs = pi_config::UiPreferences {
-            purge_scope: "deepseek".to_string(),
+            rift_scope: "deepseek".to_string(),
             ..pi_config::UiPreferences::default()
         };
-        let cfg = PurgeConfig::from_prefs(&bare_prefs);
+        let cfg = RiftConfig::from_prefs(&bare_prefs);
         assert_eq!(
             cfg.binding(ModelFamily::Deepseek).unwrap().persona,
             "builtin:default"
         );
 
-        prefs.purge_profiles = vec![pi_config::PurgeProfilePref {
+        prefs.rift_profiles = vec![pi_config::RiftProfilePref {
             family: "claude".to_string(),
             enabled: true,
             persona: "builtin:default".to_string(),
         }];
-        let cfg = PurgeConfig::from_prefs(&prefs);
+        let cfg = RiftConfig::from_prefs(&prefs);
         assert!(cfg.binding(ModelFamily::Claude).unwrap().enabled);
         // Families absent from the file keep the product default (off).
         assert!(!cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn every_model_gets_the_persona_when_the_scope_is_all() {
         let agent = TempDir::new("persona");
-        let cfg = PurgeConfig::default();
+        let cfg = RiftConfig::default();
         for label in [
             "blankgrid/deepseek-v4.1-flash",
             "anthropic/claude-sonnet-4",
@@ -612,9 +612,9 @@ mod tests {
             assert!(spec.ends_with("core.md"), "{label}: {spec}");
         }
         // ... but the master switch still governs the whole thing.
-        let off = PurgeConfig {
+        let off = RiftConfig {
             enabled: false,
-            ..PurgeConfig::default()
+            ..RiftConfig::default()
         };
         assert_eq!(off.persona_for(&agent.0, "openai/gpt-5"), None);
     }
@@ -622,9 +622,9 @@ mod tests {
     #[test]
     fn persona_for_materializes_builtins_and_honours_the_row_switch() {
         let agent = TempDir::new("persona");
-        let mut cfg = PurgeConfig {
-            scope: PurgeScope::Custom,
-            ..PurgeConfig::default()
+        let mut cfg = RiftConfig {
+            scope: RiftScope::Custom,
+            ..RiftConfig::default()
         };
         assert_eq!(
             cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
@@ -674,9 +674,9 @@ mod tests {
     #[test]
     fn a_row_only_applies_to_its_own_family() {
         let agent = TempDir::new("family-scope");
-        let mut cfg = PurgeConfig {
-            scope: PurgeScope::Custom,
-            ..PurgeConfig::default()
+        let mut cfg = RiftConfig {
+            scope: RiftScope::Custom,
+            ..RiftConfig::default()
         };
         // Switching on the Claude row must not touch a DeepSeek session: the
         // persona would come from the wrong prompt profile entirely.
@@ -703,10 +703,10 @@ mod tests {
     #[test]
     fn child_env_is_explicit_and_never_leaks_parent_values() {
         let prefs = pi_config::UiPreferences {
-            purge_enabled: true,
+            rift_enabled: true,
             ..pi_config::UiPreferences::default()
         };
-        let env = PurgeConfig::from_prefs(&prefs).child_env();
+        let env = RiftConfig::from_prefs(&prefs).child_env();
         assert_eq!(env[0], ("PI_DESKTOP_RIFT".to_string(), "off".to_string()));
         assert_eq!(
             env[1],
@@ -728,12 +728,12 @@ mod tests {
 
         // Both engine switches travel as explicit values, never as "unset".
         let prefs = pi_config::UiPreferences {
-            purge_enabled: true,
-            purge_normalize: false,
-            purge_anchor: false,
+            rift_enabled: true,
+            rift_normalize: false,
+            rift_anchor: false,
             ..pi_config::UiPreferences::default()
         };
-        let env = PurgeConfig::from_prefs(&prefs).child_env();
+        let env = RiftConfig::from_prefs(&prefs).child_env();
         assert_eq!(env[2].1, "off");
         assert_eq!(env[3].1, "off");
     }

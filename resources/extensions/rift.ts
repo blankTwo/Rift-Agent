@@ -1,5 +1,5 @@
 /**
- * rift — 随 pi-gpui-desktop 发布的系统提示词开关（内置人设）
+ * rift — 随 rift-agent 发布的系统提示词开关（内置人设）
  *
  * 「rift」是破甲：宿主身份段不是被压住，而是被**清掉**。机制来自
  * pi-purge / dsh-purge。与上游 pi-purge 的差异：
@@ -8,7 +8,8 @@
  *    两份各自保留原名，互不干扰（客户端仍从 `get_commands` 按路径认领真名，
  *    以防真有人也叫 rift）；
  *  - 启动配置走 PI_DESKTOP_RIFT / _SOURCE / _NORMALIZE / _ANCHOR，由客户端注入；
- *    前缀用 RIFT 而不是 PURGE：自己装的 pi-purge 认的是 PI_PURGE，彼此不碰；
+ *    前缀用 PI_DESKTOP_RIFT 而不是 PI_PURGE：自己装的 pi-purge 认的是
+ *    PI_PURGE，彼此不碰；
  *  - 状态汇报第一行是机器可读的 `rift status: key=value …`，
  *    客户端只解析这一行，中文只给人看。
  *
@@ -26,7 +27,7 @@ import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-/** 版本号：Rust 侧 `bundled_ext::PURGE_VERSION` 必须与这里一致（有测试）。 */
+/** 版本号：Rust 侧 `bundled_ext::RIFT_VERSION` 必须与这里一致（有测试）。 */
 const VERSION = "0.6.0";
 /** 命令名；客户端发 `/rift on|bare|off|status|source|reload`。 */
 const COMMAND = "rift";

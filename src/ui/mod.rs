@@ -4,7 +4,7 @@ pub mod extension_dialog;
 pub mod glass;
 pub mod inspector;
 pub mod modals;
-pub mod purge_drawer;
+pub mod rift_drawer;
 pub mod settings_modal;
 pub mod sidebar;
 pub mod theme;

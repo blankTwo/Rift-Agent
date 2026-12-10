@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::config::model_discovery::{self, DiscoveredModel};
 use crate::config::pi_config::{
     self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
-    PiSettingsPatch, PurgeProfilePref, ResourceScope, UiPreferences,
+    PiSettingsPatch, RiftProfilePref, ResourceScope, UiPreferences,
 };
 use crate::platform::clipboard;
 use crate::rpc::{
@@ -48,14 +48,14 @@ use crate::ui::modals::{
 use crate::ui::settings_modal::{
     render_settings_modal, CustomProviderFormProps, CustomProviderItem,
     ExtensionMcpItem, ExtensionMcpKind, McpProbe, McpScope, McpServerFormProps, McpServerItem,
-    PluginItem, ProviderProtocol, PurgeSessionCommand, SettingsModalAction, SettingsModalProps,
+    PluginItem, ProviderProtocol, RiftSessionCommand, SettingsModalAction, SettingsModalProps,
     SettingsTab, UiFontScale,
 };
 use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
 };
 use crate::ui::theme::{apply_theme_mode, is_dark_mode, PiPalette};
-use crate::ui::purge_drawer::{render_purge_drawer, PurgeDrawerAction, PurgeDrawerProps};
+use crate::ui::rift_drawer::{render_rift_drawer, RiftDrawerAction, RiftDrawerProps};
 use crate::ui::titlebar::{render_titlebar, SessionTabItem, TitlebarAction, TitlebarViewProps};
 
 struct TabSession {
@@ -84,19 +84,19 @@ struct TabSession {
     /// Consecutive automatic reconnect attempts for this tab's RPC child.
     reconnect_attempt: u32,
     /// Last `setStatus("rift")` paint: true while the session switch is on.
-    purge_on: bool,
+    rift_on: bool,
     /// Persona spec already sent to `/rift on <spec>` for this session,
     /// so switching models only re-sends when the file actually changes.
-    purge_persona: Option<String>,
+    rift_persona: Option<String>,
     /// Last `/rift on|off` sent for this session, so a repeat is not fired
     /// while the extension has not reported back yet.
-    purge_requested: Option<bool>,
+    rift_requested: Option<bool>,
     /// Human-readable part of the last `/rift status` report (machine
     /// line stripped). Session-scoped: switching tabs shows that tab's report.
-    purge_status_text: Option<String>,
-    purge_status_busy: bool,
+    rift_status_text: Option<String>,
+    rift_status_busy: bool,
     /// The next extension notify whose machine line answers our status query.
-    purge_status_pending: bool,
+    rift_status_pending: bool,
 }
 
 impl TabSession {
@@ -133,12 +133,12 @@ impl TabSession {
             thinking_started_at: None,
             stream_tool_slots: HashMap::new(),
             reconnect_attempt: 0,
-            purge_on: false,
-            purge_persona: None,
-            purge_requested: None,
-            purge_status_text: None,
-            purge_status_busy: false,
-            purge_status_pending: false,
+            rift_on: false,
+            rift_persona: None,
+            rift_requested: None,
+            rift_status_text: None,
+            rift_status_busy: false,
+            rift_status_pending: false,
         }
     }
 
@@ -157,7 +157,7 @@ enum ResizeTarget {
     Inspector { start_x: f32, start_width: f32 },
 }
 
-pub struct PiDesktopApp {
+pub struct RiftAgentApp {
     tokio_rt: Arc<Runtime>,
     _subscriptions: Vec<Subscription>,
     tabs: Vec<TabSession>,
@@ -212,12 +212,12 @@ pub struct PiDesktopApp {
     plugin_busy: bool,
     plugin_add_open: bool,
     plugin_install_input: Entity<InputState>,
-    /// Settings → 身份 (purge). Persisted to `desktop-ui.json`.
-    purge: crate::bundled_ext::PurgeConfig,
+    /// Settings → 身份 (rift). Persisted to `desktop-ui.json`.
+    rift: crate::bundled_ext::RiftConfig,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
     re_handbook: bool,
-    purge_source_input: Entity<InputState>,
-    purge_drawer_open: bool,
+    rift_source_input: Entity<InputState>,
+    rift_drawer_open: bool,
     proxy_enabled: bool,
     proxy_url_input: Entity<InputState>,
     project_groups: Vec<ProjectGroup>,
@@ -237,7 +237,7 @@ pub struct PiDesktopApp {
     last_activity: Instant,
 }
 
-impl PiDesktopApp {
+impl RiftAgentApp {
     pub fn new(tokio_rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -365,11 +365,11 @@ impl PiDesktopApp {
         let ui_font_scale = UiFontScale::from_key(&ui_prefs.font_scale);
         apply_font_scale(ui_font_scale, window, cx);
 
-        // Settings → 人设 (purge): the master switch and the per-model rows.
-        let purge = crate::bundled_ext::PurgeConfig::from_prefs(&ui_prefs);
+        // Settings → 人设 (rift): the master switch and the per-model rows.
+        let rift = crate::bundled_ext::RiftConfig::from_prefs(&ui_prefs);
         let re_handbook = ui_prefs.re_handbook;
-        let purge_source_input = {
-            let initial = purge.custom_source.clone();
+        let rift_source_input = {
+            let initial = rift.custom_source.clone();
             cx.new(|cx| {
                 let mut state = InputState::new(window, cx)
                     .placeholder("C:/path/to/persona.md（给「自定义文件」那些行用）");
@@ -436,10 +436,10 @@ impl PiDesktopApp {
             plugin_busy: false,
             plugin_add_open: false,
             plugin_install_input,
-            purge_drawer_open: false,
-            purge,
+            rift_drawer_open: false,
+            rift,
             re_handbook,
-            purge_source_input,
+            rift_source_input,
             proxy_enabled,
             proxy_url_input,
             project_groups: Vec::new(),
@@ -1040,17 +1040,17 @@ impl PiDesktopApp {
             font_scale: self.ui_font_scale.as_key().to_string(),
             sidebar_width: Some(self.sidebar_width),
             inspector_width: Some(self.inspector_width),
-            purge_enabled: self.purge.enabled,
-            purge_source: self.purge.custom_source.clone(),
-            purge_scope: self.purge.scope.key().to_string(),
-            purge_normalize: self.purge.normalize,
-            purge_anchor: self.purge.anchor,
+            rift_enabled: self.rift.enabled,
+            rift_source: self.rift.custom_source.clone(),
+            rift_scope: self.rift.scope.key().to_string(),
+            rift_normalize: self.rift.normalize,
+            rift_anchor: self.rift.anchor,
             re_handbook: self.re_handbook,
-            purge_profiles: self
-                .purge
+            rift_profiles: self
+                .rift
                 .bindings
                 .iter()
-                .map(|row| PurgeProfilePref {
+                .map(|row| RiftProfilePref {
                     family: row.family.key().to_string(),
                     enabled: row.enabled,
                     persona: row.persona.clone(),
@@ -1076,11 +1076,11 @@ impl PiDesktopApp {
 
         // Resolve the bundled extension before moving into the async block:
         // the file is written on demand and the env tells it how to boot.
-        let purge_cfg = self.purge.clone();
-        let mut extra_args = crate::bundled_ext::rift_extension_args(purge_cfg.enabled);
+        let rift_cfg = self.rift.clone();
+        let mut extra_args = crate::bundled_ext::rift_extension_args(rift_cfg.enabled);
         // Both are written on demand; an unwritable agent dir would otherwise
         // fail silently and the session would just look "off".
-        if purge_cfg.enabled && extra_args.is_empty() {
+        if rift_cfg.enabled && extra_args.is_empty() {
             self.show_toast(
                 "内置破甲没能写入磁盘，本会话没有 /rift（检查 agent 目录是否可写）",
                 true,
@@ -1109,8 +1109,8 @@ impl PiDesktopApp {
                 extra_args.push(line);
             }
         }
-        let purge_env = if purge_cfg.enabled {
-            purge_cfg.child_env()
+        let rift_env = if rift_cfg.enabled {
+            rift_cfg.child_env()
         } else {
             Vec::new()
         };
@@ -1124,7 +1124,7 @@ impl PiDesktopApp {
                 // session really got is still resolved from `get_commands`
                 // (see `rift_invocation`) rather than assumed.
                 extra_args,
-                extra_env: purge_env,
+                extra_env: rift_env,
                 runtime: None,
             };
 
@@ -1181,12 +1181,12 @@ impl PiDesktopApp {
                             tab.stream_tool_slots.clear();
                             // New process: session_start has already reset the
                             // extension to its boot state (env, or off).
-                            tab.purge_on = false;
-                            tab.purge_persona = None;
-                            tab.purge_requested = None;
-                            tab.purge_status_text = None;
-                            tab.purge_status_busy = false;
-                            tab.purge_status_pending = false;
+                            tab.rift_on = false;
+                            tab.rift_persona = None;
+                            tab.rift_requested = None;
+                            tab.rift_status_text = None;
+                            tab.rift_status_busy = false;
+                            tab.rift_status_pending = false;
                             if let Some(st) = state {
                                 tab.is_streaming = st.is_streaming;
                                 tab.thinking_level = st.thinking_level;
@@ -1215,7 +1215,7 @@ impl PiDesktopApp {
                             }
                         }
                         if model_known {
-                            app.sync_session_purge(&tab_id_init, cx);
+                            app.sync_session_rift(&tab_id_init, cx);
                         }
                         cx.notify();
                     }
@@ -1311,13 +1311,13 @@ impl PiDesktopApp {
                     ..
                 } => {
                     let is_err = matches!(notify_type, Some(crate::rpc::NotifyType::Error));
-                    let status = parse_purge_status(&message);
+                    let status = parse_rift_status(&message);
                     if let Some(status) = &status {
-                        tab.purge_on = status.enabled;
-                        tab.purge_requested = None;
-                        tab.purge_status_text = Some(status.human.clone());
-                        tab.purge_status_busy = false;
-                        tab.purge_status_pending = false;
+                        tab.rift_on = status.enabled;
+                        tab.rift_requested = None;
+                        tab.rift_status_text = Some(status.human.clone());
+                        tab.rift_status_busy = false;
+                        tab.rift_status_pending = false;
                     }
                     // Status reports belong in the panel. A toast for them never
                     // auto-dismissed and sat on screen for the whole session.
@@ -1340,8 +1340,8 @@ impl PiDesktopApp {
                         // or `off`; that is the whole wire protocol, no text
                         // parsing. `bare` is active, just without a persona.
                         let state = status_text.as_deref().unwrap_or("off");
-                        tab.purge_on = state != "off";
-                        tab.purge_requested = None;
+                        tab.rift_on = state != "off";
+                        tab.rift_requested = None;
                     } else if let Some(txt) = status_text {
                         self.status_toast = Some((format!("{}: {}", status_key, txt), false));
                     }
@@ -1680,22 +1680,22 @@ impl PiDesktopApp {
         }
     }
 
-    fn handle_purge_drawer_action(
+    fn handle_rift_drawer_action(
         &mut self,
-        action: PurgeDrawerAction,
+        action: RiftDrawerAction,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
-            PurgeDrawerAction::Close => {
-                self.purge_drawer_open = false;
+            RiftDrawerAction::Close => {
+                self.rift_drawer_open = false;
                 cx.notify();
             }
-            PurgeDrawerAction::Refresh => {
-                self.query_purge_status(cx);
+            RiftDrawerAction::Refresh => {
+                self.query_rift_status(cx);
             }
-            PurgeDrawerAction::On | PurgeDrawerAction::Bare | PurgeDrawerAction::Off => {
-                let want = matches!(action, PurgeDrawerAction::On);
+            RiftDrawerAction::On | RiftDrawerAction::Bare | RiftDrawerAction::Off => {
+                let want = matches!(action, RiftDrawerAction::On);
                 let tab_id = self.active_tab_id.clone();
                 let Some(invocation) = rift_invocation(self.active_tab()) else {
                     self.show_toast(
@@ -1706,11 +1706,11 @@ impl PiDesktopApp {
                     return;
                 };
                 let command = match action {
-                    PurgeDrawerAction::On => PurgeSessionCommand::On,
-                    PurgeDrawerAction::Bare => PurgeSessionCommand::Bare,
-                    _ => PurgeSessionCommand::Off,
+                    RiftDrawerAction::On => RiftSessionCommand::On,
+                    RiftDrawerAction::Bare => RiftSessionCommand::Bare,
+                    _ => RiftSessionCommand::Off,
                 };
-                self.send_purge_command(
+                self.send_rift_command(
                     &tab_id,
                     command.command(&invocation),
                     Some(want),
@@ -1736,10 +1736,10 @@ impl PiDesktopApp {
                 self.inspector_open = !self.inspector_open;
                 cx.notify();
             }
-            TitlebarAction::TogglePurgeDrawer => {
-                self.purge_drawer_open = !self.purge_drawer_open;
-                if self.purge_drawer_open {
-                    self.query_purge_status(cx);
+            TitlebarAction::ToggleRiftDrawer => {
+                self.rift_drawer_open = !self.rift_drawer_open;
+                if self.rift_drawer_open {
+                    self.query_rift_status(cx);
                 }
                 cx.notify();
             }
@@ -2017,7 +2017,7 @@ impl PiDesktopApp {
                                             );
                                             tab.thinking_level = parsed.thinking_level;
                                         }
-                                        app.sync_session_purge(&tab_id, cx);
+                                        app.sync_session_rift(&tab_id, cx);
                                         cx.notify();
                                     });
                                 }
@@ -2260,7 +2260,7 @@ impl PiDesktopApp {
 
     /// Ask the live session for `/rift status`. Extension commands run
     /// inside pi and answer through `ui.notify`, so this sends no chat turn.
-    fn query_purge_status(&mut self, cx: &mut Context<Self>) {
+    fn query_rift_status(&mut self, cx: &mut Context<Self>) {
         let tab_id = self.active_tab_id.clone();
         let tab = self.active_tab();
         if tab.client.is_none() {
@@ -2276,12 +2276,12 @@ impl PiDesktopApp {
             return;
         };
         if let Some(tab) = self.tab_by_id_mut(&tab_id) {
-            tab.purge_status_busy = true;
-            tab.purge_status_pending = true;
+            tab.rift_status_busy = true;
+            tab.rift_status_pending = true;
         }
-        self.send_purge_command(
+        self.send_rift_command(
             &tab_id,
-            PurgeSessionCommand::Status.command(&invocation),
+            RiftSessionCommand::Status.command(&invocation),
             None,
             true,
             cx,
@@ -2294,9 +2294,9 @@ impl PiDesktopApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                    if tab.purge_status_pending {
-                        tab.purge_status_pending = false;
-                        tab.purge_status_busy = false;
+                    if tab.rift_status_pending {
+                        tab.rift_status_pending = false;
+                        tab.rift_status_busy = false;
                         cx.notify();
                     }
                 }
@@ -2330,8 +2330,8 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    fn set_purge_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.purge.enabled == enabled {
+    fn set_rift_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.rift.enabled == enabled {
             return;
         }
         let cwd = self.active_tab().cwd.clone();
@@ -2342,19 +2342,19 @@ impl PiDesktopApp {
         } else {
             self.tabs
                 .iter()
-                .filter(|tab| tab.purge_on)
+                .filter(|tab| tab.rift_on)
                 .filter_map(|tab| {
                     rift_invocation(tab).map(|invocation| (tab.id.clone(), invocation))
                 })
                 .collect()
         };
-        self.purge.enabled = enabled;
+        self.rift.enabled = enabled;
         self.persist_ui_prefs(cx);
 
         for (id, invocation) in closing {
-            self.send_purge_command(
+            self.send_rift_command(
                 &id,
-                PurgeSessionCommand::Off.command(&invocation),
+                RiftSessionCommand::Off.command(&invocation),
                 Some(false),
                 true,
                 cx,
@@ -2363,7 +2363,7 @@ impl PiDesktopApp {
         if enabled {
             let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
             for id in tab_ids {
-                self.sync_session_purge(&id, cx);
+                self.sync_session_rift(&id, cx);
             }
         }
         self.reload_plugins(&cwd);
@@ -2371,7 +2371,7 @@ impl PiDesktopApp {
             if enabled {
                 "破甲已启用：这个会话立刻套上人设；启动时没加载扩展的话，下个会话才有 /rift"
             } else {
-                "purge 已停用：当前会话已关闭提示词切换，新会话不再加载"
+                "rift 已停用：当前会话已关闭提示词切换，新会话不再加载"
             },
             false,
             cx,
@@ -2385,7 +2385,7 @@ impl PiDesktopApp {
     /// Apply an engine flag to the live session. The env vars in [`child_env`]
     /// only reach sessions spawned after the change, so an already-running tab
     /// needs the command. Quiet: it is a side effect of a settings toggle.
-    fn push_purge_engine_flag(&mut self, arg: String, cx: &mut Context<Self>) {
+    fn push_rift_engine_flag(&mut self, arg: String, cx: &mut Context<Self>) {
         // The flag is a global preference, so every live session gets it.
         let targets: Vec<(String, String)> = self
             .tabs
@@ -2393,11 +2393,11 @@ impl PiDesktopApp {
             .filter_map(|tab| rift_invocation(tab).map(|invocation| (tab.id.clone(), invocation)))
             .collect();
         for (tab_id, invocation) in targets {
-            self.send_purge_command(&tab_id, format!("/{invocation} {arg}"), None, true, cx);
+            self.send_rift_command(&tab_id, format!("/{invocation} {arg}"), None, true, cx);
         }
     }
 
-    fn send_purge_command(
+    fn send_rift_command(
         &mut self,
         tab_id: &str,
         command: String,
@@ -2412,12 +2412,12 @@ impl PiDesktopApp {
             .and_then(|tab| tab.client.clone())
         else {
             if !quiet {
-                self.show_toast("当前会话未连接，无法操作 purge", true, cx);
+                self.show_toast("当前会话未连接，无法操作 rift", true, cx);
             }
             return;
         };
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
-            tab.purge_requested = expect;
+            tab.rift_requested = expect;
         }
         let rt = self.tokio_rt.clone();
         let tab_id = tab_id.to_string();
@@ -2429,17 +2429,17 @@ impl PiDesktopApp {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Err(err)) = rx.await {
-                warn!(error = %err, command = %logged_command, "purge command failed");
+                warn!(error = %err, command = %logged_command, "rift command failed");
                 let _ = this.update(cx, |app, cx| {
                     if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                        if tab.purge_requested == expect {
-                            tab.purge_requested = None;
+                        if tab.rift_requested == expect {
+                            tab.rift_requested = None;
                         }
-                        tab.purge_status_busy = false;
-                        tab.purge_status_pending = false;
+                        tab.rift_status_busy = false;
+                        tab.rift_status_pending = false;
                     }
                     if !quiet {
-                        app.show_toast(format!("purge 命令失败：{err}"), true, cx);
+                        app.show_toast(format!("rift 命令失败：{err}"), true, cx);
                     }
                 });
             }
@@ -2452,8 +2452,8 @@ impl PiDesktopApp {
     /// model gets `off`. Runs as soon as `get_state` names the model, so the
     /// first turn of a new session already uses the right persona; a model
     /// switched mid-session is picked up on the next `get_state`.
-    fn sync_session_purge(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        if !self.purge.enabled {
+    fn sync_session_rift(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if !self.rift.enabled {
             return;
         }
         let agent_dir = pi_config::resolve_agent_dir();
@@ -2463,9 +2463,9 @@ impl PiDesktopApp {
         let Some(invocation) = rift_invocation(tab) else {
             return;
         };
-        let want = self.purge.persona_for(&agent_dir, &tab.model_label);
-        let persona_applied = tab.purge_persona.clone();
-        let switched_on = tab.purge_on && tab.purge_requested.is_none();
+        let want = self.rift.persona_for(&agent_dir, &tab.model_label);
+        let persona_applied = tab.rift_persona.clone();
+        let switched_on = tab.rift_on && tab.rift_requested.is_none();
 
         match want {
             Some(spec) => {
@@ -2478,30 +2478,30 @@ impl PiDesktopApp {
                 // set to `none` asks for no identity at all, which is `bare`
                 // (there is nothing to load).
                 let command = if spec == crate::bundled_ext::BARE_SPEC {
-                    PurgeSessionCommand::Bare.command(&invocation)
+                    RiftSessionCommand::Bare.command(&invocation)
                 } else if persona_changed {
                     format!("/{invocation} on {spec}")
                 } else {
-                    PurgeSessionCommand::On.command(&invocation)
+                    RiftSessionCommand::On.command(&invocation)
                 };
                 if let Some(tab) = self.tab_by_id_mut(tab_id) {
-                    tab.purge_persona = Some(spec);
+                    tab.rift_persona = Some(spec);
                 }
-                self.send_purge_command(tab_id, command, Some(true), true, cx);
+                self.send_rift_command(tab_id, command, Some(true), true, cx);
             }
             None => {
                 // No row covers this model (or its row is off): pi is left
                 // exactly as it is. The extension is still loaded, it just
                 // never touches the prompt.
                 if let Some(tab) = self.tab_by_id_mut(tab_id) {
-                    tab.purge_persona = None;
+                    tab.rift_persona = None;
                 }
                 if !switched_on {
                     return;
                 }
-                self.send_purge_command(
+                self.send_rift_command(
                     tab_id,
-                    PurgeSessionCommand::Off.command(&invocation),
+                    RiftSessionCommand::Off.command(&invocation),
                     Some(false),
                     true,
                     cx,
@@ -2652,7 +2652,7 @@ impl PiDesktopApp {
                 self.settings_active_tab = match tab {
                     CommandSettingsTab::Appearance => SettingsTab::Appearance,
                     CommandSettingsTab::ModelsProviders => SettingsTab::ModelsProviders,
-                    CommandSettingsTab::Purge => SettingsTab::Purge,
+                    CommandSettingsTab::Rift => SettingsTab::Rift,
                     CommandSettingsTab::Plugins => SettingsTab::Plugins,
                     CommandSettingsTab::Skills => SettingsTab::Skills,
                     CommandSettingsTab::Mcp => SettingsTab::Mcp,
@@ -2870,17 +2870,17 @@ impl PiDesktopApp {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |app, cx| match result {
                     Ok(_) => {
-                        // session_start turns purge back to its boot state inside
+                        // session_start turns rift back to its boot state inside
                         // the same process; drop the cached report too.
                         if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                            tab.purge_on = false;
-                            tab.purge_persona = None;
-                            tab.purge_requested = None;
-                            tab.purge_status_text = None;
-                            tab.purge_status_busy = false;
-                            tab.purge_status_pending = false;
+                            tab.rift_on = false;
+                            tab.rift_persona = None;
+                            tab.rift_requested = None;
+                            tab.rift_status_text = None;
+                            tab.rift_status_busy = false;
+                            tab.rift_status_pending = false;
                         }
-                        app.sync_session_purge(&tab_id, cx);
+                        app.sync_session_rift(&tab_id, cx);
                         app.reload_tab_messages(tab_id.clone(), cx);
                         app.refresh_tab_stats(tab_id, cx);
                         app.refresh_sessions(cx);
@@ -2917,7 +2917,7 @@ impl PiDesktopApp {
                         let _ = client.set_model(provider, model_id).await;
                     });
                 }
-                self.sync_session_purge(&tab_id, cx);
+                self.sync_session_rift(&tab_id, cx);
             }
             ModelPickerAction::OpenThirdPartySetup => {
                 self.model_picker_open = false;
@@ -3634,17 +3634,17 @@ impl PiDesktopApp {
                 })
                 .detach();
             }
-            SettingsModalAction::SetPurgeEnabled(enabled) => {
-                self.set_purge_enabled(enabled, cx);
+            SettingsModalAction::SetRiftEnabled(enabled) => {
+                self.set_rift_enabled(enabled, cx);
             }
-            SettingsModalAction::SetPurgeFamilyEnabled(family, enabled) => {
-                if let Some(row) = self.purge.binding_mut(family) {
+            SettingsModalAction::SetRiftFamilyEnabled(family, enabled) => {
+                if let Some(row) = self.rift.binding_mut(family) {
                     row.enabled = enabled;
                 }
                 self.persist_ui_prefs(cx);
                 // The row decides whether this very tab should be on.
                 let tab_id = self.active_tab_id.clone();
-                self.sync_session_purge(&tab_id, cx);
+                self.sync_session_rift(&tab_id, cx);
                 self.show_toast(
                     format!(
                         "{}：{}人设",
@@ -3656,35 +3656,35 @@ impl PiDesktopApp {
                 );
                 cx.notify();
             }
-            SettingsModalAction::SetPurgePersona(persona) => {
+            SettingsModalAction::SetRiftPersona(persona) => {
                 // One picker on the page, applied to every row: which families
                 // are on stays a per-family decision, the identity does not.
                 let label = crate::bundled_ext::describe_persona_spec(&persona);
-                for row in self.purge.bindings.iter_mut() {
+                for row in self.rift.bindings.iter_mut() {
                     row.persona = persona.clone();
                 }
                 self.persist_ui_prefs(cx);
                 let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
                 for tab_id in tab_ids {
-                    self.sync_session_purge(&tab_id, cx);
+                    self.sync_session_rift(&tab_id, cx);
                 }
                 self.show_toast(format!("人设：{label}"), false, cx);
                 cx.notify();
             }
-            SettingsModalAction::SetPurgeScope(all_models) => {
-                self.purge.scope = if all_models {
-                    crate::bundled_ext::PurgeScope::All
+            SettingsModalAction::SetRiftScope(all_models) => {
+                self.rift.scope = if all_models {
+                    crate::bundled_ext::RiftScope::All
                 } else {
-                    crate::bundled_ext::PurgeScope::Custom
+                    crate::bundled_ext::RiftScope::Custom
                 };
                 // Narrowing with every row off would silently switch the
                 // feature off for this very session. Keep what the tab is
                 // using on, so the click means "let me pick", not "off".
                 let mut kept: Option<&'static str> = None;
-                if !all_models && !self.purge.bindings.iter().any(|row| row.enabled) {
+                if !all_models && !self.rift.bindings.iter().any(|row| row.enabled) {
                     let family =
                         crate::bundled_ext::ModelFamily::detect(&self.active_tab().model_label);
-                    if let Some(row) = self.purge.binding_mut(family) {
+                    if let Some(row) = self.rift.binding_mut(family) {
                         row.enabled = true;
                         kept = Some(family.label());
                     }
@@ -3692,25 +3692,25 @@ impl PiDesktopApp {
                 self.persist_ui_prefs(cx);
                 let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
                 for tab_id in tab_ids {
-                    self.sync_session_purge(&tab_id, cx);
+                    self.sync_session_rift(&tab_id, cx);
                 }
                 self.show_toast(
                     match kept {
                         Some(family) => format!(
                             "范围：{}（先把当前模型所在的「{family}」开着，其余保持 pi 原样）",
-                            self.purge.scope.label()
+                            self.rift.scope.label()
                         ),
-                        None => format!("范围：{}", self.purge.scope.label()),
+                        None => format!("范围：{}", self.rift.scope.label()),
                     },
                     false,
                     cx,
                 );
                 cx.notify();
             }
-            SettingsModalAction::SetPurgeNormalize(on) => {
-                self.purge.normalize = on;
+            SettingsModalAction::SetRiftNormalize(on) => {
+                self.rift.normalize = on;
                 self.persist_ui_prefs(cx);
-                self.push_purge_engine_flag(
+                self.push_rift_engine_flag(
                     format!("normalize {}", if on { "on" } else { "off" }),
                     cx,
                 );
@@ -3725,10 +3725,10 @@ impl PiDesktopApp {
                 );
                 cx.notify();
             }
-            SettingsModalAction::SetPurgeAnchor(on) => {
-                self.purge.anchor = on;
+            SettingsModalAction::SetRiftAnchor(on) => {
+                self.rift.anchor = on;
                 self.persist_ui_prefs(cx);
-                self.push_purge_engine_flag(
+                self.push_rift_engine_flag(
                     format!("anchor {}", if on { "refusal" } else { "off" }),
                     cx,
                 );
@@ -3743,17 +3743,17 @@ impl PiDesktopApp {
                 );
                 cx.notify();
             }
-            SettingsModalAction::SavePurgeCustomSource => {
+            SettingsModalAction::SaveRiftCustomSource => {
                 let raw = self
-                    .purge_source_input
+                    .rift_source_input
                     .read(cx)
                     .value()
                     .trim()
                     .to_string();
-                self.purge.custom_source = raw.clone();
+                self.rift.custom_source = raw.clone();
                 self.persist_ui_prefs(cx);
                 let tab_id = self.active_tab_id.clone();
-                self.sync_session_purge(&tab_id, cx);
+                self.sync_session_rift(&tab_id, cx);
                 self.show_toast(
                     if raw.is_empty() {
                         "「自定义文件」的人设路径已清空：用到它的模型会自动关闭".to_string()
@@ -3765,7 +3765,7 @@ impl PiDesktopApp {
                 );
                 cx.notify();
             }
-            SettingsModalAction::RunPurge(command) => {
+            SettingsModalAction::RunRift(command) => {
                 let tab_id = self.active_tab_id.clone();
                 let Some(invocation) = rift_invocation(self.active_tab()) else {
                     self.show_toast(
@@ -3776,15 +3776,15 @@ impl PiDesktopApp {
                     return;
                 };
                 let expect = match command {
-                    PurgeSessionCommand::On => Some(true),
-                    PurgeSessionCommand::Off => Some(false),
+                    RiftSessionCommand::On => Some(true),
+                    RiftSessionCommand::Off => Some(false),
                     _ => None,
                 };
-                if matches!(command, PurgeSessionCommand::Status) {
-                    self.query_purge_status(cx);
+                if matches!(command, RiftSessionCommand::Status) {
+                    self.query_rift_status(cx);
                     return;
                 }
-                self.send_purge_command(&tab_id, command.command(&invocation), expect, false, cx);
+                self.send_rift_command(&tab_id, command.command(&invocation), expect, false, cx);
             }
             SettingsModalAction::SelectPlugin(id) => {
                 self.plugin_selected = Some(id);
@@ -4051,7 +4051,7 @@ impl PiDesktopApp {
     }
 }
 
-impl Render for PiDesktopApp {
+impl Render for RiftAgentApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = PiPalette::from_app(cx);
         let active_tab = self.active_tab();
@@ -4352,8 +4352,8 @@ impl Render for PiDesktopApp {
                     sidebar_open: self.sidebar_open,
                     inspector_open: self.inspector_open,
                     changes_count,
-                    purge_drawer_open: self.purge_drawer_open,
-                    purge_on: self.active_tab().purge_on,
+                    rift_drawer_open: self.rift_drawer_open,
+                    rift_on: self.active_tab().rift_on,
                 },
                 cx,
                 Self::handle_titlebar_action,
@@ -4489,16 +4489,16 @@ impl Render for PiDesktopApp {
                         ))
                     }),
             )
-            .when(self.purge_drawer_open, |this| {
+            .when(self.rift_drawer_open, |this| {
                 let tab = self.active_tab();
-                let status = tab.purge_status_text.as_deref();
-                this.child(render_purge_drawer(
-                    PurgeDrawerProps {
+                let status = tab.rift_status_text.as_deref();
+                this.child(render_rift_drawer(
+                    RiftDrawerProps {
                         status_text: status,
-                        busy: tab.purge_status_busy,
+                        busy: tab.rift_status_busy,
                     },
                     cx,
-                    Self::handle_purge_drawer_action,
+                    Self::handle_rift_drawer_action,
                 ))
             })
             // Floating Toast Pill (top-right, auto-dismissed)
@@ -4645,19 +4645,19 @@ impl Render for PiDesktopApp {
                         plugin_busy: self.plugin_busy,
                         plugin_add_open: self.plugin_add_open,
                         plugin_install_input: &self.plugin_install_input,
-                        purge_status: self.active_tab().purge_status_text.as_deref(),
-                        purge_status_busy: self.active_tab().purge_status_busy,
+                        rift_status: self.active_tab().rift_status_text.as_deref(),
+                        rift_status_busy: self.active_tab().rift_status_busy,
                         re_handbook: self.re_handbook,
-                        purge_enabled: self.purge.enabled,
-                        purge_scope_all: self.purge.scope
-                            == crate::bundled_ext::PurgeScope::All,
-                        purge_bindings: &self.purge.bindings,
-                        purge_normalize: self.purge.normalize,
-                        purge_anchor: self.purge.anchor,
-                        purge_custom_source: &self.purge.custom_source,
-                        purge_source_input: &self.purge_source_input,
-                        purge_active_model: self.active_tab().model_label.as_str(),
-                        purge_session_on: self.active_tab().purge_on,
+                        rift_enabled: self.rift.enabled,
+                        rift_scope_all: self.rift.scope
+                            == crate::bundled_ext::RiftScope::All,
+                        rift_bindings: &self.rift.bindings,
+                        rift_normalize: self.rift.normalize,
+                        rift_anchor: self.rift.anchor,
+                        rift_custom_source: &self.rift.custom_source,
+                        rift_source_input: &self.rift_source_input,
+                        rift_active_model: self.active_tab().model_label.as_str(),
+                        rift_session_on: self.active_tab().rift_on,
                         workspace_label: &workspace_label,
                         mcp_servers: &mcp_items,
                         mcp_selected: mcp_selected_ref,
@@ -5088,7 +5088,7 @@ fn rift_invocation(tab: &TabSession) -> Option<String> {
 /// …
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PurgeStatus {
+struct RiftStatus {
     /// `persona` (a persona owns the identity slot), `bare` (no identity at
     /// all, the rest of pi's prompt intact) or `off` (prompt untouched).
     state: String,
@@ -5104,14 +5104,14 @@ struct PurgeStatus {
     human: String,
 }
 
-fn parse_purge_status(message: &str) -> Option<PurgeStatus> {
+fn parse_rift_status(message: &str) -> Option<RiftStatus> {
     let marker = format!("{} status:", crate::bundled_ext::RIFT_COMMAND);
     let mut lines = message.lines();
     let line = lines.find(|line| line.trim_start().starts_with(&marker))?;
     let fields = line.trim_start()[marker.len()..].trim();
 
     let mut state = None;
-    let mut status = PurgeStatus {
+    let mut status = RiftStatus {
         state: String::new(),
         enabled: false,
         source: None,
@@ -5398,7 +5398,7 @@ fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
 fn apply_font_scale(
     scale: UiFontScale,
     window: &mut Window,
-    cx: &mut Context<PiDesktopApp>,
+    cx: &mut Context<RiftAgentApp>,
 ) {
     let rem_px = scale.rem_px();
     window.set_rem_size(px(rem_px));
@@ -5542,14 +5542,14 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::parse_purge_status;
+    use super::parse_rift_status;
 
     #[test]
-    fn purge_status_parses_the_machine_line_and_keeps_human_lines() {
+    fn rift_status_parses_the_machine_line_and_keeps_human_lines() {
         let report = "rift status: state=persona source=file chars=812 cut=identity,docs boot=off
 状态: 人设接管（…）（仅本会话）
 人设: C:/prompts/me.md  812 字符";
-        let status = parse_purge_status(report).expect("machine line");
+        let status = parse_rift_status(report).expect("machine line");
         assert_eq!(status.state, "persona");
         assert!(status.enabled);
         assert_eq!(status.source.as_deref(), Some("file"));
@@ -5562,33 +5562,33 @@ mod tests {
 
     #[test]
     fn bare_is_active_but_not_a_persona() {
-        let bare = parse_purge_status("rift status: state=bare source=embedded chars=0")
+        let bare = parse_rift_status("rift status: state=bare source=embedded chars=0")
             .expect("bare report");
         assert_eq!(bare.state, "bare");
         // The extension is working (pi's identity is gone), so the switch is on.
         assert!(bare.enabled);
         assert!(bare.human.contains("无身份"));
 
-        let off = parse_purge_status("rift status: state=off").expect("off report");
+        let off = parse_rift_status("rift status: state=off").expect("off report");
         assert!(!off.enabled);
         assert!(off.human.contains("关闭"));
     }
 
     #[test]
-    fn non_purge_messages_are_not_status_reports() {
+    fn non_rift_messages_are_not_status_reports() {
         // Error notices (bad persona path, empty file) must reach a toast.
-        assert!(parse_purge_status("切换失败：文件不存在: C:/nope.md").is_none());
-        assert!(parse_purge_status("pi-purge status: state=persona").is_none());
+        assert!(parse_rift_status("切换失败：文件不存在: C:/nope.md").is_none());
+        assert!(parse_rift_status("pi-purge status: state=persona").is_none());
         // The upstream's own report is not ours.
-        assert!(parse_purge_status("purge status: state=persona").is_none());
+        assert!(parse_rift_status("purge status: state=persona").is_none());
         // A machine line without a state is not an answer.
-        assert!(parse_purge_status("rift status: mode=strict").is_none());
+        assert!(parse_rift_status("rift status: mode=strict").is_none());
         // Fields may arrive in any order and unknown keys are ignored.
-        let status = parse_purge_status("rift status: source=file state=persona who=knows")
+        let status = parse_rift_status("rift status: source=file state=persona who=knows")
             .expect("reordered report");
         assert_eq!(status.state, "persona");
         // The pre-0.4 spelling still parses.
-        let legacy = parse_purge_status("rift status: enabled=on mode=strict")
+        let legacy = parse_rift_status("rift status: enabled=on mode=strict")
             .expect("legacy report");
         assert!(legacy.enabled);
     }

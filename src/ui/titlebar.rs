@@ -40,7 +40,7 @@ pub enum TitlebarAction {
     OpenCommandSearch,
     ToggleInspector,
     /// Open or close the right-hand rift status drawer.
-    TogglePurgeDrawer,
+    ToggleRiftDrawer,
     PickWorkspace,
 }
 
@@ -51,9 +51,9 @@ pub struct TitlebarViewProps<'a> {
     pub sidebar_open: bool,
     pub inspector_open: bool,
     pub changes_count: usize,
-    pub purge_drawer_open: bool,
+    pub rift_drawer_open: bool,
     /// Extension last reported the session switch as on.
-    pub purge_on: bool,
+    pub rift_on: bool,
 }
 
 pub fn render_titlebar<V: 'static>(
@@ -66,7 +66,7 @@ pub fn render_titlebar<V: 'static>(
     let on_toggle_sidebar = on_action.clone();
     let on_cmd_search = on_action.clone();
     let on_toggle_inspector = on_action.clone();
-    let on_toggle_purge = on_action.clone();
+    let on_toggle_rift = on_action.clone();
     let on_pick_workspace = on_action.clone();
     let active_tab = props
         .tabs
@@ -197,7 +197,7 @@ pub fn render_titlebar<V: 'static>(
                     on_cmd_search(this, TitlebarAction::OpenCommandSearch, window, cx);
                 })),
             )
-            // Right: Workspace badge, Git branch chip, Purge & Inspector toggles
+            // Right: Workspace badge, Git branch chip, Rift & Inspector toggles
             .child(
                 div()
                     .flex()
@@ -274,29 +274,29 @@ pub fn render_titlebar<V: 'static>(
                     )
                     .child(
                         div()
-                            .id("toggle-purge-drawer-btn")
+                            .id("toggle-rift-drawer-btn")
                             .flex()
                             .items_center()
                             .justify_center()
                             .w(px(28.0))
                             .h(px(28.0))
                             .rounded(radius_sm())
-                            .bg(if props.purge_drawer_open {
+                            .bg(if props.rift_drawer_open {
                                 palette.active_tab_bg
-                            } else if props.purge_on {
+                            } else if props.rift_on {
                                 palette.accent_soft
                             } else {
                                 gpui_kit::transparent_black()
                             })
                             .border_1()
-                            .border_color(if props.purge_drawer_open {
+                            .border_color(if props.rift_drawer_open {
                                 palette.border
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .text_color(if props.purge_on {
+                            .text_color(if props.rift_on {
                                 palette.accent
-                            } else if props.purge_drawer_open {
+                            } else if props.rift_drawer_open {
                                 palette.text_primary
                             } else {
                                 palette.text_secondary
@@ -311,12 +311,7 @@ pub fn render_titlebar<V: 'static>(
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                on_toggle_purge(
-                                    this,
-                                    TitlebarAction::TogglePurgeDrawer,
-                                    window,
-                                    cx,
-                                );
+                                on_toggle_rift(this, TitlebarAction::ToggleRiftDrawer, window, cx);
                             }))
                             .child(Icon::new(IconName::CircleCheck).xsmall()),
                     )

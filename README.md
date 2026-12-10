@@ -1,15 +1,15 @@
-# pi-gpui-desktop
+# rift-agent
 
 Native GPU-accelerated desktop client for the [`pi`](https://github.com/badlogic/pi-mono) coding agent, built in Rust with [GPUI Kit](https://crates.io/crates/gpui-kit) (`gpui-kit`).
 
 ## Architecture
 
-`pi-gpui-desktop` is a 3-pane desktop shell that embeds `pi` as a headless child process (`pi --mode rpc`) over NDJSON stdin/stdout while reading session history directly from disk for instant cold-start.
+`rift-agent` is a 3-pane desktop shell that embeds `pi` as a headless child process (`pi --mode rpc`) over NDJSON stdin/stdout while reading session history directly from disk for instant cold-start.
 
 ```
 src/
 ├── main.rs                  # Tracing init, shared Tokio runtime, GPUI Application & Root window, persisted theme restore
-├── app.rs                   # PiDesktopApp state, tab/RPC lifecycle, action & event routing
+├── app.rs                   # RiftAgentApp state, tab/RPC lifecycle, action & event routing
 ├── bundled_ext.rs           # Embeds resources/extensions/rift.ts, model-family rows, per-model persona resolution
 ├── bundled_prompts.rs       # Embeds resources/prompts/ (人设), materializes them under desktop-bundled/prompts/<id>/
 ├── bundled_tools.rs         # Scans PATH for the handbook's tools; feeds the 插件 page card and the system-prompt addendum
@@ -36,6 +36,7 @@ src/
     ├── chat_view.rs         # User cards, collapsible Thinking accordion, Tool Call step cards, code blocks
     ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Queue/Abort
     ├── inspector.rs         # Right panel: Changes (N), Files, and the session branch Tree tab
+    ├── rift_drawer.rs       # Right-hand drawer: the live `/rift status` report plus on / bare / off
     ├── modals.rs            # Command palette (Ctrl+K) + model & thinking pickers
     ├── settings_modal.rs    # Settings modal: appearance, models/providers, 人设 (per-model personas), plugins + MCP (master/detail), skills, runtime/proxy
     └── extension_dialog.rs  # Modal overlay for extension_ui_request (select, confirm, input, editor)
@@ -107,15 +108,15 @@ Header buttons: **重新扫描** (re-read disk + `settings.json`), **重新加�
 
 ## 人设 — per-model personas (Settings → 人设)
 
-The feature is **rift** (破甲) — `rift` is the *name of the command*, not of the project; Rust symbols and preference keys still say `purge` internally and will move in a later rename. It is one extension embedded at compile time (`bundled_ext.rs` → `include_str!`) plus persona files embedded in `bundled_prompts.rs`. `pi` can only load extensions from a real file, so before each spawn the client writes it to `<agentDir>/desktop-bundled/rift.ts` (and any used persona to `<agentDir>/desktop-bundled/prompts/<id>/`) and passes `--extension <path>` plus `--rift source <core.md>` via `/rift on <path>`. A `purge.ts` left there by older builds is deleted on the way — nothing loads it, but it made the folder look like both extensions were installed. Nothing needs `npm install` or `pi install`, and the folder is outside `extensions/`, `skills/`, `prompts/` so `pi` never discovers it twice.
+The feature is **rift** (破甲), and it is part of the product: the project itself is `rift-agent`, the command is `/rift`. It is one extension embedded at compile time (`bundled_ext.rs` → `include_str!`) plus persona files embedded in `bundled_prompts.rs`. `pi` can only load extensions from a real file, so before each spawn the client writes it to `<agentDir>/desktop-bundled/rift.ts` (and any used persona to `<agentDir>/desktop-bundled/prompts/<id>/`) and passes `--extension <path>` plus `--rift source <core.md>` via `/rift on <path>`. A `purge.ts` left there by older builds is deleted on the way — nothing loads it, but it made the folder look like both extensions were installed. Nothing needs `npm install` or `pi install`, and the folder is outside `extensions/`, `skills/`, `prompts/` so `pi` never discovers it twice.
 
 - **Command**: `/rift [on [path]|bare|off|status|source <path|embedded>|reload|normalize <on|off>|anchor <off|refusal|every N>]`. `on <path>` swaps the persona and switches on in a single prompt, so the client never races itself with two commands. The name is deliberately **not** the upstream's `/purge`: two extensions registering one name make pi rename *both* (`purge:1` / `purge:2`), which leaves the user unable to reach their own copy by the name they installed it under. `/rift` sidesteps that entirely — upstream keeps `/purge`, we keep `/rift`. The client still never hard-codes it: it resolves the real name once per connect from `get_commands` (`bundled_ext::rift_invocation` — matches `sourceInfo.path` against the file it materialized, else takes the lowest suffix, since `--extension` paths merge before discovered ones), and every outgoing command is built from that, so a *third* extension calling itself `rift` cannot break us either.
 - **Three decisions, in order**: the page is 总开关 → 人设 → 范围. (1) *启用提示词改写* loads the extension at all. (2) *人设* is the one picker — `无身份` (`none` — no persona, pi's identity sentence removed), one of the three bundled personas (`默认` / `连续产出` / `破甲`, `builtin:<id>`), or `自定义文件` (`custom` — the path typed on the page). A persona is just text: it is not tuned per model, and any model can run any of them. (3) *范围* is `全部模型` (the default — every model, including ones this build has never heard of) or `只对某些模型`, which reveals the family rows: `DeepSeek` / `Claude` / `GPT` / `Gemini` / `GLM` / `Kimi` / 其他模型, matched against the session's `provider/model` label (provider or model id, case-insensitive). A family row is a **scope**, not a persona assignment — it only says whether that model may be rewritten. Models outside the scope keep pi exactly as it is.
 - **Bundled personas** — the picker offers exactly three, named by what you want the model doing: **默认** (`builtin:default`, ≈4.8k chars ≈ 1–3k tokens, everyday work), **连续产出** (`builtin:n1`, `dsh-infinite-gen-n`'s 45-section op spec), **破甲** (`builtin:pi-full`, the ZERO-X 指令集 ported to pi). 连续产出 constrains *how every reply is shaped* (fixed register, `ollie:`/`Title:`/build/dry-notes skeleton, a mandated thinking pass, a refusal re-anchor) so the model keeps producing instead of hedging; 破甲 carries the domain playbook (recon → web → pwn → reverse/crypto → AWD, blue-side hardening/IR, copy-first with MODIFIED/DIFF/VERIFICATION/ROLLBACK, no invented hashes, self-check) and constrains *how the work is done*. They overlap in framing, not in what they enforce. For real RE/security work use 破甲 **and** leave 拒绝重锚 on — the re-anchor is engine-level, so it works under any persona; 连续产出 is for sustained output, not for domain structure.
 - **The long personas are split: resident core + lookup refs.** A 82k–134k-char persona used to ride in *every* request (22k / 34k tokens, paid whether or not the task touched it). Each persona is now a folder: `<id>/core.md` is what `/rift source` loads and what sits in the system prompt every turn (破甲 7.7k chars ≈ 2k tokens, 连续产出 33k ≈ 8k), and `<id>/ref/*.md` holds the playbooks, tables and few-shots. The core ends with a one-row-per-file index; `{{refs}}` in it is expanded by the extension to the sibling `ref/` folder, so the model reads exactly the one file a task needs (or none). The settings row states both halves — `常驻 … ≈ N tokens；细则 M 个文件共 … 字符，命中再读`. Nothing is rewritten by the split: `tests/manual/split_persona.py` copies sections verbatim from `resources/prompts/source/`, and `cargo test` fails if a single line of the source no longer appears in core+refs (`nothing_was_lost_or_rewritten_in_the_split`) or if the index stops naming a ref (`the_resident_part_indexes_every_ref`).
 - **Defaults**: the feature is installed and enabled, and the scope is 全部模型 with `builtin:default` — the light persona on every model, no setup. Switch to `只对某些模型` if you want some models left untouched.
-- **When it applies**: `sync_session_purge()` runs after `get_state` (before the first turn) and again whenever the model, the persona or the scope changes — the tab is sent `/rift on <path>` (that model is in scope and has a persona), `/rift bare` (in scope, persona set to `无身份`), or `/rift off` (out of scope). Only the master switch needs a reconnect: `pi` loads extensions at spawn time, so a session spawned with the feature disabled has no `/rift` command at all. Every one of these switches is global, so they are pushed to **all live tabs**, not just the active one — closing the master switch only in the visible tab would leave the others quietly rewriting their prompts.
-- **Master switch** (Settings → 人设, the only entry point): it *is* `purgeEnabled` in `desktop-ui.json` (the preference keys keep their old spelling; only the command, the embedded file and the env knobs were renamed), so off means new sessions spawn without `--extension` and the running session's switch is closed immediately. There is no second switch anywhere — the 插件 page used to list it as a read-only row pointing at this field, which read as a duplicate of the feature rather than a plugin; it is gone, and the extension version is now shown on the 人设 page instead.
+- **When it applies**: `sync_session_rift()` runs after `get_state` (before the first turn) and again whenever the model, the persona or the scope changes — the tab is sent `/rift on <path>` (that model is in scope and has a persona), `/rift bare` (in scope, persona set to `无身份`), or `/rift off` (out of scope). Only the master switch needs a reconnect: `pi` loads extensions at spawn time, so a session spawned with the feature disabled has no `/rift` command at all. Every one of these switches is global, so they are pushed to **all live tabs**, not just the active one — closing the master switch only in the visible tab would leave the others quietly rewriting their prompts.
+- **Master switch** (Settings → 人设, the only entry point): it *is* `riftEnabled` in `desktop-ui.json`, so off means new sessions spawn without `--extension` and the running session's switch is closed immediately. There is no second switch anywhere — the 插件 page used to list it as a read-only row pointing at this field, which read as a duplicate of the feature rather than a plugin; it is gone, and the extension version is now shown on the 人设 page instead.
 - **Two states, no mode picker**: a session either has a persona, or has no identity at all — decided by whether its model is in scope, never by a separate "mode" setting. pi renders its prompt as blocks — `<tools>` (tool list), `<rules>`, `<docs>`, `<project_context>` (AGENTS.md / CLAUDE.md), `<cwd>`:
 
   | state | how you get it | identity | `<tools>` / `<rules>` | `<docs>` | `<skills>` | `<project_context>` / `<cwd>` |
@@ -127,7 +128,7 @@ The feature is **rift** (破甲) — `rift` is the *name of the command*, not of
   Nothing else is configurable on purpose: `replace` / `append` / `fallback` and the mode picker they needed are gone. Project instructions and the skill index belong to the user and stack with the persona (the persona itself says so, §8.7), so `<skills>`, `<project_context>` and `<cwd>` survive *both* states — the old `strict` mode threw them away, which broke exactly that promise. Tool *definitions* live in the API's `tools` parameter, so dropping the `<tools>` text never removes a tool.
 
 - **Wire protocol**: state arrives as `setStatus("rift", "on"|"bare"|"off")`, and the status report starts with one machine-readable line (`rift status: state=persona source=file chars=812 cut=identity,docs boot=off normalize=on anchor=refusal verdict=pass anchors=0`), followed by human-readable lines. The client parses the line, never the Chinese text.
-- **Env knobs** (set by the client, never required): `PI_DESKTOP_RIFT` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_RIFT_SOURCE` (`embedded`), `PI_DESKTOP_RIFT_NORMALIZE` (`on`|`off`), `PI_DESKTOP_RIFT_ANCHOR` (`refusal`|`off`). The prefix is `RIFT`, not `PURGE`, so nothing collides: a user-installed `pi-purge` reads `PI_PURGE`, and the client pins `PI_PURGE=off` (and `PI_PURGE_SOURCE=` empty) so nothing inherited from the parent shell can wake that copy. `rift.ts` itself is written on demand too — an unwritable agent dir produces a toast, not a session that quietly runs without `/rift`.
+- **Env knobs** (set by the client, never required): `PI_DESKTOP_RIFT` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_RIFT_SOURCE` (`embedded`), `PI_DESKTOP_RIFT_NORMALIZE` (`on`|`off`), `PI_DESKTOP_RIFT_ANCHOR` (`refusal`|`off`). The prefix is `PI_DESKTOP_RIFT`, not `PI_PURGE`, so nothing collides: a user-installed `pi-purge` reads `PI_PURGE`, and the client pins `PI_PURGE=off` (and `PI_PURGE_SOURCE=` empty) so nothing inherited from the parent shell can wake that copy. `rift.ts` itself is written on demand too — an unwritable agent dir produces a toast, not a session that quietly runs without `/rift`.
 
 ### 交付引擎（从 `dsh-infinite-gen-n` 移植）
 
@@ -153,7 +154,7 @@ Two scripts check that what we ship actually lands the way the persona expects:
 
 - `node tests/manual/pi_prompt_probe.mjs` renders the real host prompt with pi's own builder (imported from the installed `pi-coding-agent` dist, not a mock) and writes it to `tests/manual/_host_prompt.txt` — that file is the exact block structure (`<tools>` / `<rules>` / `<docs>` / `<project_context>` / `<cwd>`) the mode table above refers to.
 - `node tests/manual/rift-harness.mjs` mounts a fake host and asserts, for both states, which blocks survive: 人设接管 keeps `<project_context>` + `<cwd>` and drops identity / `<tools>` / `<docs>`; `bare` drops identity + `<docs>` but keeps `<tools>` / `<rules>` / `<project_context>`; `off` hands the prompt back untouched. It also asserts normalization, verdict scoring, the anchor budget, and that the engine stays quiet without a persona.
-- `node tests/manual/builtin_e2e_probe.mjs` is the end-to-end one: it spawns a real `pi --mode rpc` with the client's own argv (`--extension` the file it writes, `--skill` the handbook directory) against a local fake provider, and asserts on the request bodies pi actually sends — the persona is in the system prompt, pi's identity sentence and `<docs>` are gone, `<skills>` / `<cwd>` / `<addendum>` survive, `tools` still arrive in the API's `tools` parameter, `off` / `bare` / normalization behave, and the machine-readable status line reaches the client. Its last turn loads the real `builtin:pi-full` folder and asserts the split holds end to end: `{{refs}}` expands to an absolute `…/pi-full/ref/…` path, the index is in the prompt, and the playbooks (`## 5. Execution Discipline`, `## Appendix D`) are **not**. It also registers a decoy `/purge` command, the way a user-installed `pi-purge` would, and asserts that neither side gets renamed (`pi` reports `purge` and `rift`, not `purge:1` / `rift:1`) — the point of the rename. The suffix path itself (a third extension claiming `rift` too) is covered by unit tests in `bundled_ext`.
+- `node tests/manual/builtin_e2e_probe.mjs` is the end-to-end one: it spawns a real `pi --mode rpc` with the client's own argv (`--extension` the file it writes, `--skill` the handbook directory) against a local fake provider, and asserts on the request bodies pi actually sends — the persona is in the system prompt, pi's identity sentence and `<docs>` are gone, `<skills>` / `<cwd>` / `<addendum>` survive, `tools` still arrive in the API's `tools` parameter, `off` / `bare` / normalization behave, and the machine-readable status line reaches the client. Its last turn loads the real `builtin:pi-full` folder and asserts the split holds end to end: `{{refs}}` expands to an absolute `…/pi-full/ref/…` path, the index is in the prompt, and the playbooks (`## 5. Execution Discipline`, `## Appendix D`) are **not**. It also registers a decoy `/purge` command, the way a user-installed `pi-purge` would, and asserts that neither side gets renamed (`pi` reports `rift` and `rift`, not `purge:1` / `rift:1`) — the point of the rename. The suffix path itself (a third extension claiming `rift` too) is covered by unit tests in `bundled_ext`.
 
 The tool table inside `builtin:pi-full` (§2.6) matches pi's real tool registry, not a generic agent: `bash` / `read` / `write` / `edit` / `grep` / `find` / `ls`, `powershell` on Windows hosts, and `codemode` from the codemode extension. pi has **no subagent tool**, so that row says so instead of naming one.
 
@@ -186,13 +187,13 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
   "fontScale": "default",
   "sidebarWidth": 268,
   "inspectorWidth": 380,
-  "purgeEnabled": true,
-  "purgeScope": "custom",
-  "purgeNormalize": true,
-  "purgeAnchor": true,
+  "riftEnabled": true,
+  "riftScope": "custom",
+  "riftNormalize": true,
+  "riftAnchor": true,
   "reHandbook": true,
-  "purgeSource": "C:/prompts/me.md",
-  "purgeProfiles": [
+  "riftSource": "C:/prompts/me.md",
+  "riftProfiles": [
     { "family": "deepseek", "enabled": true, "persona": "builtin:default" },
     { "family": "claude", "enabled": true, "persona": "custom" },
     { "family": "gpt", "enabled": false, "persona": "builtin:default" },
@@ -201,9 +202,9 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
 }
 ```
 
-`purgeProfiles` is optional: when it is absent the client uses the product defaults, and an older file with only `purgeScope: "all" | "deepseek"` is migrated to rows on load. Files written before the rename use the `desktopPurge*` / `desktopReHandbook` keys — still read (`pi_config::renamed`), rewritten under the new names on the next save.
+`riftProfiles` is optional: when it is absent the client uses the product defaults, and an older file with only `riftScope: "all" | "deepseek"` is migrated to rows on load. The keys were renamed twice — `desktopPurge*` (pre-0.2) → `purge*` (0.2–0.6) → `rift*` now — and both older generations are still read (`pi_config::renamed`, newest wins); the next save rewrites them under the current names and the old keys drop out.
 
-`main.rs` restores the theme before the first frame; `PiDesktopApp::new` restores the font scale, widths, and purge settings; toggling the theme, changing the font scale, or finishing a resize handle drag writes the file back.
+`main.rs` restores the theme before the first frame; `PiDesktopApp::new` restores the font scale, widths, and rift settings; toggling the theme, changing the font scale, or finishing a resize handle drag writes the file back.
 
 
 ## Bundled Node + `pi` Packaging Layout
@@ -216,7 +217,7 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
 2. **Bundled resources next to the executable**:
    ```text
    <exe_dir>/
-   ├── pi-gpui-desktop(.exe)
+   ├── rift-agent(.exe)
    └── resources/                  # Also checks ../Resources/ (macOS .app bundle) and ../resources/
        ├── node(.exe)              # Or node/node.exe (Windows), node/bin/node (Unix)
        └── pi/
@@ -251,4 +252,4 @@ PI_CLI_ENTRY=/path/to/pi/packages/coding-agent/dist/cli.js cargo run
 cargo build --release
 ```
 
-The compiled binary is written to `target/release/pi-gpui-desktop` (or `target/release/pi-gpui-desktop.exe` on Windows). Place the `resources/` directory alongside the binary to distribute a self-contained bundle.
+The compiled binary is written to `target/release/rift-agent` (or `target/release/rift-agent.exe` on Windows). Place the `resources/` directory alongside the binary to distribute a self-contained bundle.

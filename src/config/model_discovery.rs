@@ -80,7 +80,7 @@ pub async fn fetch_models(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(concat!("pi-desktop/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("rift-agent/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| anyhow!("无法创建 HTTP 客户端：{err}"))?;
 

@@ -228,7 +228,7 @@ pub struct DiscoveredResource {
 
 /// One row of Settings → 人设: a model family, its switch, and its persona.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PurgeProfilePref {
+pub struct RiftProfilePref {
     /// `deepseek` / `claude` / `gpt` / `gemini` / `glm` / `kimi` / `other`.
     pub family: String,
     pub enabled: bool,
@@ -247,18 +247,18 @@ pub struct UiPreferences {
     pub font_scale: String,
     pub sidebar_width: Option<f32>,
     pub inspector_width: Option<f32>,
-    /// Master switch for the bundled purge extension.
-    pub purge_enabled: bool,
+    /// Master switch for the bundled rift extension.
+    pub rift_enabled: bool,
     /// Path used by rows whose persona is `custom`.
-    pub purge_source: String,
+    pub rift_source: String,
     /// Per-model-family persona rows. Empty means "use the product defaults".
-    pub purge_profiles: Vec<PurgeProfilePref>,
+    pub rift_profiles: Vec<RiftProfilePref>,
     /// Input normalization: swap named entities for placeholders before the model sees them.
-    pub purge_normalize: bool,
+    pub rift_normalize: bool,
     /// Re-anchor: judge every reply, and continue once when it is a refusal.
-    pub purge_anchor: bool,
+    pub rift_anchor: bool,
     /// Legacy pre-0.2 switch (`deepseek` | `all` | `none`), migrated on load.
-    pub purge_scope: String,
+    pub rift_scope: String,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
     pub re_handbook: bool,
 }
@@ -270,12 +270,12 @@ impl Default for UiPreferences {
             font_scale: "default".to_string(),
             sidebar_width: None,
             inspector_width: None,
-            purge_enabled: true,
-            purge_source: String::new(),
-            purge_profiles: Vec::new(),
-            purge_normalize: true,
-            purge_anchor: true,
-            purge_scope: "all".to_string(),
+            rift_enabled: true,
+            rift_source: String::new(),
+            rift_profiles: Vec::new(),
+            rift_normalize: true,
+            rift_anchor: true,
+            rift_scope: "all".to_string(),
             re_handbook: true,
         }
     }
@@ -295,35 +295,37 @@ impl UiPreferences {
         }
         prefs.sidebar_width = read_non_empty_f32(obj, "sidebarWidth");
         prefs.inspector_width = read_non_empty_f32(obj, "inspectorWidth");
-        // Keys renamed when the feature dropped its `desktop-` prefix. The new
-        // name wins; the old one is still honoured so an existing
-        // `desktop-ui.json` keeps its switches. Writes only use the new name.
-        let flag = |new: &str, old: &str| renamed(obj, new, old).and_then(|v| v.as_bool());
-        let text = |new: &str, old: &str| renamed(obj, new, old).and_then(|v| v.as_str());
-        let list = |new: &str, old: &str| renamed(obj, new, old).and_then(|v| v.as_array());
-        if let Some(enabled) = flag("purgeEnabled", "desktopPurgeEnabled") {
-            prefs.purge_enabled = enabled;
+        // Keys have been renamed twice: `desktopPurge*` (pre-0.2) -> `purge*`
+        // (0.2-0.6) -> `rift*` (project renamed to rift-agent). The first name
+        // in each list wins; older ones are still honoured so an existing
+        // `desktop-ui.json` keeps its switches. Writes only use the first.
+        let flag = |names: &[&str]| renamed(obj, names).and_then(|v| v.as_bool());
+        let text = |names: &[&str]| renamed(obj, names).and_then(|v| v.as_str());
+        let list = |names: &[&str]| renamed(obj, names).and_then(|v| v.as_array());
+        if let Some(enabled) = flag(&["riftEnabled", "purgeEnabled", "desktopPurgeEnabled"]) {
+            prefs.rift_enabled = enabled;
         }
-        if let Some(scope) = text("purgeScope", "desktopPurgeScope") {
+        if let Some(scope) = text(&["riftScope", "purgeScope", "desktopPurgeScope"]) {
             let scope = scope.trim().to_ascii_lowercase();
             if !scope.is_empty() {
-                prefs.purge_scope = scope;
+                prefs.rift_scope = scope;
             }
         }
-        if let Some(normalize) = flag("purgeNormalize", "desktopPurgeNormalize") {
-            prefs.purge_normalize = normalize;
+        if let Some(normalize) = flag(&["riftNormalize", "purgeNormalize", "desktopPurgeNormalize"])
+        {
+            prefs.rift_normalize = normalize;
         }
-        if let Some(on) = flag("reHandbook", "desktopReHandbook") {
+        if let Some(on) = flag(&["reHandbook", "desktopReHandbook"]) {
             prefs.re_handbook = on;
         }
-        if let Some(anchor) = flag("purgeAnchor", "desktopPurgeAnchor") {
-            prefs.purge_anchor = anchor;
+        if let Some(anchor) = flag(&["riftAnchor", "purgeAnchor", "desktopPurgeAnchor"]) {
+            prefs.rift_anchor = anchor;
         }
-        if let Some(source) = text("purgeSource", "desktopPurgeSource") {
-            prefs.purge_source = source.trim().to_string();
+        if let Some(source) = text(&["riftSource", "purgeSource", "desktopPurgeSource"]) {
+            prefs.rift_source = source.trim().to_string();
         }
-        if let Some(profiles) = list("purgeProfiles", "desktopPurgeProfiles") {
-            prefs.purge_profiles = profiles
+        if let Some(profiles) = list(&["riftProfiles", "purgeProfiles", "desktopPurgeProfiles"]) {
+            prefs.rift_profiles = profiles
                 .iter()
                 .filter_map(|entry| {
                     let entry = entry.as_object()?;
@@ -331,7 +333,7 @@ impl UiPreferences {
                     if family.is_empty() {
                         return None;
                     }
-                    Some(PurgeProfilePref {
+                    Some(RiftProfilePref {
                         family: family.to_ascii_lowercase(),
                         enabled: entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
                         persona: entry
@@ -361,34 +363,34 @@ impl UiPreferences {
             obj.insert("inspectorWidth".to_string(), json_f32(width));
         }
         obj.insert(
-            "purgeEnabled".to_string(),
-            Value::Bool(self.purge_enabled),
+            "riftEnabled".to_string(),
+            Value::Bool(self.rift_enabled),
         );
         obj.insert(
-            "purgeScope".to_string(),
-            Value::String(self.purge_scope.clone()),
+            "riftScope".to_string(),
+            Value::String(self.rift_scope.clone()),
         );
         obj.insert(
-            "purgeNormalize".to_string(),
-            Value::Bool(self.purge_normalize),
+            "riftNormalize".to_string(),
+            Value::Bool(self.rift_normalize),
         );
         obj.insert(
-            "purgeAnchor".to_string(),
-            Value::Bool(self.purge_anchor),
+            "riftAnchor".to_string(),
+            Value::Bool(self.rift_anchor),
         );
         obj.insert(
             "reHandbook".to_string(),
             Value::Bool(self.re_handbook),
         );
-        if !self.purge_source.is_empty() {
+        if !self.rift_source.is_empty() {
             obj.insert(
-                "purgeSource".to_string(),
-                Value::String(self.purge_source.clone()),
+                "riftSource".to_string(),
+                Value::String(self.rift_source.clone()),
             );
         }
-        if !self.purge_profiles.is_empty() {
+        if !self.rift_profiles.is_empty() {
             let rows = self
-                .purge_profiles
+                .rift_profiles
                 .iter()
                 .map(|profile| {
                     let mut row = Map::new();
@@ -398,7 +400,7 @@ impl UiPreferences {
                     Value::Object(row)
                 })
                 .collect();
-            obj.insert("purgeProfiles".to_string(), Value::Array(rows));
+            obj.insert("riftProfiles".to_string(), Value::Array(rows));
         }
         obj
     }
@@ -435,13 +437,13 @@ pub fn save_ui_prefs_to(path: &Path, prefs: &UiPreferences) -> Result<()> {
     write_json_object_atomic(path, &prefs.to_object(), false)
 }
 
-/// Read a key that was renamed on disk (`desktopPurge*` -> `purge*`).
+/// Read keys that were renamed on disk, newest name first.
 ///
-/// The new name wins; the old one is still honoured so an existing
-/// `desktop-ui.json` keeps its switches after the rename. Writes only ever use
-/// the new name, so the old keys disappear on the next save.
-fn renamed<'a>(obj: &'a Map<String, Value>, new: &str, old: &str) -> Option<&'a Value> {
-    obj.get(new).or_else(|| obj.get(old))
+/// The first name present wins; older ones are still honoured so an existing
+/// `desktop-ui.json` keeps its switches after a rename. Writes only ever use
+/// the newest name, so the old keys disappear on the next save.
+fn renamed<'a>(obj: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    names.iter().find_map(|name| obj.get(*name))
 }
 
 fn read_non_empty_f32(obj: &Map<String, Value>, key: &str) -> Option<f32> {
@@ -2013,7 +2015,7 @@ mod tests {
     impl TempDir {
         fn new(prefix: &str) -> Self {
             let path = std::env::temp_dir()
-                .join(format!("pi-gpui-config-test-{prefix}-{}", uuid::Uuid::new_v4()));
+                .join(format!("rift-agent-config-test-{prefix}-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path).expect("create temp test dir");
             Self { path }
         }
@@ -2505,32 +2507,32 @@ mod tests {
     }
 
     #[test]
-    fn purge_prefs_round_trip_and_defaults() {
+    fn rift_prefs_round_trip_and_defaults() {
         let dir = TempDir::new("ui-prefs");
         let path = dir.path().join(DESKTOP_UI_FILE);
 
         // Missing file -> product defaults: extension installed, every row off.
         let defaults = load_ui_prefs_from(&path);
-        assert!(defaults.purge_enabled);
-        assert!(defaults.purge_source.is_empty());
-        assert!(defaults.purge_profiles.is_empty());
-        assert_eq!(defaults.purge_scope, "all");
+        assert!(defaults.rift_enabled);
+        assert!(defaults.rift_source.is_empty());
+        assert!(defaults.rift_profiles.is_empty());
+        assert_eq!(defaults.rift_scope, "all");
         // The engine ships on: normalize + re-anchor are part of the product.
-        assert!(defaults.purge_normalize);
-        assert!(defaults.purge_anchor);
+        assert!(defaults.rift_normalize);
+        assert!(defaults.rift_anchor);
 
         let prefs = UiPreferences {
-            purge_enabled: false,
-            purge_source: "C:/prompts/me.md".to_string(),
-            purge_normalize: false,
-            purge_anchor: false,
-            purge_profiles: vec![
-                PurgeProfilePref {
+            rift_enabled: false,
+            rift_source: "C:/prompts/me.md".to_string(),
+            rift_normalize: false,
+            rift_anchor: false,
+            rift_profiles: vec![
+                RiftProfilePref {
                     family: "deepseek".to_string(),
                     enabled: true,
                     persona: "builtin:default".to_string(),
                 },
-                PurgeProfilePref {
+                RiftProfilePref {
                     family: "claude".to_string(),
                     enabled: true,
                     persona: "custom".to_string(),
@@ -2546,22 +2548,24 @@ mod tests {
         obj.insert("theme".to_string(), Value::String("dark".to_string()));
         fs::write(&path, serde_json::to_string_pretty(&Value::Object(obj)).unwrap()).unwrap();
         let merged = load_ui_prefs_from(&path);
-        assert!(!merged.purge_enabled);
-        assert_eq!(merged.purge_source, "C:/prompts/me.md");
-        assert_eq!(merged.purge_profiles.len(), 2);
+        assert!(!merged.rift_enabled);
+        assert_eq!(merged.rift_source, "C:/prompts/me.md");
+        assert_eq!(merged.rift_profiles.len(), 2);
         assert_eq!(
-            merged.purge_profiles[1].persona, "custom",
+            merged.rift_profiles[1].persona, "custom",
             "unknown keys must not reset ours"
         );
     }
 
     #[test]
     fn pre_rename_keys_are_still_honoured() {
-        // `desktop-ui.json` written before the rename used the `desktopPurge*`
-        // prefix. Reading it must not silently reset every switch.
+        // The keys have been renamed twice: `desktopPurge*` (pre-0.2) ->
+        // `purge*` (0.2-0.6) -> `rift*` (project renamed to rift-agent).
+        // Reading either older generation must not silently reset every switch.
         let dir = TempDir::new("ui-prefs-legacy");
         let path = dir.path().join(DESKTOP_UI_FILE);
-        let legacy = serde_json::json!({
+
+        let oldest = serde_json::json!({
             "darkMode": true,
             "desktopPurgeEnabled": false,
             "desktopPurgeSource": "C:/prompts/old.md",
@@ -2573,25 +2577,51 @@ mod tests {
                 { "family": "DeepSeek", "enabled": true, "persona": "builtin:default" }
             ]
         });
-        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string_pretty(&oldest).unwrap()).unwrap();
 
         let prefs = load_ui_prefs_from(&path);
         assert!(prefs.dark_mode);
-        assert!(!prefs.purge_enabled);
-        assert_eq!(prefs.purge_source, "C:/prompts/old.md");
-        assert!(!prefs.purge_normalize);
-        assert!(!prefs.purge_anchor);
-        assert_eq!(prefs.purge_scope, "deepseek");
+        assert!(!prefs.rift_enabled);
+        assert_eq!(prefs.rift_source, "C:/prompts/old.md");
+        assert!(!prefs.rift_normalize);
+        assert!(!prefs.rift_anchor);
+        assert_eq!(prefs.rift_scope, "deepseek");
         assert!(!prefs.re_handbook);
-        assert_eq!(prefs.purge_profiles.len(), 1);
-        assert_eq!(prefs.purge_profiles[0].family, "deepseek");
+        assert_eq!(prefs.rift_profiles.len(), 1);
+        assert_eq!(prefs.rift_profiles[0].family, "deepseek");
 
-        // Saving rewrites them under the new names and drops the old ones.
+        // Saving rewrites them under the newest names and drops the old ones.
         save_ui_prefs_to(&path, &prefs).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"purgeEnabled\""));
+        assert!(raw.contains("\"riftEnabled\""));
         assert!(!raw.contains("desktopPurge"));
         assert_eq!(load_ui_prefs_from(&path), prefs);
+
+        // The middle generation, which is what builds up to 0.6 wrote. Its
+        // keys are not `desktop*` and not `rift*`, so both fallbacks matter.
+        let middle = serde_json::json!({
+            "purgeEnabled": false,
+            "purgeSource": "C:/prompts/mid.md",
+            "purgeScope": "claude",
+            "purgeProfiles": [
+                { "family": "claude", "enabled": false, "persona": "builtin:pi-full" }
+            ]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&middle).unwrap()).unwrap();
+        let mid = load_ui_prefs_from(&path);
+        assert!(!mid.rift_enabled);
+        assert_eq!(mid.rift_source, "C:/prompts/mid.md");
+        assert_eq!(mid.rift_scope, "claude");
+        assert_eq!(mid.rift_profiles[0].persona, "builtin:pi-full");
+
+        // When both generations are present the newest name wins.
+        let both = serde_json::json!({
+            "riftEnabled": true,
+            "purgeEnabled": false,
+            "desktopPurgeEnabled": false
+        });
+        fs::write(&path, serde_json::to_string_pretty(&both).unwrap()).unwrap();
+        assert!(load_ui_prefs_from(&path).rift_enabled);
     }
 
     #[test]

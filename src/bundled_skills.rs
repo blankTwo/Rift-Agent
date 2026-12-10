@@ -117,7 +117,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!("pi-desktop-skill-{tag}-{nanos}"));
+            let path = std::env::temp_dir().join(format!("rift-agent-skill-{tag}-{nanos}"));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }

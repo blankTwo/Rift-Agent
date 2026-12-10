@@ -300,7 +300,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!("pi-desktop-persona-{tag}-{nanos}"));
+            let path = std::env::temp_dir().join(format!("rift-agent-persona-{tag}-{nanos}"));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
