@@ -4021,6 +4021,14 @@ impl RiftAgentApp {
                     // no row here any more.
                     if item.id == "bundled:re-handbook" {
                         self.set_re_handbook_enabled(enabled, cx);
+                    } else {
+                        // Bundled items live in the binary. A second one would
+                        // turn this switch into a click that writes nothing.
+                        self.show_toast(
+                            format!("{} 随客户端内置，没有可写的开关", item.name),
+                            true,
+                            cx,
+                        );
                     }
                     return;
                 }
@@ -4597,6 +4605,10 @@ impl Render for RiftAgentApp {
                 } else if !this.settings_modal_open
                     && !this.model_picker_open
                     && !this.thinking_picker_open
+                    // The index drives the composer's own popup. Without this
+                    // guard every up/down pressed in any other input also moved
+                    // a highlight nobody was looking at.
+                    && this.composer_input.read(cx).focus_handle(cx).is_focused(window)
                 {
                     let total = if slash_count > 0 {
                         slash_count

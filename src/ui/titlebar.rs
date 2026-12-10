@@ -24,7 +24,6 @@ fn app_icon_image() -> Arc<Image> {
 /// Lightweight view model for a session tab in the top titlebar.
 #[derive(Clone, Debug)]
 pub struct SessionTabItem {
-    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub is_active: bool,
