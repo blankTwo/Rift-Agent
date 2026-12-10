@@ -46,7 +46,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
             Self::ModelsProviders => "新会话的默认模型，以及自定义服务商",
-            Self::DesktopPurge => "按模型选人设：新会话用哪个模型，就套用哪份提示词",
+            Self::DesktopPurge => "总开关 → 用哪份人设 → 哪些模型用",
             Self::Plugins => "已安装的 Extensions、Agents 与 NPM 包",
             Self::Skills => "已安装的 Skills：按需加载的领域能力包",
             Self::Mcp => "MCP 服务（mcp.json）：给模型接上外部工具",
@@ -3346,7 +3346,9 @@ fn render_desktop_purge_tab<V: 'static>(
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if row_enabled {
+                                .text_color(if !enabled {
+                                    palette.text_muted
+                                } else if row_enabled {
                                     palette.text_primary
                                 } else {
                                     palette.text_secondary
@@ -3394,11 +3396,11 @@ fn render_desktop_purge_tab<V: 'static>(
         .gap_4()
         // Master switch
         .child(setting_row_card(
-            "desktop-purge",
+            "启用提示词改写",
             if enabled {
-                "随客户端内置，不需要安装。关掉后客户端不再加载这个扩展，所有模型都不注入人设"
+                "开：下面选的人设会套到你打开的那些模型上。扩展名 `desktop-purge`，随客户端内置，不需要安装"
             } else {
-                "已停用：新会话不加载 `desktop-purge`，输入框里也不会出现 /desktop-purge"
+                "关：pi 保持原样，下面所有设置保存了也不生效。开回来要重连当前会话（扩展在 spawn 时加载）"
             },
             palette,
             toggle_switch(
@@ -3426,7 +3428,28 @@ fn render_desktop_purge_tab<V: 'static>(
                 .flex()
                 .flex_col()
                 .gap_2p5()
-                .child(section_title("人设", palette))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(section_title("人设", palette))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if enabled {
+                                    palette.text_muted
+                                } else {
+                                    palette.warning
+                                })
+                                .child(if enabled {
+                                    "开着的模型都用这一份"
+                                } else {
+                                    "总开关关着，这里不生效"
+                                }),
+                        ),
+                )
                 .child(glass_segmented("settings-identity-spec", selected, palette, segments))
                 .child(
                     div()
@@ -3446,7 +3469,28 @@ fn render_desktop_purge_tab<V: 'static>(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(section_title("用在哪些模型", palette))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(section_title("用在哪些模型", palette))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if enabled {
+                                    palette.text_muted
+                                } else {
+                                    palette.warning
+                                })
+                                .child(if enabled {
+                                    "只决定开不开，不决定用哪份"
+                                } else {
+                                    "总开关关着，这里不生效"
+                                }),
+                        ),
+                )
                 .child(
                     div()
                         .pb_1p5()

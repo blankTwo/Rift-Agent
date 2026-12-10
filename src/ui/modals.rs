@@ -249,7 +249,7 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
         },
         PaletteCommandEntry {
             title: "设置：人设",
-            desc: "按模型选人设：新会话用哪个模型就套用哪份提示词",
+            desc: "总开关 → 用哪份人设 → 哪些模型用",
             category: "设置",
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::DesktopPurge),
         },
