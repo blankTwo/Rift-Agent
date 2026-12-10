@@ -396,6 +396,8 @@ pub enum SettingsModalAction {
     /// Re-point one row at a persona spec (`builtin:<id>` / `custom` / `embedded`).
     /// One identity for every family row — the only picker on the page.
     SetDesktopPurgePersona(String),
+    /// `true` = every model, `false` = only the switched-on family rows.
+    SetDesktopPurgeScope(bool),
     SetDesktopPurgeNormalize(bool),
     SetDesktopPurgeAnchor(bool),
     /// 把输入框里的路径存进 `desktop-ui.json`；空串表示回到内嵌示例。
@@ -441,6 +443,8 @@ pub struct SettingsModalProps<'a> {
     pub workspace_label: &'a str,
     // Tab: 人设（desktop-purge）
     pub desktop_purge_enabled: bool,
+    /// `true` = the persona applies to every model, `false` = only switched-on rows.
+    pub desktop_purge_scope_all: bool,
     /// Active session's `provider/model` label, so the page can mark which row
     /// the current model actually maps to.
     pub purge_active_model: &'a str,
@@ -3251,6 +3255,7 @@ fn render_desktop_purge_tab<V: 'static>(
 
     let on_toggle = on_action.clone();
     let enabled = props.desktop_purge_enabled;
+    let scope_all = props.desktop_purge_scope_all;
     // 引擎开关在闭包里要用 'static 的副本
     let normalize_on = props.desktop_purge_normalize;
     let anchor_on = props.desktop_purge_anchor;
@@ -3458,24 +3463,24 @@ fn render_desktop_purge_tab<V: 'static>(
                         .child(selected_hint),
                 ),
         )
-        // 用在哪些模型：只决定开不开，不决定用哪份人设
+        // 范围：这份人设套到哪些模型上。默认全部，用不着逐族勾选。
         .child(
             div()
-                .p_4()
-                .rounded(radius_lg())
-                .bg(palette.card_bg)
+                .p_3p5()
+                .rounded(radius_md())
+                .bg(palette.panel_bg)
                 .border_1()
-                .border_color(palette.border)
+                .border_color(palette.border_subtle)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2p5()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(section_title("用在哪些模型", palette))
+                        .child(section_title("范围", palette))
                         .child(
                             div()
                                 .text_xs()
@@ -3485,37 +3490,78 @@ fn render_desktop_purge_tab<V: 'static>(
                                     palette.warning
                                 })
                                 .child(if enabled {
-                                    "只决定开不开，不决定用哪份"
+                                    "这份人设套到哪些模型上"
                                 } else {
                                     "总开关关着，这里不生效"
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .pb_1p5()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("按会话当前模型的 provider/model 匹配。开着的族用上面那份人设，没开的族保持 pi 原样。"),
-                )
-                .children(family_rows)
-                .when(needs_notice, |this| {
+                .child({
+                    let on_all = on_action.clone();
+                    let on_some = on_action.clone();
+                    glass_segmented(
+                        "settings-identity-scope",
+                        if scope_all { 0 } else { 1 },
+                        palette,
+                        vec![
+                            GlassSegment::new(
+                                ("settings-identity-scope", 0usize),
+                                "全部模型",
+                                cx.listener(move |this, _, window, cx| {
+                                    on_all(
+                                        this,
+                                        SettingsModalAction::SetDesktopPurgeScope(true),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                            GlassSegment::new(
+                                ("settings-identity-scope", 1usize),
+                                "只对某些模型",
+                                cx.listener(move |this, _, window, cx| {
+                                    on_some(
+                                        this,
+                                        SettingsModalAction::SetDesktopPurgeScope(false),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        ],
+                    )
+                })
+                .when(scope_all, |this| {
                     this.child(
                         div()
-                            .mt_1p5()
-                            .px_3()
-                            .py_2()
-                            .rounded(radius_md())
-                            .bg(palette.surface_subtle)
-                            .border_1()
-                            .border_color(palette.warning)
                             .text_xs()
-                            .text_color(palette.warning)
-                            .child(format!(
-                                "当前模型（{active_model}）落在「{}」，这一族没开：这个会话保持 pi 原样",
-                                current_family.label()
-                            )),
+                            .text_color(palette.text_muted)
+                            .child("所有模型都用这份人设，包括以后新加的模型。"),
                     )
+                })
+                .when(!scope_all, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("按会话当前模型的 provider/model 匹配，只对开着的族生效，其余保持 pi 原样。"),
+                    )
+                    .child(div().flex().flex_col().children(family_rows))
+                    .when(needs_notice, |this| {
+                        this.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(radius_sm())
+                                .bg(palette.panel_bg)
+                                .text_xs()
+                                .text_color(palette.warning)
+                                .child(format!(
+                                    "当前模型（{active_model}）落在「{}」，这一族没开：这个会话保持 pi 原样",
+                                    current_family.label()
+                                )),
+                        )
+                    })
                 }),
         )
         // 交付引擎：两种开关都与行级人设独立，人设关着就不工作

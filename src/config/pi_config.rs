@@ -273,7 +273,7 @@ impl Default for UiPreferences {
             desktop_purge_profiles: Vec::new(),
             desktop_purge_normalize: true,
             desktop_purge_anchor: true,
-            desktop_purge_scope: "none".to_string(),
+            desktop_purge_scope: "all".to_string(),
         }
     }
 }
@@ -2489,7 +2489,7 @@ mod tests {
         assert!(defaults.desktop_purge_enabled);
         assert!(defaults.desktop_purge_source.is_empty());
         assert!(defaults.desktop_purge_profiles.is_empty());
-        assert_eq!(defaults.desktop_purge_scope, "none");
+        assert_eq!(defaults.desktop_purge_scope, "all");
         // The engine ships on: normalize + re-anchor are part of the product.
         assert!(defaults.desktop_purge_normalize);
         assert!(defaults.desktop_purge_anchor);

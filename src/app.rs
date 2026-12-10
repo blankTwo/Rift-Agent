@@ -1037,6 +1037,7 @@ impl PiDesktopApp {
             inspector_width: Some(self.inspector_width),
             desktop_purge_enabled: self.desktop_purge.enabled,
             desktop_purge_source: self.desktop_purge.custom_source.clone(),
+            desktop_purge_scope: self.desktop_purge.scope.key().to_string(),
             desktop_purge_normalize: self.desktop_purge.normalize,
             desktop_purge_anchor: self.desktop_purge.anchor,
             desktop_purge_profiles: self
@@ -3600,6 +3601,24 @@ impl PiDesktopApp {
                 self.show_toast(format!("人设：{label}"), false, cx);
                 cx.notify();
             }
+            SettingsModalAction::SetDesktopPurgeScope(all_models) => {
+                self.desktop_purge.scope = if all_models {
+                    crate::bundled_ext::PurgeScope::All
+                } else {
+                    crate::bundled_ext::PurgeScope::Custom
+                };
+                self.persist_ui_prefs(cx);
+                let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
+                for tab_id in tab_ids {
+                    self.sync_session_purge(&tab_id, cx);
+                }
+                self.show_toast(
+                    format!("范围：{}", self.desktop_purge.scope.label()),
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
             SettingsModalAction::SetDesktopPurgeNormalize(on) => {
                 self.desktop_purge.normalize = on;
                 self.persist_ui_prefs(cx);
@@ -4502,6 +4521,8 @@ impl Render for PiDesktopApp {
                             .as_deref(),
                         purge_status_busy: self.active_tab().purge_status_busy,
                         desktop_purge_enabled: self.desktop_purge.enabled,
+                        desktop_purge_scope_all: self.desktop_purge.scope
+                            == crate::bundled_ext::PurgeScope::All,
                         desktop_purge_bindings: &self.desktop_purge.bindings,
                         desktop_purge_normalize: self.desktop_purge.normalize,
                         desktop_purge_anchor: self.desktop_purge.anchor,
@@ -4789,16 +4810,21 @@ fn build_plugin_items(
         }
     }
     let path = crate::bundled_ext::bundled_desktop_purge_path(&agent_dir);
-    let on_families: Vec<&str> = purge
-        .bindings
-        .iter()
-        .filter(|row| row.enabled)
-        .map(|row| row.family.label())
-        .collect();
-    let scope_hint = if on_families.is_empty() {
-        "没有开启任何模型的人设，所有会话都保持关闭".to_string()
-    } else {
-        format!("自动开启：{}", on_families.join(" / "))
+    let scope_hint = match purge.scope {
+        crate::bundled_ext::PurgeScope::All => "范围：全部模型".to_string(),
+        crate::bundled_ext::PurgeScope::Custom => {
+            let on_families: Vec<&str> = purge
+                .bindings
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.family.label())
+                .collect();
+            if on_families.is_empty() {
+                "范围：只对某些模型（一个都没开 → 所有会话保持 pi 原样）".to_string()
+            } else {
+                format!("范围：{}", on_families.join(" / "))
+            }
+        }
     };
     items.push(PluginItem {
         id: "bundled:desktop-purge".to_string(),

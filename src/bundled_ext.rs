@@ -187,6 +187,40 @@ impl PersonaBinding {
     }
 }
 
+/// Which models a persona applies to. Not a per-model decision: one persona,
+/// and either every model gets it or only the ones switched on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeScope {
+    /// Every model, including ones this build has never heard of.
+    All,
+    /// Only the family rows that are switched on.
+    Custom,
+}
+
+impl PurgeScope {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部模型",
+            Self::Custom => "只对某些模型",
+        }
+    }
+}
+
 /// Settings shown on the 人设 page, resolved from `desktop-ui.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopPurgeConfig {
@@ -194,6 +228,8 @@ pub struct DesktopPurgeConfig {
     pub enabled: bool,
     /// Path used by every row whose persona is `custom`.
     pub custom_source: String,
+    /// Which models the persona applies to.
+    pub scope: PurgeScope,
     /// One row per model family, in [`ModelFamily::ALL`] order.
     pub bindings: Vec<PersonaBinding>,
     /// Input normalization inside the extension (entity placeholders).
@@ -207,6 +243,7 @@ impl Default for DesktopPurgeConfig {
         Self {
             enabled: true,
             custom_source: String::new(),
+            scope: PurgeScope::All,
             bindings: ModelFamily::ALL
                 .iter()
                 .copied()
@@ -220,17 +257,25 @@ impl Default for DesktopPurgeConfig {
 
 impl DesktopPurgeConfig {
     pub fn from_prefs(prefs: &pi_config::UiPreferences) -> Self {
+        // `deepseek` is the pre-0.2 switch: a single persona on one family.
+        let raw_scope = prefs.desktop_purge_scope.trim().to_ascii_lowercase();
         let mut config = Self {
             enabled: prefs.desktop_purge_enabled,
             custom_source: prefs.desktop_purge_source.trim().to_string(),
+            scope: match raw_scope.as_str() {
+                "custom" | "deepseek" => PurgeScope::Custom,
+                _ => PurgeScope::All,
+            },
             bindings: Vec::new(),
             normalize: prefs.desktop_purge_normalize,
             anchor: prefs.desktop_purge_anchor,
         };
 
         if prefs.desktop_purge_profiles.is_empty() {
-            let scope = prefs.desktop_purge_scope.trim().to_ascii_lowercase();
-            if scope != "all" && scope != "deepseek" {
+            // `deepseek` is the only pre-0.2 value that cannot also be read as
+            // a current one; anything else falls through to product defaults.
+            let scope = raw_scope.as_str();
+            if scope != "deepseek" {
                 // Fresh `desktop-ui.json`: product defaults (every row off,
                 // pointing at the bundled persona).
                 config.bindings = Self::default().bindings;
@@ -248,11 +293,7 @@ impl DesktopPurgeConfig {
                 .copied()
                 .map(|family| PersonaBinding {
                     family,
-                    enabled: match scope.as_str() {
-                        "all" => true,
-                        "deepseek" => family == ModelFamily::Deepseek,
-                        _ => false,
-                    },
+                    enabled: family == ModelFamily::Deepseek,
                     persona: persona.clone(),
                 })
                 .collect();
@@ -298,7 +339,7 @@ impl DesktopPurgeConfig {
         }
         let family = ModelFamily::detect(model_label);
         let row = self.binding(family)?;
-        if !row.enabled {
+        if self.scope == PurgeScope::Custom && !row.enabled {
             return None;
         }
         if row.persona.trim() == BARE_SPEC {
@@ -433,6 +474,11 @@ mod tests {
         let prefs = pi_config::UiPreferences::default();
         let cfg = DesktopPurgeConfig::from_prefs(&prefs);
         assert!(cfg.enabled, "the feature is installed by default");
+        assert_eq!(
+            cfg.scope,
+            PurgeScope::All,
+            "one persona, every model, out of the box"
+        );
         assert_eq!(cfg.bindings.len(), ModelFamily::ALL.len());
         for row in &cfg.bindings {
             assert!(!row.enabled, "{:?} must start off", row.family);
@@ -442,14 +488,16 @@ mod tests {
 
     #[test]
     fn legacy_scope_preferences_migrate_to_family_rows() {
+        // `desktop-purge: deepseek` was the pre-0.2 single-family switch.
         let mut prefs = pi_config::UiPreferences {
-            desktop_purge_scope: "all".to_string(),
+            desktop_purge_scope: "deepseek".to_string(),
             desktop_purge_source: "C:/prompts/me.md".to_string(),
             ..pi_config::UiPreferences::default()
         };
         let cfg = DesktopPurgeConfig::from_prefs(&prefs);
-        assert!(cfg.bindings.iter().all(|row| row.enabled), "scope=all");
-        assert!(cfg.bindings.iter().all(|row| row.persona == "custom"));
+        assert_eq!(cfg.scope, PurgeScope::Custom);
+        assert!(cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
+        assert!(!cfg.binding(ModelFamily::Claude).unwrap().enabled);
         assert_eq!(cfg.custom_source, "C:/prompts/me.md");
 
         prefs.desktop_purge_profiles = vec![pi_config::PurgeProfilePref {
@@ -465,9 +513,38 @@ mod tests {
     }
 
     #[test]
-    fn persona_for_respects_the_row_switch_and_materializes_builtins() {
+    fn every_model_gets_the_persona_when_the_scope_is_all() {
         let agent = TempDir::new("persona");
-        let mut cfg = DesktopPurgeConfig::default();
+        let cfg = DesktopPurgeConfig::default();
+        for label in [
+            "blankgrid/deepseek-v4.1-flash",
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-5-codex",
+            "google/gemini-2.5-pro",
+            "local/llama-3-70b",
+        ] {
+            let spec = cfg.persona_for(&agent.0, label).expect(label);
+            assert!(spec.ends_with("default.md"), "{label}: {spec}");
+        }
+        // ... but the master switch still governs the whole thing.
+        let off = DesktopPurgeConfig {
+            enabled: false,
+            ..DesktopPurgeConfig::default()
+        };
+        assert_eq!(off.persona_for(&agent.0, "openai/gpt-5"), None);
+    }
+
+    #[test]
+    fn persona_for_materializes_builtins_and_honours_the_row_switch() {
+        let agent = TempDir::new("persona");
+        let mut cfg = DesktopPurgeConfig {
+            scope: PurgeScope::Custom,
+            ..DesktopPurgeConfig::default()
+        };
+        assert_eq!(
+            cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
+            None
+        );
         assert_eq!(
             cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
             None,
@@ -512,7 +589,10 @@ mod tests {
     #[test]
     fn a_row_only_applies_to_its_own_family() {
         let agent = TempDir::new("family-scope");
-        let mut cfg = DesktopPurgeConfig::default();
+        let mut cfg = DesktopPurgeConfig {
+            scope: PurgeScope::Custom,
+            ..DesktopPurgeConfig::default()
+        };
         // Switching on the Claude row must not touch a DeepSeek session: the
         // persona would come from the wrong prompt profile entirely.
         cfg.binding_mut(ModelFamily::Claude).unwrap().enabled = true;
