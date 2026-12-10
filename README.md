@@ -68,7 +68,7 @@ Beyond navigation, the palette wires the less discoverable RPC surfaces:
 | 刷新工作区与会话 | local `git` + `sessions` rescan |
 | 重连 RPC | re-spawn `pi --mode rpc` for the active tab |
 
-Composer shortcuts: `Enter` sends (or steers while streaming), the **转向** button steers, **排队** queues a follow-up, `!cmd` runs a shell command in the workspace via the RPC `bash` command, `/` lists slash commands, and `@` completes workspace files.
+Composer shortcuts: `Enter` sends (or steers while streaming), the **转向** button steers, **排队** queues a follow-up, `!cmd` runs a shell command in the workspace via the RPC `bash` command, `/` lists slash commands, and `@` completes workspace files. `Ctrl+Alt+M` cycles the active tab's model, `Ctrl+Alt+T` cycles its thinking level.
 
 ### Adding a custom provider without typing model IDs
 

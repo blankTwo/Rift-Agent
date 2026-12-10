@@ -1634,12 +1634,22 @@ fn push_manifest_entry(detail: &mut PluginDetail, pkg_root: &Path, label: &str, 
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
             names.sort();
+            let total = names.len();
             names.truncate(MAX_ENTRIES);
             if !names.is_empty() {
                 for name in names {
                     detail.resolved.push((
                         label.to_string(),
                         format!("{}/{name}", rel.trim_end_matches('/')),
+                    ));
+                }
+                // The cap keeps the detail pane from becoming a wall of paths,
+                // but a silent cut reads as "this is everything". Say so with a
+                // label no counter looks at.
+                if total > MAX_ENTRIES {
+                    detail.resolved.push((
+                        "提示".to_string(),
+                        format!("{rel} 里还有 {} 项未列出", total - MAX_ENTRIES),
                     ));
                 }
                 return;

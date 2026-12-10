@@ -2149,6 +2149,9 @@ impl RiftAgentApp {
                             .unwrap_or(0);
                         let m = &models[next_idx];
                         tab.model_label = format!("{}/{}", m.provider, m.id);
+                        // Without a client the persona has to be re-matched here:
+                        // rift picks the row by model, and this just changed it.
+                        self.sync_session_rift(&tab_id, cx);
                         cx.notify();
                     }
                 }
@@ -4518,6 +4521,27 @@ impl Render for RiftAgentApp {
             )
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
+                // Nothing in the UI emitted these two: the handlers existed for a
+                // shortcut that was never bound, so cycling a model was a feature
+                // only reachable by opening the picker twice.
+                let mods = event.keystroke.modifiers;
+                if mods.control && mods.alt {
+                    match key {
+                        "m" => {
+                            this.handle_composer_action(ComposerAction::CycleModel, window, cx);
+                            return;
+                        }
+                        "t" => {
+                            this.handle_composer_action(
+                                ComposerAction::CycleThinkingLevel,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if key == "escape" {
                     // The extension dialog is the topmost layer; closing the
                     // settings page behind it makes the visible box disappear
