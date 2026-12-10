@@ -73,7 +73,7 @@ pub fn render_rift_drawer<V: 'static>(
                     on_action.clone(),
                 ))
                 .child(drawer_body(props.status_text, busy, palette))
-                .child(drawer_footer(palette, cx, on_action)),
+                .child(drawer_footer(palette, busy, cx, on_action)),
         )
 }
 
@@ -187,6 +187,7 @@ fn drawer_header<V: 'static>(
 
 fn drawer_footer<V: 'static>(
     palette: PiPalette,
+    busy: bool,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
@@ -208,6 +209,11 @@ fn drawer_footer<V: 'static>(
                 .w_full()
                 .label("套人设")
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    // The header buttons already refuse while a query is in
+                    // flight; the footer sent one command per click instead.
+                    if busy {
+                        return;
+                    }
                     on_on(this, RiftDrawerAction::On, window, cx);
                 })),
         )
@@ -217,6 +223,11 @@ fn drawer_footer<V: 'static>(
                 .w_full()
                 .label("无身份")
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    // The header buttons already refuse while a query is in
+                    // flight; the footer sent one command per click instead.
+                    if busy {
+                        return;
+                    }
                     on_bare(this, RiftDrawerAction::Bare, window, cx);
                 })),
         )
@@ -226,6 +237,11 @@ fn drawer_footer<V: 'static>(
                 .w_full()
                 .label("关闭")
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    // The header buttons already refuse while a query is in
+                    // flight; the footer sent one command per click instead.
+                    if busy {
+                        return;
+                    }
                     on_off(this, RiftDrawerAction::Off, window, cx);
                 })),
         )

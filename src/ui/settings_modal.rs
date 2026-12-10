@@ -44,6 +44,20 @@ impl SettingsTab {
         }
     }
 
+    /// Stable index for element ids. GPUI stores scroll offsets per element id,
+    /// so a page that shares an id inherits the previous page's scroll position.
+    fn index(&self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::ModelsProviders => 1,
+            Self::Rift => 2,
+            Self::Plugins => 3,
+            Self::Skills => 4,
+            Self::Mcp => 5,
+            Self::RuntimeProxy => 6,
+        }
+    }
+
     pub fn subtitle(&self) -> &'static str {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
@@ -307,6 +321,16 @@ pub struct McpServerItem {
 }
 
 impl McpServerItem {
+    /// Identity for selection. A name alone is not unique: the project file can
+    /// override a global server of the same name, and then two rows share it.
+    pub fn selection_key(file_path: &str, name: &str) -> String {
+        format!("{file_path}::{name}")
+    }
+
+    pub fn key(&self) -> String {
+        Self::selection_key(&self.file_path, &self.name)
+    }
+
     /// 列表里那一行用的状态词。
     pub fn state_label(&self) -> &str {
         match &self.probe {
@@ -422,15 +446,21 @@ pub enum SettingsModalAction {
     RunRift(RiftSessionCommand),
     // Tab 5: MCP (master-detail)
     SelectMcpServer(String),
+    /// Scope is part of the identity: the same name can exist both in the
+    /// project file and in the global one, and only one of them should change.
     SetMcpEnabled {
         name: String,
+        scope: McpScope,
         enabled: bool,
     },
     SetMcpScopeEnabled {
         scope: McpScope,
         enabled: bool,
     },
-    RemoveMcpServer(String),
+    RemoveMcpServer {
+        name: String,
+        scope: McpScope,
+    },
     /// 重新扫一遍 PATH，刷新插件页那张「本机工具」卡。
     ReprobeTools,
     /// 把一条安装命令放进剪贴板。
@@ -733,7 +763,7 @@ pub fn render_settings_modal<V: 'static>(
                                     div()
                                         .text_xs()
                                         .text_color(palette.text_muted)
-                                        .child("修改即时生效"),
+                                        .child("改动立即保存 · 人设与工具清单从新会话起生效"),
                                 )
                                 .child(
                                     glass_emphasis("settings-done-btn", &palette, cx)
@@ -802,7 +832,7 @@ fn render_tab_body<V: 'static>(
             .into_any_element()
     } else {
         div()
-            .id("settings-body")
+            .id(("settings-body", props.active_tab.index()))
             .flex_1()
             .min_h_0()
             .w_full()
@@ -2130,10 +2160,18 @@ fn render_plugins_tab<V: 'static>(
         .iter()
         .map(|i| i.resolved.iter().filter(|(k, _)| k == "扩展").count())
         .sum();
+    // Standalone `~/.pi/agent/skills/*` never enter `plugin_items` (their own
+    // page lists them), so the package tally alone says "技能 0" next to a page
+    // full of skills.
     let skill_count: usize = items
         .iter()
         .map(|i| i.resolved.iter().filter(|(k, _)| k == "技能").count())
-        .sum();
+        .sum::<usize>()
+        + props
+            .extensions_mcp
+            .iter()
+            .filter(|i| i.kind.is_skill())
+            .count();
     let prompt_count: usize = items
         .iter()
         .map(|i| i.resolved.iter().filter(|(k, _)| k == "提示词").count())
@@ -2531,7 +2569,7 @@ fn render_mcp_tab<V: 'static>(
     let items = props.mcp_servers;
     let selected = props
         .mcp_selected
-        .and_then(|name| items.iter().find(|item| item.name == name))
+        .and_then(|key| items.iter().find(|item| item.key() == key))
         .or_else(|| items.first());
     let enabled_count = items.iter().filter(|item| item.enabled).count();
     let total = items.len();
@@ -2607,8 +2645,8 @@ fn render_mcp_tab<V: 'static>(
         }
 
         for (idx, item) in scoped.iter().enumerate() {
-            let name = item.name.clone();
-            let is_selected = selected.map(|s| s.name == item.name).unwrap_or(false);
+            let is_selected = selected.map(|s| s.key() == item.key()).unwrap_or(false);
+            let select_key = item.key();
             let on_select = on_action.clone();
             rows.push(
                 div()
@@ -2625,7 +2663,7 @@ fn render_mcp_tab<V: 'static>(
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_select(
                             this,
-                            SettingsModalAction::SelectMcpServer(name.clone()),
+                            SettingsModalAction::SelectMcpServer(select_key.clone()),
                             window,
                             cx,
                         );
@@ -2753,8 +2791,12 @@ fn render_mcp_tab<V: 'static>(
         .when_some(selected, |panel, item| {
             let on_probe = on_action.clone();
             let on_remove_name = item.name.clone();
+            // Read outside the listener: a listener is `'static`, and `item`
+            // borrows `props`.
+            let on_remove_scope = item.scope;
             let on_remove = on_action.clone();
             let on_toggle_name = item.name.clone();
+            let on_toggle_scope = item.scope;
             let on_toggle_value = !item.enabled;
             let on_toggle = on_action.clone();
             let probing = props.mcp_probing;
@@ -2922,9 +2964,10 @@ fn render_mcp_tab<V: 'static>(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_remove(
                                         this,
-                                        SettingsModalAction::RemoveMcpServer(
-                                            on_remove_name.clone(),
-                                        ),
+                                        SettingsModalAction::RemoveMcpServer {
+                                            name: on_remove_name.clone(),
+                                            scope: on_remove_scope,
+                                        },
                                         window,
                                         cx,
                                     );
@@ -2939,6 +2982,7 @@ fn render_mcp_tab<V: 'static>(
                                     this,
                                     SettingsModalAction::SetMcpEnabled {
                                         name: on_toggle_name.clone(),
+                                        scope: on_toggle_scope,
                                         enabled: on_toggle_value,
                                     },
                                     window,
@@ -3105,7 +3149,18 @@ fn extension_item_row<V: 'static>(
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(item.description.clone()),
-                ),
+                )
+                .when(!item.can_toggle && !item.enabled, |col| {
+                    // There is no switch for these rows: the state lives in the
+                    // skill/extension's own manifest. Saying so beats a pill
+                    // that looks like a control nobody can click.
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("停用是它自己的 manifest 写的；改完点「重新加载磁盘配置」"),
+                    )
+                }),
         )
         .child(
             div()
@@ -3149,7 +3204,7 @@ fn extension_item_row<V: 'static>(
                         if item.enabled {
                             "已发现"
                         } else {
-                            "已禁用"
+                            "文件里标为停用"
                         },
                         item.enabled,
                         palette,

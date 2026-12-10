@@ -152,6 +152,18 @@ impl TabSession {
     }
 }
 
+/// Text a freshly requested extension dialog starts with.
+///
+/// Kept out of `ActiveExtensionDialog` because that type describes *what was
+/// asked*; this describes what to put in the shared input buffer, and it has to
+/// wait for a render pass: `InputState::set_value` takes a `Window`, which the
+/// RPC notification handler does not have.
+#[derive(Clone, Debug, Default)]
+struct ExtensionSeed {
+    value: String,
+    placeholder: String,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ResizeTarget {
     Sidebar { start_x: f32, start_width: f32 },
@@ -217,6 +229,10 @@ pub struct RiftAgentApp {
     rift: crate::bundled_ext::RiftConfig,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
     re_handbook: bool,
+    /// Text a just-requested extension dialog starts with. Applied in `render`:
+    /// `InputState::set_value` needs a `Window`, and the RPC notification
+    /// handler does not have one.
+    extension_seed: Option<ExtensionSeed>,
     /// `riftProfiles` rows for families this build does not know. Kept so a save
     /// from here does not delete a newer build's settings.
     foreign_rift_profiles: Vec<pi_config::RiftProfilePref>,
@@ -337,6 +353,36 @@ impl RiftAgentApp {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &extension_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { shift, .. } if !shift => {
+                    let id = this
+                        .active_tab()
+                        .active_extension_dialog
+                        .as_ref()
+                        .filter(|dialog| {
+                            matches!(
+                                dialog,
+                                ActiveExtensionDialog::Input { .. }
+                                    | ActiveExtensionDialog::Editor { .. }
+                            )
+                        })
+                        .map(|dialog| dialog.request_id().to_string());
+                    if let Some(id) = id {
+                        this.handle_extension_dialog_action(
+                            ExtensionDialogAction::SubmitInput { id },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            },
+        ));
+
         subscriptions.push(cx.subscribe(
             &command_palette_input,
             |this, _, event: &InputEvent, cx| {
@@ -445,6 +491,7 @@ impl RiftAgentApp {
             rift_drawer_open: false,
             rift,
             re_handbook,
+            extension_seed: None,
             rift_source_input,
             proxy_enabled,
             proxy_url_input,
@@ -540,6 +587,38 @@ impl RiftAgentApp {
         let cwd = self.active_tab().cwd.clone();
         self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
         self.reload_mcp_servers(&cwd);
+
+        // The rift rows too: reloading only the JSON settings would leave
+        // the persona list showing whatever it showed at startup, and every
+        // switch there is persisted on click, so disk is the truth.
+        let (prefs, bad) = pi_config::load_ui_prefs_checked(&pi_config::ui_prefs_path());
+        if let Some(path) = bad {
+            self.show_toast(
+                format!(
+                    "设置文件读不了，已备份为 {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                true,
+                cx,
+            );
+        } else {
+            self.rift = crate::bundled_ext::RiftConfig::from_prefs(&prefs);
+            self.re_handbook = prefs.re_handbook;
+            self.foreign_rift_profiles = prefs
+                .rift_profiles
+                .iter()
+                .filter(|row| crate::bundled_ext::ModelFamily::from_key(&row.family).is_none())
+                .cloned()
+                .collect();
+            let source = self.rift.custom_source.clone();
+            self.rift_source_input.update(cx, |s, cx| {
+                s.set_value(source, window, cx);
+            });
+        }
+
+        // after the rift reload: the plugin list labels the bundled skill pack,
+        // which the switch above may have just turned on or off.
+        self.reload_plugins(&cwd);
     }
 
     /// Re-read `<agentDir>/mcp.json` + `<cwd>/.pi/mcp.json` and keep the selection valid.
@@ -551,7 +630,9 @@ impl RiftAgentApp {
             .map(|name| self.mcp_entries.iter().any(|entry| entry.name == name))
             .unwrap_or(false);
         if !still_there {
-            self.mcp_selected = self.mcp_entries.first().map(|entry| entry.name.clone());
+            self.mcp_selected = self.mcp_entries.first().map(|entry| {
+                McpServerItem::selection_key(&entry.source_path.to_string_lossy(), &entry.name)
+            });
         }
         // Drop probes for servers that are gone so the detail pane stays honest.
         let names: HashSet<&str> = self.mcp_entries.iter().map(|e| e.name.as_str()).collect();
@@ -1279,6 +1360,7 @@ impl RiftAgentApp {
             return;
         };
 
+        let mut seed: Option<ExtensionSeed> = None;
         match notif {
             RpcNotification::Disconnected => {
                 end_stream(tab);
@@ -1310,15 +1392,23 @@ impl RiftAgentApp {
                     placeholder,
                     ..
                 } => {
-                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Input {
-                        id,
-                        title,
-                        placeholder,
+                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Input { id, title });
+                    // Every dialog shares one input buffer. Without seeding it,
+                    // a request carrying a placeholder shows an empty box, and an
+                    // `editor` request carrying a prefill shows an empty box too
+                    // — submitting that wipes the extension's own content. The
+                    // seed is applied in `render`, which has a `Window`.
+                    seed = Some(ExtensionSeed {
+                        value: String::new(),
+                        placeholder: placeholder.unwrap_or_default(),
                     });
                 }
                 ExtensionUiRequest::Editor { id, title, prefill } => {
-                    tab.active_extension_dialog =
-                        Some(ActiveExtensionDialog::Editor { id, title, prefill });
+                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Editor { id, title });
+                    seed = Some(ExtensionSeed {
+                        value: prefill.unwrap_or_default(),
+                        placeholder: String::new(),
+                    });
                 }
                 ExtensionUiRequest::Notify {
                     message,
@@ -1688,6 +1778,10 @@ impl RiftAgentApp {
                 _ => {}
             },
         }
+        if let Some(seed) = seed.take() {
+            self.extension_seed = Some(seed);
+            cx.notify();
+        }
     }
 
     fn handle_rift_drawer_action(
@@ -1708,7 +1802,14 @@ impl RiftAgentApp {
                 self.show_rift_diff(cx);
             }
             RiftDrawerAction::On | RiftDrawerAction::Bare | RiftDrawerAction::Off => {
-                let want = matches!(action, RiftDrawerAction::On);
+                // "无身份" is neither the on target nor the off target; recording
+                // it as `false` made a bare request look like a pending close.
+                let want = match action {
+                    RiftDrawerAction::On => Some(true),
+                    RiftDrawerAction::Off => Some(false),
+                    RiftDrawerAction::Bare => None,
+                    _ => None,
+                };
                 let tab_id = self.active_tab_id.clone();
                 let Some(invocation) = rift_invocation(self.active_tab()) else {
                     self.show_toast("当前会话没有 /rift：可能已在「设置 → 人设」停用", true, cx);
@@ -1719,13 +1820,7 @@ impl RiftAgentApp {
                     RiftDrawerAction::Bare => RiftSessionCommand::Bare,
                     _ => RiftSessionCommand::Off,
                 };
-                self.send_rift_command(
-                    &tab_id,
-                    command.command(&invocation),
-                    Some(want),
-                    false,
-                    cx,
-                );
+                self.send_rift_command(&tab_id, command.command(&invocation), want, false, cx);
             }
         }
     }
@@ -1762,6 +1857,18 @@ impl RiftAgentApp {
                 }
                 if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
                     let removed = self.tabs.remove(pos);
+                    // The dialog goes away with the tab; the extension that
+                    // asked must not be left waiting for an answer that can
+                    // never arrive.
+                    if let (Some(dialog), Some(client)) =
+                        (&removed.active_extension_dialog, &removed.client)
+                    {
+                        let resp = ExtensionUiResponse::cancel(dialog.request_id().to_string());
+                        let client = client.clone();
+                        self.tokio_rt.spawn(async move {
+                            let _ = client.send_extension_ui_response(resp).await;
+                        });
+                    }
                     if let Some(client) = removed.client {
                         self.tokio_rt.spawn(async move {
                             let _ = client.shutdown().await;
@@ -2200,13 +2307,17 @@ impl RiftAgentApp {
             }
             ExtensionDialogAction::SubmitInput { id } => {
                 let val = self.extension_input.read(cx).value().to_string();
-                self.extension_input.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
                 ExtensionUiResponse::value(id, val)
             }
             ExtensionDialogAction::Cancel { id } => ExtensionUiResponse::cancel(id),
         };
+
+        // Every close path (submit, cancel, ×, backdrop) goes through here, and
+        // all of them must leave the shared buffer empty: a leftover answer from
+        // one request would be submitted to an unrelated one.
+        self.extension_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
 
         let tab = self.active_tab_mut();
         tab.active_extension_dialog = None;
@@ -3464,8 +3575,25 @@ impl RiftAgentApp {
                         .find(|e| e.id == id)
                         .map(|e| !e.enabled)
                         .unwrap_or(true);
-                    match pi_config::toggle_mcp_server(mcp_name, next_enabled) {
-                        Ok(_) => {
+                    // Write the file the entry actually lives in. The old path
+                    // always wrote the global `mcp.json` and reported success
+                    // even when the entry was in the project one, where nothing
+                    // had changed.
+                    let Some(entry) = self
+                        .mcp_entries
+                        .iter()
+                        .find(|e| e.name == mcp_name)
+                        .cloned()
+                    else {
+                        self.show_toast(format!("找不到 MCP 服务 {mcp_name}"), true, cx);
+                        return;
+                    };
+                    match pi_config::set_mcp_server_enabled_at(
+                        &entry.source_path,
+                        &entry.name,
+                        next_enabled,
+                    ) {
+                        Ok(true) => {
                             let cwd = self.active_tab().cwd.clone();
                             self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
                             self.reload_mcp_servers(&cwd);
@@ -3476,6 +3604,18 @@ impl RiftAgentApp {
                                     if next_enabled { "启用" } else { "禁用" }
                                 ),
                                 false,
+                                cx,
+                            );
+                            return;
+                        }
+                        Ok(false) => {
+                            self.show_toast(
+                                format!(
+                                    "{} 不在 {} 里，未改动",
+                                    entry.name,
+                                    entry.source_path.display()
+                                ),
+                                true,
                                 cx,
                             );
                             return;
@@ -3516,7 +3656,13 @@ impl RiftAgentApp {
                         let cwd = self.active_tab().cwd.clone();
                         self.extensions_mcp = load_extensions_and_mcp_items(&cwd);
                         self.reload_mcp_servers(&cwd);
-                        self.mcp_selected = Some(name.clone());
+                        self.mcp_selected =
+                            self.mcp_entries.iter().find(|e| e.name == name).map(|e| {
+                                McpServerItem::selection_key(
+                                    &e.source_path.to_string_lossy(),
+                                    &e.name,
+                                )
+                            });
                         self.mcp_probes.remove(&name);
                         self.mcp_name_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -3547,15 +3693,25 @@ impl RiftAgentApp {
                     }
                 }
             }
-            SettingsModalAction::SelectMcpServer(name) => {
-                self.mcp_selected = Some(name);
+            SettingsModalAction::SelectMcpServer(key) => {
+                self.mcp_selected = Some(key);
                 cx.notify();
             }
-            SettingsModalAction::SetMcpEnabled { name, enabled } => {
+            SettingsModalAction::SetMcpEnabled {
+                name,
+                scope,
+                enabled,
+            } => {
                 let Some(path) = self
                     .mcp_entries
                     .iter()
-                    .find(|entry| entry.name == name)
+                    .find(|entry| {
+                        entry.name == name
+                            && match entry.scope {
+                                ResourceScope::Project => McpScope::Project,
+                                ResourceScope::Global => McpScope::Global,
+                            } == scope
+                    })
                     .map(|entry| entry.source_path.clone())
                 else {
                     self.show_toast(format!("找不到 MCP 服务 {name}"), true, cx);
@@ -3610,11 +3766,17 @@ impl RiftAgentApp {
                     );
                 }
             }
-            SettingsModalAction::RemoveMcpServer(name) => {
+            SettingsModalAction::RemoveMcpServer { name, scope } => {
                 let Some(entry) = self
                     .mcp_entries
                     .iter()
-                    .find(|entry| entry.name == name)
+                    .find(|entry| {
+                        entry.name == name
+                            && match entry.scope {
+                                ResourceScope::Project => McpScope::Project,
+                                ResourceScope::Global => McpScope::Global,
+                            } == scope
+                    })
                     .cloned()
                 else {
                     self.show_toast(format!("找不到 MCP 服务 {name}"), true, cx);
@@ -4084,12 +4246,26 @@ impl RiftAgentApp {
                     }
                 } else {
                     let url = self.proxy_url_input.read(cx).value().trim().to_string();
-                    if !url.is_empty() {
-                        let patch = PiSettingsPatch {
-                            http_proxy: Some(Some(url)),
-                            ..Default::default()
-                        };
-                        let _ = pi_config::save_pi_settings_patch(&patch);
+                    // Turning the switch on is a promise that a proxy is in use.
+                    // With no address there is nothing to write, so leaving the
+                    // switch on would show "已启用" over an empty setting that
+                    // reverts to off on the next reload.
+                    if url.is_empty() {
+                        self.proxy_enabled = false;
+                        self.proxy_url_input.update(cx, |s, cx| {
+                            s.focus(window, cx);
+                        });
+                        self.show_toast("请先填写代理地址，再开启 HTTP 代理", true, cx);
+                        return;
+                    }
+                    let patch = PiSettingsPatch {
+                        http_proxy: Some(Some(url.clone())),
+                        ..Default::default()
+                    };
+                    if let Err(err) = pi_config::save_pi_settings_patch(&patch) {
+                        self.proxy_enabled = false;
+                        self.show_toast(format!("保存代理失败：{err}"), true, cx);
+                        return;
                     }
                 }
             }
@@ -4126,7 +4302,17 @@ impl RiftAgentApp {
 }
 
 impl Render for RiftAgentApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(seed) = self.extension_seed.take() {
+            self.extension_input.update(cx, |state, cx| {
+                state.set_placeholder(seed.placeholder, window, cx);
+                state.set_value(seed.value, window, cx);
+                // The dialog is the only thing on screen; leaving the caret in
+                // the composer behind it sends the user's typing into a box they
+                // cannot see.
+                state.focus(window, cx);
+            });
+        }
         let palette = PiPalette::from_app(cx);
         let active_tab = self.active_tab();
         let active_session_path = active_tab
@@ -4143,6 +4329,7 @@ impl Render for RiftAgentApp {
                 is_active: t.id == self.active_tab_id,
                 is_streaming: t.is_streaming,
                 rift_state: t.rift_state,
+                has_extension_dialog: t.active_extension_dialog.is_some(),
             })
             .collect();
 
@@ -4324,7 +4511,21 @@ impl Render for RiftAgentApp {
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "escape" {
-                    if this.command_palette_open {
+                    // The extension dialog is the topmost layer; closing the
+                    // settings page behind it makes the visible box disappear
+                    // last, or never.
+                    let dialog = this
+                        .active_tab()
+                        .active_extension_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.request_id().to_string());
+                    if let Some(id) = dialog {
+                        this.handle_extension_dialog_action(
+                            ExtensionDialogAction::Cancel { id },
+                            window,
+                            cx,
+                        );
+                    } else if this.command_palette_open {
                         this.command_palette_open = false;
                         cx.notify();
                     } else if this.settings_modal_open {

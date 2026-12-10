@@ -33,6 +33,10 @@ pub struct SessionTabItem {
     /// Shown on the tab itself: with several tabs open, the one rewriting
     /// prompts is not necessarily the one on screen.
     pub rift_state: RiftState,
+    /// The session is blocked on an extension dialog. The dialog is rendered
+    /// for the active tab only, so without this mark a background tab would sit
+    /// there waiting for an answer nobody can see.
+    pub has_extension_dialog: bool,
 }
 
 /// Actions emitted by the titlebar.
@@ -149,6 +153,15 @@ fn tab_strip<V: 'static>(
                         .truncate()
                         .child(tab.title.clone()),
                 )
+                .when(tab.has_extension_dialog, |chip| {
+                    chip.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(palette.accent)
+                            .child("待回答"),
+                    )
+                })
                 .when(tab.rift_state != RiftState::Off, |chip| {
                     chip.child(
                         div()

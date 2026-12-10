@@ -23,12 +23,10 @@ pub enum ActiveExtensionDialog {
     Input {
         id: String,
         title: String,
-        placeholder: Option<String>,
     },
     Editor {
         id: String,
         title: String,
-        prefill: Option<String>,
     },
 }
 
