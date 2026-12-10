@@ -19,15 +19,46 @@
 // Usage: node tests/manual/builtin_e2e_probe.mjs [--dump]
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../..");
-const PI_CLI = "D:/Pi Agent/resources/server/node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
+/**
+ * Where the real `pi` lives.
+ *
+ * `PI_CLI` wins (CI sets it to `npm root -g`'s copy after installing the
+ * package); then a local install; then `pi` from PATH. Resolved once and
+ * reported on failure, because a probe that silently runs against the wrong
+ * pi proves nothing.
+ */
+function resolvePi() {
+	const script = (path) => ({ command: process.execPath, args: [path], from: path });
+	const env = (process.env.PI_CLI ?? "").trim();
+	if (env) {
+		if (!existsSync(env)) {
+			console.error(`PI_CLI is set but does not exist: ${env}`);
+			process.exit(2);
+		}
+		return script(env);
+	}
+	const local = "D:/Pi Agent/resources/server/node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
+	if (existsSync(local)) return script(local);
+	// A global npm install: `pi` (posix) or `pi.cmd` (windows) on PATH.
+	return {
+		command: process.platform === "win32" ? "pi.cmd" : "pi",
+		args: [],
+		from: "PATH",
+	};
+}
+
+const PI = resolvePi();
 const DUMP = process.argv.includes("--dump");
+// Say which pi this run proves something about; the prompt text is versioned.
+process.stdout.write(`pi: ${PI.from}
+`);
 
 const failures = [];
 function check(name, ok, detail) {
@@ -142,9 +173,9 @@ check(
 
 // ---- spawn pi --------------------------------------------------------------
 const child = spawn(
-	process.execPath,
+	PI.command,
 	[
-		PI_CLI,
+		...PI.args,
 		"--mode",
 		"rpc",
 		"--agent-dir",

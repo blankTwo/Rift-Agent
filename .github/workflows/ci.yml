@@ -1,0 +1,90 @@
+# The probes in tests/manual/ are only worth anything if something runs them on
+# every push. Two jobs:
+#
+#   checks — everything that needs no `pi`: formatting, the Rust tests, and the
+#            two drift guards (persona split, extension harness).
+#   e2e    — a real `pi --mode rpc` child against a fake provider, at the version
+#            the client is pinned to *and* the latest published one. The client
+#            spawns whatever `pi` is on the user's PATH, so a prompt-text change
+#            upstream is a real failure mode, not a hypothetical one.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: fmt / test / drift guards
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # Formatting is a gate here because it is cheap: `cargo fmt --check` runs
+      # in seconds and a conflict-heavy file is not a reason to leave it out.
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo test
+        run: cargo test --all-targets
+
+      # The persona folders are generated from resources/prompts/source/*.md.
+      # If the generated copy and its source disagree, what the model is told
+      # and what the repo says are two different things.
+      - name: persona split matches its source
+        run: python tests/manual/split_persona.py --check
+        env:
+          PYTHONIOENCODING: utf-8
+
+      - name: extension harness
+        run: node tests/manual/rift-harness.mjs
+
+  e2e:
+    name: e2e (pi ${{ matrix.pi }})
+    needs: checks
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.7.0 is the version this repo was built against; `latest` is what a
+        # user installing today gets. Both have to work or the client is only
+        # correct on one machine.
+        pi: ["1.7.0", "latest"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: install pi
+        run: npm i -g @earendil-works/pi-coding-agent@${{ matrix.pi }} --no-audit --no-fund
+
+      # Resolve the CLI in the same step that uses it: the probe takes PI_CLI,
+      # and a probe pointed at the wrong pi would pass for the wrong reason.
+      - name: e2e probe
+        run: |
+          $cli = Join-Path (npm root -g) "@earendil-works/pi-coding-agent/dist/cli.js"
+          if (-not (Test-Path $cli)) { throw "pi CLI not found at $cli" }
+          $env:PI_CLI = $cli
+          node tests/manual/builtin_e2e_probe.mjs

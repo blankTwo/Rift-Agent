@@ -247,6 +247,23 @@ cargo run
 PI_CLI_ENTRY=/path/to/pi/packages/coding-agent/dist/cli.js cargo run
 ```
 
+### Checks
+
+```bash
+cargo fmt --all -- --check          # formatting is a gate, not an opinion
+cargo test --all-targets            # Rust unit tests
+node tests/manual/rift-harness.mjs  # extension harness (no pi needed)
+PYTHONIOENCODING=utf-8 python tests/manual/split_persona.py --check
+node tests/manual/builtin_e2e_probe.mjs   # real `pi --mode rpc` + fake provider
+```
+
+The last one spawns a real pi child against a fake provider and asserts on the
+`system` string it actually received, so it needs a `pi` install: the probe uses
+`PI_CLI` when set, otherwise a local install, otherwise `pi` on PATH. It is run
+in CI at both the version this repo was built against (1.7.0) and `latest`,
+because the client spawns whatever pi the user has. `.github/workflows/ci.yml`
+runs all of the above on every push and PR.
+
 ### Release Build
 
 ```bash
