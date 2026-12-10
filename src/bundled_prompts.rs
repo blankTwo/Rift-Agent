@@ -201,6 +201,38 @@ fn legacy_path(agent_dir: &Path, id: &str) -> PathBuf {
         .join(format!("{id}.md"))
 }
 
+/// `<agentDir>/desktop-bundled/prompts/<id>/core.md.prev` — the resident text
+/// this build overwrote.
+///
+/// The system prompt is rebuilt from `core.md` every turn, so upgrading the
+/// client changes what the model is told without asking. Keeping the previous
+/// text means the old behaviour stays reachable by pointing the switch at it:
+/// `/rift source <dir>/core.md.prev` (its `{{refs}}` resolves to the sibling
+/// `ref/`, so the file works as a persona).
+pub fn previous_path(agent_dir: &Path, id: &str) -> PathBuf {
+    dir_in(agent_dir, id).join("core.md.prev")
+}
+
+/// Write `desired`, keeping whatever this file said before as `<name>.prev`.
+///
+/// Only one previous version is kept: a second upgrade replaces it, so the
+/// folder holds "current" and "the one before" and never grows. Identical
+/// content is a no-op — a stable install must not churn the rollback copy.
+fn write_versioned(path: &Path, desired: &str) -> io::Result<()> {
+    let current = fs::read(path).unwrap_or_default();
+    if current == desired.as_bytes() {
+        return Ok(());
+    }
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        if !current.is_empty() {
+            // Best effort: failing to save the old copy must not block the new
+            // one, or an upgrade would leave the session without a persona.
+            let _ = fs::write(path.with_file_name(format!("{name}.prev")), &current);
+        }
+    }
+    write_if_changed(path, desired)
+}
+
 fn write_if_changed(path: &Path, desired: &str) -> io::Result<()> {
     if fs::read(path).unwrap_or_default() == desired.as_bytes() {
         return Ok(());
@@ -229,7 +261,7 @@ pub fn ensure_one(agent_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
 }
 
 fn materialize(agent_dir: &Path, persona: &BundledPersona) -> io::Result<()> {
-    write_if_changed(&core_path(agent_dir, persona.id), persona.source)?;
+    write_versioned(&core_path(agent_dir, persona.id), persona.source)?;
     for reference in persona.refs {
         write_if_changed(
             &ref_path(agent_dir, persona.id, reference.name),
@@ -474,6 +506,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_upgrade_keeps_the_persona_it_replaced() {
+        let agent = TempDir::new("versioned");
+        let core = core_path(&agent.0, DEFAULT_ID);
+        fs::create_dir_all(core.parent().unwrap()).unwrap();
+        // What an older build (or the user) had there before this one ran.
+        fs::write(&core, "上一版人设").unwrap();
+
+        ensure_one(&agent.0, DEFAULT_ID).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&core).unwrap(), DEFAULT_SOURCE);
+        assert_eq!(
+            fs::read_to_string(previous_path(&agent.0, DEFAULT_ID)).unwrap(),
+            "上一版人设",
+            "升级把旧版顶掉了，用户就没法退回去"
+        );
+
+        // A second run with identical content must not churn the rollback copy
+        // (otherwise the saved version becomes "the current one").
+        ensure_all(&agent.0).unwrap();
+        assert_eq!(
+            fs::read_to_string(previous_path(&agent.0, DEFAULT_ID)).unwrap(),
+            "上一版人设"
+        );
     }
 
     #[test]
