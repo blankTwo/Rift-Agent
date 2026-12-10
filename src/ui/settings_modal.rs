@@ -2461,7 +2461,7 @@ fn render_skills_tab<V: 'static>(
             }
         }
     }
-    package_skills.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    package_skills.sort_by_key(|(_, label)| label.to_lowercase());
 
     div()
         .flex()

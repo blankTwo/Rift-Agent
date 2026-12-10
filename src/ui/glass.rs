@@ -165,8 +165,12 @@ pub struct GlassButton {
     height: GlassHeight,
     emphasis: bool,
     full_width: bool,
-    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_click: Option<ClickHandler>,
 }
+
+/// The one callback shape every glass control takes; clippy counts the inline
+/// spelling as an unreadable type.
+pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 pub fn glass_button(id: impl Into<ElementId>, palette: &PiPalette, _cx: &App) -> GlassButton {
     GlassButton {
@@ -346,7 +350,7 @@ impl RenderOnce for GlassButton {
 pub struct GlassSegment {
     id: ElementId,
     label: SharedString,
-    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    on_click: ClickHandler,
 }
 
 impl GlassSegment {
@@ -474,7 +478,7 @@ pub struct GlassSwitch {
     id: ElementId,
     enabled: bool,
     palette: PiPalette,
-    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    on_click: ClickHandler,
 }
 
 pub fn glass_switch(
@@ -539,8 +543,8 @@ pub struct GlassSearch {
     full_width: bool,
     width: Option<f32>,
     field: AnyElement,
-    on_clear: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    on_activate: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_clear: ClickHandler,
+    on_activate: Option<ClickHandler>,
 }
 
 pub fn glass_search_field(
@@ -707,7 +711,7 @@ mod tests {
     #[test]
     fn control_sizes_and_gap_match_the_spec() {
         assert_eq!([GLASS_H_SM, GLASS_H_MD, GLASS_H_LG], [32.0, 40.0, 48.0]);
-        assert!(GLASS_GAP >= 8.0);
+        const { assert!(GLASS_GAP >= 8.0) };
     }
 
     #[test]
@@ -716,9 +720,9 @@ mod tests {
             [SWITCH_W, SWITCH_H, KNOB, SWITCH_PAD],
             [40.0, 24.0, 20.0, 2.0]
         );
-        assert!(SWITCH_H < GLASS_H_SM);
+        const { assert!(SWITCH_H < GLASS_H_SM) };
         assert!(((SWITCH_H - KNOB) / 2.0 - SWITCH_PAD).abs() < 1e-4);
-        assert!(SWITCH_W - KNOB - SWITCH_PAD * 2.0 > 0.0);
+        const { assert!(SWITCH_W - KNOB - SWITCH_PAD * 2.0 > 0.0) };
 
         let light = PiPalette::from_mode(false);
         assert_eq!(switch_track(&light, true), light.accent);

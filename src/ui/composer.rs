@@ -550,6 +550,29 @@ pub fn render_composer<V: 'static>(
                                         // Right: Primary Send / Steer / Queue / Abort CTA
                                         .child({
                                             let mut buttons: Vec<AnyElement> = Vec::new();
+                                            // 插话: the turn is interrupted with
+                                            // this text instead of finishing
+                                            // first. `Steer` had a handler, an RPC
+                                            // call and a dispatch branch but no
+                                            // button, so the only thing the user
+                                            // could do mid-turn was queue.
+                                            if props.is_streaming && has_text {
+                                                let on_steer = on_primary.clone();
+                                                buttons.push(
+                                                    glass_button("composer-steer", &palette, cx)
+                                                        .small()
+                                                        .label("插话")
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            on_steer(
+                                                                this,
+                                                                ComposerAction::Steer,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .into_any_element(),
+                                                );
+                                            }
                                             if props.is_streaming && has_text {
                                                 let on_follow = on_primary.clone();
                                                 buttons.push(

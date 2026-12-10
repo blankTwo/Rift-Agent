@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::bundled_ext::RiftState;
@@ -1254,7 +1254,6 @@ impl RiftAgentApp {
                 })
                 .chain(self.foreign_rift_profiles.iter().cloned())
                 .collect(),
-            ..UiPreferences::default()
         };
         if let Err(err) = pi_config::save_ui_prefs(&prefs) {
             warn!(error = %err, "failed to persist desktop UI preferences");
@@ -1538,7 +1537,13 @@ impl RiftAgentApp {
                 });
                 self.schedule_reconnect(tab_id.to_string(), cx);
             }
-            RpcNotification::UncorrelatedResponse(_) => {}
+            // A response whose id no longer has a waiter: either the request
+            // already timed out (harmless) or the ids never matched, which
+            // would make every call hang until its timeout. Log the id so the
+            // second case is visible instead of silent.
+            RpcNotification::UncorrelatedResponse(resp) => {
+                debug!(id = ?resp.id, "response with no matching request");
+            }
             RpcNotification::ExtensionUiRequest(req) => match req {
                 ExtensionUiRequest::Select {
                     id, title, options, ..
@@ -1950,12 +1955,8 @@ impl RiftAgentApp {
                 AgentEvent::ThinkingLevelChanged { level } => {
                     tab.thinking_level = level;
                 }
-                AgentEvent::SessionInfoChanged { name } => {
-                    if let Some(n) = name {
-                        if !n.is_empty() {
-                            tab.title = n;
-                        }
-                    }
+                AgentEvent::SessionInfoChanged { name: Some(name) } if !name.is_empty() => {
+                    tab.title = name;
                 }
                 _ => {}
             },
@@ -5832,7 +5833,7 @@ fn live_assistant_mut(tab: &mut TabSession) -> Option<&mut ChatItem> {
 /// `stream_tool_slots`) while holding the bubble, so they must not take the
 /// whole `TabSession` — Rust would refuse the second borrow.
 fn live_assistant_in<'a>(
-    messages: &'a mut Vec<ChatItem>,
+    messages: &'a mut [ChatItem],
     live: Option<&str>,
 ) -> Option<&'a mut ChatItem> {
     let index = live
@@ -6157,7 +6158,7 @@ fn commafy(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
