@@ -101,6 +101,10 @@ struct TabSession {
     rift_status_busy: bool,
     /// The next extension notify whose machine line answers our status query.
     rift_status_pending: bool,
+    /// Session branch tree, per tab: it used to be one global vector, so the
+    /// Tree tab kept rendering the previous tab's entries and clicking one
+    /// forked the *current* tab at an entry id it does not own.
+    tree_rows: Vec<TreeRow>,
 }
 
 impl TabSession {
@@ -144,6 +148,7 @@ impl TabSession {
             rift_status_text: None,
             rift_status_busy: false,
             rift_status_pending: false,
+            tree_rows: Vec::new(),
         }
     }
 
@@ -255,8 +260,6 @@ pub struct RiftAgentApp {
     chat_scroll_handle: ScrollHandle,
     /// Fork candidates for the command palette, refreshed from `get_fork_messages`.
     fork_points: Vec<CommandPaletteForkPoint>,
-    /// Flattened session branch tree rendered by the inspector "Tree" tab.
-    tree_rows: Vec<TreeRow>,
     /// Last user interaction; keeps the prism animation ticking for a moment.
     last_activity: Instant,
 }
@@ -522,7 +525,6 @@ impl RiftAgentApp {
                 .collect(),
             prism_phase: 0.0,
             fork_points: Vec::new(),
-            tree_rows: Vec::new(),
             last_activity: Instant::now(),
         };
 
@@ -997,8 +999,11 @@ impl RiftAgentApp {
 
     /// Pull the session branch tree for the inspector "Tree" tab.
     fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id.clone();
         let Some(client) = self.active_tab().client.clone() else {
-            self.tree_rows.clear();
+            if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+                tab.tree_rows.clear();
+            }
             cx.notify();
             return;
         };
@@ -1007,6 +1012,7 @@ impl RiftAgentApp {
         rt.spawn(async move {
             let _ = tx.send(client.request(RpcCommand::GetTree).await.ok());
         });
+        let tab_id = tab_id.clone();
 
         cx.spawn(async move |this, cx| {
             let Ok(Some(resp)) = rx.await else {
@@ -1017,7 +1023,9 @@ impl RiftAgentApp {
             };
             let rows = flatten_session_tree(&data.tree, data.leaf_id.as_deref());
             let _ = this.update(cx, |app, cx| {
-                app.tree_rows = rows;
+                if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                    tab.tree_rows = rows;
+                }
                 cx.notify();
             });
         })
@@ -1049,6 +1057,11 @@ impl RiftAgentApp {
                     Ok(()) => {
                         app.reload_tab_messages(tab_id.clone(), cx);
                         app.refresh_tab_stats(tab_id, cx);
+                        // The fork replaced the session: its tree is a different
+                        // tree from the one the row came from.
+                        if app.inspector_tab == InspectorTab::Tree {
+                            app.refresh_tree(cx);
+                        }
                         app.show_toast("已从所选条目创建会话分支", false, cx);
                     }
                     Err(err) => {
@@ -1793,6 +1806,10 @@ impl RiftAgentApp {
                     self.refresh_sessions(cx);
                     // Context usage / token counts only move when a turn finishes.
                     self.refresh_tab_stats(id, cx);
+                    // A finished turn appended entries; a visible tree is stale.
+                    if self.inspector_tab == InspectorTab::Tree {
+                        self.refresh_tree(cx);
+                    }
                 }
                 AgentEvent::CompactionStart { .. } => {
                     tab.is_streaming = true;
@@ -1891,6 +1908,11 @@ impl RiftAgentApp {
             }
             TitlebarAction::SelectTab(id) => {
                 self.active_tab_id = id;
+                // The tree is per session; showing the Tree tab across a switch
+                // would otherwise keep the previous tab's entries on screen.
+                if self.inspector_tab == InspectorTab::Tree {
+                    self.refresh_tree(cx);
+                }
                 cx.notify();
             }
             TitlebarAction::CloseTab(id) => {
@@ -4550,6 +4572,7 @@ impl Render for RiftAgentApp {
         let (active_provider, active_model_id) = split_model_label(&model_label);
         let active_thinking_level = active_tab.thinking_level;
         let available_thinking_levels = active_tab.available_thinking_levels.as_slice();
+        let tree_rows = active_tab.tree_rows.as_slice();
         let slash_count = slash_suggestions.len();
         let file_count = file_suggestions.len();
         let runtime_status = if rpc_connected {
@@ -4889,7 +4912,7 @@ impl Render for RiftAgentApp {
                                 files_search_input: &self.files_search_input,
                                 files_search_query: &files_search_query,
                                 collapsed_file_dirs,
-                                tree_rows: &self.tree_rows,
+                                tree_rows,
                                 width: self.inspector_width,
                             },
                             cx,
