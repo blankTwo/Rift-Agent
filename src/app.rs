@@ -32,6 +32,7 @@ use crate::ui::chat_view::{
 };
 use crate::ui::composer::{
     render_composer, ComposerAction, ComposerViewProps, FileRefSuggestion, SlashCommandSuggestion,
+    COMPOSER_SUGGESTION_LIMIT,
 };
 use crate::ui::extension_dialog::{
     render_extension_dialog, ActiveExtensionDialog, ExtensionDialogAction,
@@ -2237,6 +2238,13 @@ impl RiftAgentApp {
                 if trimmed.is_empty() {
                     return;
                 }
+                // Nowhere to send it: keep the text where the user can still
+                // edit it. Clearing first and then reporting "未连接" threw away
+                // what they had typed, and left a bubble that never got a reply.
+                if self.active_tab().client.is_none() {
+                    self.show_toast("RPC 未连接，重连后再发送", true, cx);
+                    return;
+                }
 
                 self.composer_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
@@ -2954,6 +2962,9 @@ impl RiftAgentApp {
                 .slash_commands
                 .iter()
                 .filter(|c| prefix.is_empty() || c.name.to_lowercase().contains(&prefix))
+                // The same cap the popup renders, or Enter can run a row the
+                // user never saw: Up/Down counted the whole list.
+                .take(COMPOSER_SUGGESTION_LIMIT)
                 .map(|c| c.name.clone())
                 .collect();
             if !matches.is_empty() {
@@ -2972,7 +2983,7 @@ impl RiftAgentApp {
                 .workspace_files
                 .iter()
                 .filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle))
-                .take(8)
+                .take(COMPOSER_SUGGESTION_LIMIT)
                 .cloned()
                 .collect();
             if !matches.is_empty() {
@@ -2989,6 +3000,12 @@ impl RiftAgentApp {
 
         let trimmed = composer_text.trim().to_string();
         if trimmed.is_empty() {
+            return;
+        }
+        // Same reason as the send button: a disconnected tab cannot answer, and
+        // a cleared box is a lost message.
+        if self.active_tab().client.is_none() {
+            self.show_toast("RPC 未连接，重连后再发送", true, cx);
             return;
         }
         self.composer_input.update(cx, |state, cx| {
@@ -4799,6 +4816,7 @@ impl Render for RiftAgentApp {
                 .slash_commands
                 .iter()
                 .filter(|c| prefix.is_empty() || c.name.to_lowercase().contains(&prefix))
+                .take(COMPOSER_SUGGESTION_LIMIT)
                 .map(|c| SlashCommandSuggestion {
                     name: c.name.clone(),
                     description: c.description.clone(),
@@ -4816,7 +4834,7 @@ impl Render for RiftAgentApp {
                     .workspace_files
                     .iter()
                     .filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle))
-                    .take(8)
+                    .take(COMPOSER_SUGGESTION_LIMIT)
                     .map(|f| FileRefSuggestion { path: f.clone() })
                     .collect()
             } else {
