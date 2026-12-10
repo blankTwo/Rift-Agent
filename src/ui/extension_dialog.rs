@@ -5,7 +5,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use super::glass::{glass_button, glass_emphasis, GLASS_GAP};
-use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
+use super::theme::{radius_md, radius_sm, radius_xl, PiPalette};
 
 /// Active modal request derived from `extension_ui_request`.
 #[derive(Clone, Debug)]
@@ -81,7 +81,7 @@ pub fn render_extension_dialog<V: 'static>(
         .flex()
         .items_center()
         .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .bg(palette.scrim_bg)
         .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
@@ -101,10 +101,14 @@ pub fn render_extension_dialog<V: 'static>(
                 .occlude()
                 .w(px(460.0))
                 .max_w(px(540.0))
-                .p(px(1.5))
                 .rounded(radius_xl())
-                .bg(lg_specular_border_bg(&palette))
+                .bg(palette.elevated_bg)
+                .border_1()
+                .border_color(palette.border)
                 .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -114,14 +118,6 @@ pub fn render_extension_dialog<V: 'static>(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(16.5))
-                        .bg(palette.lg_surface_elevated)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
                 // Header
                 .child(
                     div()
@@ -141,14 +137,15 @@ pub fn render_extension_dialog<V: 'static>(
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
+                                        .w(px(6.0))
+                                        .h(px(6.0))
                                         .rounded_full()
+                                        .flex_shrink_0()
                                         .bg(palette.accent),
                                 )
                                 .child(
                                     div()
-                                        .text_base()
+                                        .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .truncate()
@@ -158,7 +155,7 @@ pub fn render_extension_dialog<V: 'static>(
                         .child(
                             div()
                                 .id("ext-dialog-close-x")
-                                .p_1()
+                                .p_1p5()
                                 .rounded(radius_sm())
                                 .text_color(palette.text_muted)
                                 .cursor_pointer()
@@ -195,7 +192,7 @@ pub fn render_extension_dialog<V: 'static>(
                                     .p_5()
                                     .flex()
                                     .flex_col()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .children(options.iter().enumerate().map(|(idx, opt)| {
                                         let opt_val = opt.clone();
                                         let id_for_opt = req_id.clone();
@@ -205,12 +202,12 @@ pub fn render_extension_dialog<V: 'static>(
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .px_3()
-                                            .py_2()
+                                            .px_3p5()
+                                            .py_2p5()
                                             .rounded(radius_md())
-                                            .bg(palette.lg_surface)
+                                            .bg(palette.card_bg)
                                             .border_1()
-                                            .border_color(palette.border_subtle)
+                                            .border_color(palette.border)
                                             .text_sm()
                                             .text_color(palette.text_primary)
                                             .cursor_pointer()
@@ -218,8 +215,8 @@ pub fn render_extension_dialog<V: 'static>(
                                                 cx.stop_propagation();
                                             })
                                             .hover(|s| {
-                                                s.bg(palette.hover_bg)
-                                                    .border_color(palette.accent)
+                                                s.bg(palette.selected_bg)
+                                                    .border_color(palette.focus_border)
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 on_pick(
@@ -248,8 +245,7 @@ pub fn render_extension_dialog<V: 'static>(
                                     .justify_between()
                                     .px_5()
                                     .py_3()
-                                    .rounded_b(px(16.5))
-                                    .bg(palette.lg_surface)
+                                    .bg(palette.sidebar_bg)
                                     .border_t_1()
                                     .border_color(palette.border_subtle)
                                     .child(
@@ -299,8 +295,7 @@ pub fn render_extension_dialog<V: 'static>(
                                     .gap_2()
                                     .px_5()
                                     .py_3()
-                                    .rounded_b(px(16.5))
-                                    .bg(palette.lg_surface)
+                                    .bg(palette.sidebar_bg)
                                     .border_t_1()
                                     .border_color(palette.border_subtle)
                                     .child(
@@ -366,9 +361,9 @@ pub fn render_extension_dialog<V: 'static>(
                                             .px_3()
                                             .py_2()
                                             .rounded(radius_md())
-                                            .bg(palette.lg_surface)
+                                            .bg(palette.input_bg)
                                             .border_1()
-                                            .border_color(palette.border)
+                                            .border_color(palette.border_strong)
                                             .child(Input::new(input_state).appearance(false)),
                                     ),
                             )
@@ -380,8 +375,7 @@ pub fn render_extension_dialog<V: 'static>(
                                     .gap_2()
                                     .px_5()
                                     .py_3()
-                                    .rounded_b(px(16.5))
-                                    .bg(palette.lg_surface)
+                                    .bg(palette.sidebar_bg)
                                     .border_t_1()
                                     .border_color(palette.border_subtle)
                                     .child(
@@ -430,6 +424,5 @@ pub fn render_extension_dialog<V: 'static>(
                             .into_any_element()
                     }
                 }),
-                ),
         )
 }

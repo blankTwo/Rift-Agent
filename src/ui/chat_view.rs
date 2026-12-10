@@ -5,9 +5,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::theme::{
-    lg_specular_border_bg, radius_lg, radius_md, radius_sm, radius_xl, PiPalette, CHAT_MAX_WIDTH,
-};
+use super::theme::{radius_lg, radius_md, radius_pill, radius_sm, PiPalette, CHAT_MAX_WIDTH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -133,10 +131,10 @@ pub fn render_chat_view<V: 'static>(
                         .max_w(px(CHAT_MAX_WIDTH))
                         .mx_auto()
                         .px_6()
-                        .py_6()
+                        .py_7()
                         .flex()
                         .flex_col()
-                        .gap_5()
+                        .gap(px(24.0))
                         .when(props.items.is_empty(), |this| {
                             this.child(render_empty_state(
                                 props.workspace_name,
@@ -174,10 +172,10 @@ pub fn render_chat_view<V: 'static>(
                             .occlude()
                             .w(px(34.0))
                             .h(px(34.0))
-                            .rounded(px(10.0))
-                            .bg(palette.lg_surface_elevated)
+                            .rounded_full()
+                            .bg(palette.elevated_bg)
                             .border_1()
-                            .border_color(palette.border)
+                            .border_color(palette.border_strong)
                             .shadow_md()
                             .flex()
                             .items_center()
@@ -188,8 +186,8 @@ pub fn render_chat_view<V: 'static>(
                                 cx.stop_propagation();
                             })
                             .hover(|s| {
-                                s.bg(palette.hover_bg)
-                                    .border_color(palette.focus_border)
+                                s.bg(palette.surface_subtle)
+                                    .border_color(palette.border_strong)
                                     .text_color(palette.text_primary)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -208,13 +206,6 @@ fn render_empty_state<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ChatAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
-    let dot_colors = [
-        palette.prism_cobalt,
-        palette.prism_cyan,
-        palette.prism_iris,
-        palette.prism_amber,
-    ];
-
     let render_chip = |idx: usize,
                        title: &'static str,
                        desc: &'static str,
@@ -222,25 +213,27 @@ fn render_empty_state<V: 'static>(
                        cx: &mut Context<V>| {
         let prompt_str = prompt.to_string();
         let on_pick = on_action.clone();
-        let dot_color = dot_colors[idx % dot_colors.len()];
         div()
             .id(("quick-prompt-chip", idx))
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
+            .gap_1()
+            .px_4()
+            .py_3()
             .rounded(radius_lg())
-            .bg(palette.lg_surface)
+            .bg(palette.card_bg)
             .border_1()
-            .border_color(palette.border_subtle)
-            .overflow_hidden()
+            .border_color(palette.border)
+            .shadow_xs()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .hover(|s| {
-                s.bg(palette.lg_surface_elevated)
-                    .border_color(palette.focus_border)
+                s.bg(palette.surface_subtle)
+                    .border_color(palette.border_strong)
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_pick(
@@ -252,40 +245,18 @@ fn render_empty_state<V: 'static>(
             }))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3p5()
-                    .py_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(dot_color),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .truncate()
-                            .child(desc),
-                    ),
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .truncate()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .truncate()
+                    .child(desc),
             )
     };
 
@@ -299,138 +270,119 @@ fn render_empty_state<V: 'static>(
         .child(
             div()
                 .w_full()
-                .max_w(px(640.0))
-                .p(px(1.5))
-                .rounded(radius_xl())
-                .bg(lg_specular_border_bg(palette))
-                .shadow_lg()
+                .max_w(px(620.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(24.0))
+                // Workspace + Model subtle pill badge
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded(radius_pill())
+                        .bg(palette.pill_bg)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(palette.accent),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(workspace_name.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("·"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(model_label.to_string()),
+                        ),
+                )
+                // Calm editorial headline + subtitle
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("准备开始做什么？"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(
+                                    "在下方输入任务，使用 / 唤起命令，使用 @ 引用工作区文件",
+                                ),
+                        ),
+                )
+                // 2x2 Quick-start prompt cards
                 .child(
                     div()
                         .w_full()
                         .flex()
                         .flex_col()
-                        .rounded(px(16.5))
-                        .bg(palette.lg_surface_elevated)
-                        .overflow_hidden()
-                                    .child(
+                        .gap_2p5()
+                        .child(
                             div()
                                 .w_full()
                                 .flex()
-                                .flex_col()
-                                .items_center()
-                                .px_6()
-                                .py_7()
-                                .gap_5()
-                                // Workspace + Model Liquid Glass pill badge
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_3p5()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(palette.lg_pill)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(palette.prism_cyan),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .child(workspace_name.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("·"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_secondary)
-                                                .child(model_label.to_string()),
-                                        ),
-                                )
-                                // Studio headline + subtitle
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xl()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .child("准备开始做什么？"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child(
-                                                    "在下方输入任务，使用 / 唤起命令，使用 @ 引用工作区文件",
-                                                ),
-                                        ),
-                                )
-                                // 2x2 Quick-start Chinese studio prompt cards
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2p5()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .gap_2p5()
-                                                .child(render_chip(
-                                                    0,
-                                                    QUICK_PROMPTS[0].0,
-                                                    QUICK_PROMPTS[0].1,
-                                                    QUICK_PROMPTS[0].2,
-                                                    cx,
-                                                ))
-                                                .child(render_chip(
-                                                    1,
-                                                    QUICK_PROMPTS[1].0,
-                                                    QUICK_PROMPTS[1].1,
-                                                    QUICK_PROMPTS[1].2,
-                                                    cx,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .gap_2p5()
-                                                .child(render_chip(
-                                                    2,
-                                                    QUICK_PROMPTS[2].0,
-                                                    QUICK_PROMPTS[2].1,
-                                                    QUICK_PROMPTS[2].2,
-                                                    cx,
-                                                ))
-                                                .child(render_chip(
-                                                    3,
-                                                    QUICK_PROMPTS[3].0,
-                                                    QUICK_PROMPTS[3].1,
-                                                    QUICK_PROMPTS[3].2,
-                                                    cx,
-                                                )),
-                                        ),
-                                ),
+                                .gap_2p5()
+                                .child(render_chip(
+                                    0,
+                                    QUICK_PROMPTS[0].0,
+                                    QUICK_PROMPTS[0].1,
+                                    QUICK_PROMPTS[0].2,
+                                    cx,
+                                ))
+                                .child(render_chip(
+                                    1,
+                                    QUICK_PROMPTS[1].0,
+                                    QUICK_PROMPTS[1].1,
+                                    QUICK_PROMPTS[1].2,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap_2p5()
+                                .child(render_chip(
+                                    2,
+                                    QUICK_PROMPTS[2].0,
+                                    QUICK_PROMPTS[2].1,
+                                    QUICK_PROMPTS[2].2,
+                                    cx,
+                                ))
+                                .child(render_chip(
+                                    3,
+                                    QUICK_PROMPTS[3].0,
+                                    QUICK_PROMPTS[3].1,
+                                    QUICK_PROMPTS[3].2,
+                                    cx,
+                                )),
                         ),
                 ),
         )
@@ -456,13 +408,6 @@ fn render_chat_item<V: 'static>(
             let on_fork = on_action.clone();
             let group_name: SharedString = format!("user-msg-{}", m_idx).into();
 
-            // Subtle tinted translucent Apple Liquid Glass surface for user bubbles
-            let user_glass_bg = if palette.is_dark {
-                hsla(220.0 / 360.0, 0.42, 0.20, 0.72)
-            } else {
-                hsla(216.0 / 360.0, 0.85, 0.94, 0.84)
-            };
-
             div()
                 .flex()
                 .justify_end()
@@ -475,32 +420,21 @@ fn render_chat_item<V: 'static>(
                         .flex_col()
                         .items_end()
                         .gap_1()
-                        // Right-aligned Apple Liquid Glass bubble (no "我" / "你")
+                        // Right-aligned calm neutral user message card
                         .child(
                             div()
-                                .p(px(1.0))
-                                .rounded(radius_xl())
-                                .bg(lg_specular_border_bg(palette))
-                                .shadow_sm()
-                                .child(
-                                    div()
-                                        .rounded(px(17.0))
-                                        .bg(user_glass_bg)
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .px_4()
-                                                .py_2p5()
-                                                .text_sm()
-                                                .line_height(relative(1.55))
-                                                .text_color(palette.text_primary)
-                                                .child(text.clone()),
-                                        ),
-                                ),
+                                .rounded(radius_lg())
+                                .bg(palette.user_card_bg)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .px_4()
+                                .py_2p5()
+                                .text_sm()
+                                .line_height(relative(1.58))
+                                .text_color(palette.text_primary)
+                                .child(text.clone()),
                         )
-                        // Subtle timestamp + hover-revealed Copy / Fork glass pills
+                        // Subtle timestamp + hover-revealed ghost actions
                         .child(
                             div()
                                 .flex()
@@ -520,19 +454,15 @@ fn render_chat_item<V: 'static>(
                                                 .id(("user-copy", m_idx))
                                                 .px_2()
                                                 .py_0p5()
-                                                .rounded_full()
-                                                .bg(palette.lg_pill)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
+                                                .rounded(radius_sm())
                                                 .text_xs()
-                                                .text_color(palette.text_secondary)
+                                                .text_color(palette.text_muted)
                                                 .cursor_pointer()
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
                                                 .hover(|s| {
                                                     s.bg(palette.hover_bg)
-                                                        .border_color(palette.border)
                                                         .text_color(palette.text_primary)
                                                 })
                                                 .on_click(cx.listener(
@@ -566,19 +496,15 @@ fn render_chat_item<V: 'static>(
                                                 .id(("user-fork", m_idx))
                                                 .px_2()
                                                 .py_0p5()
-                                                .rounded_full()
-                                                .bg(palette.lg_pill)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
+                                                .rounded(radius_sm())
                                                 .text_xs()
-                                                .text_color(palette.text_secondary)
+                                                .text_color(palette.text_muted)
                                                 .cursor_pointer()
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
                                                 .hover(|s| {
                                                     s.bg(palette.hover_bg)
-                                                        .border_color(palette.border)
                                                         .text_color(palette.text_primary)
                                                 })
                                                 .on_click(cx.listener(
@@ -626,8 +552,8 @@ fn render_chat_item<V: 'static>(
                 .gap_2()
                 .px_3p5()
                 .py_2()
-                .rounded(radius_lg())
-                .bg(palette.lg_surface)
+                .rounded(radius_md())
+                .bg(palette.surface_subtle)
                 .border_1()
                 .border_color(border)
                 .text_xs()
@@ -672,7 +598,7 @@ fn render_chat_item<V: 'static>(
                 .flex_col()
                 .gap_2p5()
                 .w_full()
-                // Thinking accordion (Apple Liquid Glass specular surface)
+                // Collapsible Thinking accordion
                 .when_some(thinking.as_ref(), |this, tb| {
                     let label = if tb.is_streaming {
                         "思考中...".to_string()
@@ -684,113 +610,96 @@ fn render_chat_item<V: 'static>(
 
                     this.child(
                         div()
-                            .p(px(1.0))
+                            .flex()
+                            .flex_col()
                             .rounded(radius_lg())
-                            .bg(lg_specular_border_bg(palette))
+                            .bg(palette.surface_subtle)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .id(("thinking-toggle", m_idx))
                                     .flex()
-                                    .flex_col()
-                                    .rounded(px(11.0))
-                                    .bg(palette.lg_surface)
-                                    .overflow_hidden()
-                                                            .child(
+                                    .items_center()
+                                    .justify_between()
+                                    .px_3()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        on_toggle_thinking(
+                                            this,
+                                            ChatAction::ToggleThinking(msg_id_thinking.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
                                         div()
-                                            .id(("thinking-toggle", m_idx))
                                             .flex()
                                             .items_center()
-                                            .justify_between()
-                                            .px_3()
-                                            .py_1p5()
-                                            .rounded_t(px(11.0))
-                                            .when(!tb.expanded || tb.text.is_empty(), |s| {
-                                                s.rounded_b(px(11.0))
-                                            })
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .hover(|s| s.bg(palette.hover_bg))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                on_toggle_thinking(
-                                                    this,
-                                                    ChatAction::ToggleThinking(
-                                                        msg_id_thinking.clone(),
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .text_xs()
-                                                    .text_color(palette.text_secondary)
-                                                    .child(
-                                                        div()
-                                                            .w(px(6.0))
-                                                            .h(px(6.0))
-                                                            .rounded_full()
-                                                            .bg(if tb.is_streaming {
-                                                                palette.streaming_green
-                                                            } else {
-                                                                palette.prism_iris
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .child(label),
-                                                    ),
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if tb.is_streaming {
+                                                        palette.streaming_green
+                                                    } else {
+                                                        palette.text_muted
+                                                    }),
                                             )
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_full()
-                                                    .bg(palette.lg_pill)
-                                                    .border_1()
-                                                    .border_color(palette.border_subtle)
-                                                    .text_xs()
-                                                    .text_color(palette.text_secondary)
-                                                    .child(
-                                                        Icon::new(if tb.expanded {
-                                                            IconName::ChevronDown
-                                                        } else {
-                                                            IconName::ChevronRight
-                                                        })
-                                                        .xsmall(),
-                                                    )
-                                                    .child(if tb.expanded { "收起" } else { "展开" }),
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(label),
                                             ),
                                     )
-                                    .when(tb.expanded && !tb.text.is_empty(), |this| {
-                                        this.child(
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(if tb.expanded { "收起" } else { "展开" })
+                                            .child(
+                                                Icon::new(if tb.expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .xsmall(),
+                                            ),
+                                    ),
+                            )
+                            .when(tb.expanded && !tb.text.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
+                                        .bg(palette.card_bg)
+                                        .child(
                                             div()
-                                                .px_3()
-                                                .py_2p5()
-                                                .rounded_b(px(11.0))
-                                                .border_t_1()
-                                                .border_color(palette.border_subtle)
-                                                .bg(palette.code_bg)
-                                                .child(
-                                                    div()
-                                                        .pl_2p5()
-                                                        .border_l_2()
-                                                        .border_color(palette.prism_iris)
-                                                        .text_xs()
-                                                        .line_height(relative(1.55))
-                                                        .text_color(palette.text_secondary)
-                                                        .child(tb.text.clone()),
-                                                ),
-                                        )
-                                    }),
-                            ),
+                                                .pl_3()
+                                                .border_l_2()
+                                                .border_color(palette.border_strong)
+                                                .text_xs()
+                                                .line_height(relative(1.6))
+                                                .text_color(palette.text_secondary)
+                                                .child(tb.text.clone()),
+                                        ),
+                                )
+                            }),
                     )
                 })
                 // Tool call step cards (Apple Liquid Glass)
@@ -818,10 +727,7 @@ fn render_chat_item<V: 'static>(
                                                 .id(("toggle-all-tools", m_idx))
                                                 .px_2()
                                                 .py_0p5()
-                                                .rounded_full()
-                                                .bg(palette.lg_pill)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
+                                                .rounded(radius_sm())
                                                 .text_xs()
                                                 .text_color(palette.text_secondary)
                                                 .cursor_pointer()
@@ -878,33 +784,29 @@ fn render_chat_item<V: 'static>(
                         on_action.clone(),
                     ))
                 })
-                // Hover-revealed message actions (Copy / Fork Liquid Glass pills)
+                // Hover-revealed message actions (ghost buttons)
                 .when(!*is_streaming && !text.is_empty(), |this| {
                     this.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .opacity(0.0)
                             .group_hover(asst_group, |s| s.opacity(1.0))
                             .child(
                                 div()
                                     .id(("asst-copy", m_idx))
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(palette.lg_pill)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius_sm())
                                     .text_xs()
-                                    .text_color(palette.text_secondary)
+                                    .text_color(palette.text_muted)
                                     .cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .hover(|s| {
                                         s.bg(palette.hover_bg)
-                                            .border_color(palette.border)
                                             .text_color(palette.text_primary)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -930,21 +832,17 @@ fn render_chat_item<V: 'static>(
                             .child(
                                 div()
                                     .id(("asst-fork", m_idx))
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(palette.lg_pill)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius_sm())
                                     .text_xs()
-                                    .text_color(palette.text_secondary)
+                                    .text_color(palette.text_muted)
                                     .cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .hover(|s| {
                                         s.bg(palette.hover_bg)
-                                            .border_color(palette.border)
                                             .text_color(palette.text_primary)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -959,7 +857,7 @@ fn render_chat_item<V: 'static>(
                             ),
                     )
                 })
-                // Obsidian Prism streaming pulse & cursor indicator
+                // Subtle streaming indicator
                 .when(*is_streaming, |this| {
                     this.child(render_streaming_indicator(palette))
                 })
@@ -968,20 +866,11 @@ fn render_chat_item<V: 'static>(
     }
 }
 
-/// Sleek glowing Obsidian Prism streaming pulse / cursor indicator.
+/// Calm, restrained streaming indicator.
 fn render_streaming_indicator(palette: &PiPalette) -> impl IntoElement {
-    let cursor_gradient = linear_gradient(
-        180.0,
-        linear_color_stop(palette.prism_cyan, 0.0),
-        linear_color_stop(palette.prism_iris, 1.0),
-    );
-    let mut halo = palette.prism_cyan;
-    halo.a = if palette.is_dark { 0.24 } else { 0.18 };
-
     div()
         .flex()
         .items_center()
-        .gap_2()
         .pt_0p5()
         .child(
             div()
@@ -990,35 +879,16 @@ fn render_streaming_indicator(palette: &PiPalette) -> impl IntoElement {
                 .gap_2()
                 .px_2p5()
                 .py_1()
-                .rounded_full()
-                .bg(palette.lg_pill)
+                .rounded(radius_pill())
+                .bg(palette.surface_subtle)
                 .border_1()
                 .border_color(palette.border_subtle)
-                // Glowing prism vertical stream cursor
                 .child(
                     div()
-                        .w(px(3.0))
-                        .h(px(12.0))
+                        .w(px(6.0))
+                        .h(px(6.0))
                         .rounded_full()
-                        .bg(cursor_gradient),
-                )
-                // Concentric luminous pulse orb
-                .child(
-                    div()
-                        .w(px(10.0))
-                        .h(px(10.0))
-                        .rounded_full()
-                        .bg(halo)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .bg(palette.prism_cyan),
-                        ),
+                        .bg(palette.streaming_green),
                 )
                 .child(
                     div()
@@ -1061,199 +931,178 @@ fn render_tool_call_card<V: 'static>(
         .unwrap_or_default();
 
     div()
-        .p(px(1.0))
+        .flex()
+        .flex_col()
         .rounded(radius_lg())
-        .bg(lg_specular_border_bg(palette))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.border)
+        .overflow_hidden()
         .child(
             div()
+                .id(("tool-toggle", m_idx * 1000 + t_idx))
                 .flex()
-                .flex_col()
-                .rounded(px(11.0))
-                .bg(palette.lg_surface)
-                .overflow_hidden()
-                    .child(
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .hover(|s| s.bg(palette.hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_action(
+                        this,
+                        ChatAction::ToggleToolCall {
+                            message_id: msg_id_tool.clone(),
+                            tool_id: tool_id.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }))
+                .child(
                     div()
-                        .id(("tool-toggle", m_idx * 1000 + t_idx))
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_2()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_t(px(11.0))
-                        .when(!tc.expanded, |s| s.rounded_b(px(11.0)))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .hover(|s| s.bg(palette.hover_bg))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_action(
-                                this,
-                                ChatAction::ToggleToolCall {
-                                    message_id: msg_id_tool.clone(),
-                                    tool_id: tool_id.clone(),
-                                },
-                                window,
-                                cx,
-                            );
-                        }))
+                        .min_w_0()
+                        .flex_1()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .rounded_full()
-                                        .bg(palette.lg_pill)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(palette.text_secondary)
-                                        .child(
-                                            Icon::new(if tc.expanded {
-                                                IconName::ChevronDown
-                                            } else {
-                                                IconName::ChevronRight
-                                            })
-                                            .xsmall(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(palette.lg_pill)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(tc.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .truncate()
-                                        .child(tc.args_summary.clone()),
-                                ),
+                            Icon::new(if tc.expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall()
+                            .text_color(palette.text_muted),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .flex_shrink_0()
-                                .when(!duration_str.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(duration_str),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(palette.lg_pill)
-                                        .child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(status_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(status_color)
-                                                .child(status_text),
-                                        ),
-                                ),
+                                .px_2()
+                                .py_0p5()
+                                .rounded(radius_sm())
+                                .bg(palette.pill_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tc.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(tc.args_summary.clone()),
                         ),
                 )
-                .when(tc.expanded, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .px_3()
-                            .py_2p5()
-                            .border_t_1()
-                            .border_color(palette.border_subtle)
-                            .when(!tc.args_pretty.is_empty(), |this| {
-                                this.child(
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .flex_shrink_0()
+                        .when(!duration_str.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(duration_str),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_muted)
-                                                .child("参数"),
-                                        )
-                                        .child(
-                                            div()
-                                                .p_2p5()
-                                                .rounded(radius_sm())
-                                                .bg(palette.code_bg)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
-                                                .font_family(mono_font.clone())
-                                                .text_xs()
-                                                .line_height(relative(1.5))
-                                                .text_color(palette.text_secondary)
-                                                .child(tc.args_pretty.clone()),
-                                        ),
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(status_color),
                                 )
-                            })
-                            .when(!tc.output.is_empty(), |this| {
-                                this.child(
+                                .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_muted)
-                                                .child("输出"),
-                                        )
-                                        .child(
-                                            div()
-                                                .p_2p5()
-                                                .rounded(radius_sm())
-                                                .bg(palette.code_bg)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
-                                                .font_family(mono_font.clone())
-                                                .text_xs()
-                                                .line_height(relative(1.5))
-                                                .text_color(palette.text_primary)
-                                                .child(tc.output.clone()),
-                                        ),
-                                )
-                            }),
-                    )
-                }),
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_color)
+                                        .child(status_text),
+                                ),
+                        ),
+                ),
         )
+        .when(tc.expanded, |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.surface_subtle)
+                    .when(!tc.args_pretty.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child("参数"),
+                                )
+                                .child(
+                                    div()
+                                        .p_2p5()
+                                        .rounded(radius_sm())
+                                        .bg(palette.code_bg)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .line_height(relative(1.5))
+                                        .text_color(palette.text_secondary)
+                                        .child(tc.args_pretty.clone()),
+                                ),
+                        )
+                    })
+                    .when(!tc.output.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child("输出"),
+                                )
+                                .child(
+                                    div()
+                                        .p_2p5()
+                                        .rounded(radius_sm())
+                                        .bg(palette.code_bg)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .line_height(relative(1.5))
+                                        .text_color(palette.text_primary)
+                                        .child(tc.output.clone()),
+                                ),
+                        )
+                    }),
+            )
+        })
 }
 
 // ============================================================================
@@ -1367,11 +1216,6 @@ fn render_markdown_blocks<V: 'static>(
                         .children(items.into_iter().enumerate().map(|(i_idx, item)| {
                             let item_streaming = tail_streaming && (i_idx + 1 == item_count);
                             let indent_px = (item.indent.min(4) as f32) * 14.0;
-                            let dot_color = if item.indent == 0 {
-                                palette.prism_cyan
-                            } else {
-                                palette.prism_iris
-                            };
                             div()
                                 .flex()
                                 .items_start()
@@ -1384,7 +1228,7 @@ fn render_markdown_blocks<V: 'static>(
                                         .h(px(5.0))
                                         .flex_shrink_0()
                                         .rounded_full()
-                                        .bg(dot_color),
+                                        .bg(palette.text_muted),
                                 )
                                 .child(
                                     div()
@@ -1423,8 +1267,8 @@ fn render_markdown_blocks<V: 'static>(
                                         .pt(px(1.0))
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.prism_cobalt)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary)
                                         .child(format!("{}.", item.number)),
                                 )
                                 .child(
@@ -1448,26 +1292,20 @@ fn render_markdown_blocks<V: 'static>(
                     let joined = lines.join("\n");
                     div()
                         .px_3p5()
-                        .py_2p5()
+                        .py_2()
                         .rounded(radius_md())
-                        .bg(palette.lg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            div()
-                                .pl_3()
-                                .border_l_2()
-                                .border_color(palette.prism_iris)
-                                .text_sm()
-                                .line_height(relative(1.58))
-                                .text_color(palette.text_secondary)
-                                .child(render_inline_markdown(
-                                    &joined,
-                                    tail_streaming,
-                                    palette,
-                                    mono_font,
-                                )),
-                        )
+                        .bg(palette.surface_subtle)
+                        .border_l_2()
+                        .border_color(palette.border_strong)
+                        .text_sm()
+                        .line_height(relative(1.58))
+                        .text_color(palette.text_secondary)
+                        .child(render_inline_markdown(
+                            &joined,
+                            tail_streaming,
+                            palette,
+                            mono_font,
+                        ))
                         .into_any_element()
                 }
                 MarkdownBlock::HorizontalRule => div()
@@ -1490,123 +1328,89 @@ fn render_markdown_blocks<V: 'static>(
                     let on_copy = on_action.clone();
 
                     div()
-                        .p(px(1.0))
+                        .flex()
+                        .flex_col()
                         .rounded(radius_lg())
-                        .bg(lg_specular_border_bg(palette))
+                        .bg(palette.code_bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .overflow_hidden()
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .rounded(px(11.0))
-                                .bg(palette.code_bg)
-                                .overflow_hidden()
-                                                    .child(
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_1p5()
+                                .bg(palette.surface_subtle)
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_t(px(11.0))
-                                        .bg(palette.lg_surface)
-                                        .border_b_1()
-                                        .border_color(palette.border_subtle)
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_secondary)
+                                                .child(header_label),
+                                        )
+                                        .when(!is_closed && is_streaming, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child("输出中..."),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("copy-code-btn", m_idx * 1000 + b_idx))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(radius_sm())
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .hover(|s| {
+                                            s.bg(palette.hover_bg)
+                                                .text_color(palette.text_primary)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code_for_copy.clone(),
+                                            ));
+                                            on_copy(
+                                                this,
+                                                ChatAction::CopyCode(code_for_copy.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(palette.lg_pill)
-                                                        .border_1()
-                                                        .border_color(palette.border_subtle)
-                                                        .child(
-                                                            div()
-                                                                .w(px(5.0))
-                                                                .h(px(5.0))
-                                                                .rounded_full()
-                                                                .bg(palette.prism_cyan),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(palette.text_secondary)
-                                                                .child(header_label),
-                                                        ),
-                                                )
-                                                .when(!is_closed && is_streaming, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.text_muted)
-                                                            .child("输出中..."),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("copy-code-btn", m_idx * 1000 + b_idx))
-                                                .px_2p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(palette.lg_pill)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
-                                                .text_xs()
-                                                .text_color(palette.text_secondary)
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(palette.hover_bg)
-                                                        .border_color(palette.border)
-                                                        .text_color(palette.text_primary)
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                code_for_copy.clone(),
-                                                            ),
-                                                        );
-                                                        on_copy(
-                                                            this,
-                                                            ChatAction::CopyCode(
-                                                                code_for_copy.clone(),
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(Icon::new(IconName::Copy).xsmall())
-                                                        .child("复制"),
-                                                ),
+                                                .gap_1()
+                                                .child(Icon::new(IconName::Copy).xsmall())
+                                                .child("复制"),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .p_3()
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .line_height(relative(1.58))
-                                        .text_color(palette.text_primary)
-                                        .child(code),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .p_3()
+                                .font_family(mono_font.clone())
+                                .text_xs()
+                                .line_height(relative(1.6))
+                                .text_color(palette.text_primary)
+                                .child(code),
                         )
                         .into_any_element()
                 }
@@ -2123,16 +1927,8 @@ fn render_inline_markdown(
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(parsed.spans.len());
     let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
 
-    let code_fg = if palette.is_dark {
-        palette.prism_cyan
-    } else {
-        palette.prism_cobalt
-    };
-    let code_bg = if palette.is_dark {
-        hsla(210.0 / 360.0, 0.45, 0.55, 0.16)
-    } else {
-        hsla(215.0 / 360.0, 0.65, 0.48, 0.12)
-    };
+    let code_fg = palette.text_primary;
+    let code_bg = palette.pill_bg;
 
     for (range, kind) in parsed.spans {
         if range.is_empty() {

@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::glass::{glass_button, glass_emphasis, glass_segmented, glass_switch, GlassSegment, GLASS_GAP};
-use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
+use super::theme::{radius_lg, radius_md, radius_sm, radius_xl, PiPalette};
 use crate::config::model_discovery::DiscoveredModel;
 
 // ============================================================================
@@ -497,7 +497,7 @@ pub fn render_settings_modal<V: 'static>(
         .flex()
         .items_center()
         .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
+        .bg(palette.scrim_bg)
         .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
@@ -514,12 +514,14 @@ pub fn render_settings_modal<V: 'static>(
                 .h(relative(0.88))
                 .min_h(px(560.0))
                 .max_h(px(880.0))
-                .p(px(1.5))
                 .rounded(radius_xl())
-                .bg(lg_specular_border_bg(&palette))
+                .bg(palette.app_bg)
+                .border_1()
+                .border_color(palette.border)
                 .shadow_xl()
+                .overflow_hidden()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -529,34 +531,15 @@ pub fn render_settings_modal<V: 'static>(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .rounded(px(16.5))
-                        .bg(palette.lg_surface_elevated)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .flex()
-                                .flex_row()
                 // Left Navigation Rail
                 .child(
                     div()
-                        .w(px(208.0))
+                        .w(px(212.0))
                         .h_full()
                         .flex_shrink_0()
-                        .rounded_tl(px(16.5))
-                        .rounded_bl(px(16.5))
-                        .bg(palette.lg_surface)
+                        .bg(palette.sidebar_bg)
                         .border_r_1()
-                        .border_color(palette.border_subtle)
+                        .border_color(palette.border)
                         .flex()
                         .flex_col()
                         .justify_between()
@@ -568,11 +551,14 @@ pub fn render_settings_modal<V: 'static>(
                                 .gap_3()
                                 .child(
                                     div()
-                                        .px_2()
-                                        .pt_1()
-                                        .pb_2()
+                                        .px_2p5()
+                                        .pt_1p5()
+                                        .pb_3()
                                         .border_b_1()
                                         .border_color(palette.border_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
                                         .child(
                                             div()
                                                 .text_sm()
@@ -591,7 +577,7 @@ pub fn render_settings_modal<V: 'static>(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
+                                        .gap_0p5()
                                         .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
                                             let is_active = tab == props.active_tab;
                                             let on_tab = on_action.clone();
@@ -599,20 +585,14 @@ pub fn render_settings_modal<V: 'static>(
                                                 .id(("settings-nav-tab", idx))
                                                 .flex()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap_2p5()
                                                 .px_2p5()
                                                 .py_2()
                                                 .rounded(radius_md())
                                                 .cursor_pointer()
-                                                .when(is_active, |s| {
-                                                    s.bg(palette.accent_soft)
-                                                        .border_1()
-                                                        .border_color(palette.accent)
-                                                })
+                                                .when(is_active, |s| s.bg(palette.selected_bg))
                                                 .when(!is_active, |s| {
-                                                    s.border_1()
-                                                        .border_color(hsla(0.0, 0.0, 0.0, 0.0))
-                                                        .hover(|h| h.bg(palette.hover_bg))
+                                                    s.hover(|h| h.bg(palette.hover_bg))
                                                 })
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     on_tab(
@@ -656,6 +636,7 @@ pub fn render_settings_modal<V: 'static>(
                         .flex_1()
                         .min_w_0()
                         .h_full()
+                        .bg(palette.app_bg)
                         .flex()
                         .flex_col()
                         // Header
@@ -664,8 +645,8 @@ pub fn render_settings_modal<V: 'static>(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px_5()
-                                .py_3p5()
+                                .px_6()
+                                .py_4()
                                 .border_b_1()
                                 .border_color(palette.border_subtle)
                                 .child(
@@ -675,7 +656,7 @@ pub fn render_settings_modal<V: 'static>(
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_base()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
                                                 .child(props.active_tab.label().to_string()),
@@ -709,7 +690,7 @@ pub fn render_settings_modal<V: 'static>(
                                         .child(Icon::new(IconName::Close).xsmall()),
                                 ),
                         )
-                        // Tab Body: MCP 页自己管滚动（主从两栏），其余页面统一 padding + 滚动
+                        // Tab Body: MCP / Plugins / Models 页自己管滚动（主从两栏），其余页面统一 padding + 滚动
                         .child(render_tab_body(
                             &props,
                             &palette,
@@ -722,10 +703,9 @@ pub fn render_settings_modal<V: 'static>(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px_5()
+                                .px_6()
                                 .py_3()
-                                .rounded_br(px(16.5))
-                                .bg(palette.lg_surface)
+                                .bg(palette.sidebar_bg)
                                 .border_t_1()
                                 .border_color(palette.border_subtle)
                                 .child(
@@ -747,8 +727,6 @@ pub fn render_settings_modal<V: 'static>(
                                             );
                                         })),
                                 ),
-                        ),
-                ),
                         ),
                 ),
         )
@@ -808,7 +786,7 @@ fn render_tab_body<V: 'static>(
             .min_h_0()
             .w_full()
             .overflow_y_scrollbar()
-            .p_5()
+            .p_6()
             .child(content)
             .into_any_element()
     }
@@ -923,7 +901,8 @@ fn render_models_providers_tab<V: 'static>(
                 .items_center()
                 .gap_3()
                 .px_5()
-                .py_3()
+                .py_3p5()
+                .bg(palette.sidebar_bg)
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(default_setting_chip(
@@ -975,12 +954,12 @@ fn default_setting_chip<V: 'static>(
         .items_center()
         .justify_between()
         .gap_2()
-        .px_3()
-        .py_2()
+        .px_3p5()
+        .py_2p5()
         .rounded(radius_md())
-        .bg(palette.panel_bg)
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.border_subtle)
+        .border_color(palette.border)
         .child(
             div()
                 .flex()
@@ -1042,6 +1021,7 @@ fn render_custom_providers_section<V: 'static>(
                 .w(px(248.0))
                 .h_full()
                 .flex_shrink_0()
+                .bg(palette.sidebar_bg)
                 .flex()
                 .flex_col()
                 .border_r_1()
@@ -1052,7 +1032,9 @@ fn render_custom_providers_section<V: 'static>(
                         .items_center()
                         .justify_between()
                         .px_3()
-                        .py_2()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
                         .child(
                             div()
                                 .text_xs()
@@ -1101,20 +1083,18 @@ fn render_custom_providers_section<V: 'static>(
                                 .id(("custom-provider-item", idx))
                                 .px_2p5()
                                 .py_2()
-                                .rounded(radius_sm())
+                                .rounded(radius_md())
                                 .cursor_pointer()
-                                .bg(if selected {
-                                    palette.panel_bg
-                                } else {
-                                    gpui_kit::transparent_black()
+                                .when(selected, |s| {
+                                    s.bg(palette.selected_bg)
+                                        .border_1()
+                                        .border_color(palette.focus_border)
                                 })
-                                .border_1()
-                                .border_color(if selected {
-                                    palette.border
-                                } else {
-                                    gpui_kit::transparent_black()
+                                .when(!selected, |s| {
+                                    s.border_1()
+                                        .border_color(gpui_kit::transparent_black())
+                                        .hover(|h| h.bg(palette.hover_bg))
                                 })
-                                .hover(|s| s.bg(palette.hover_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_edit(
                                         this,
@@ -1178,10 +1158,10 @@ fn render_custom_providers_section<V: 'static>(
                 .min_w_0()
                 .h_full()
                 .overflow_y_scrollbar()
-                .p_4()
+                .p_5()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_3p5()
                 .child(
                     div()
                         .flex()
@@ -1570,13 +1550,13 @@ fn render_discovered_models<V: 'static>(
                         .py_1()
                         .rounded(radius_sm())
                         .bg(if active {
-                            palette.accent_soft
+                            palette.selected_bg
                         } else {
-                            palette.code_bg
+                            palette.pill_bg
                         })
                         .border_1()
                         .border_color(if active {
-                            palette.accent
+                            palette.focus_border
                         } else {
                             palette.border_subtle
                         })
@@ -1587,7 +1567,7 @@ fn render_discovered_models<V: 'static>(
                             palette.text_secondary
                         })
                         .cursor_pointer()
-                        .hover(|hover| hover.border_color(palette.accent))
+                        .hover(|hover| hover.border_color(palette.focus_border))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             on_toggle(
                                 this,
@@ -1753,12 +1733,12 @@ fn render_plugins_tab<V: 'static>(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(radius_sm())
+                    .px_2p5()
+                    .py_2()
+                    .rounded(radius_md())
                     .cursor_pointer()
-                    .when(is_selected, |row| row.bg(palette.panel_bg))
-                    .hover(|s| s.bg(palette.hover_bg))
+                    .when(is_selected, |row| row.bg(palette.selected_bg))
+                    .when(!is_selected, |row| row.hover(|s| s.bg(palette.hover_bg)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_select(
                             this,
@@ -1776,7 +1756,7 @@ fn render_plugins_tab<V: 'static>(
                             .bg(if item.enabled {
                                 palette.accent
                             } else {
-                                palette.border
+                                palette.border_strong
                             }),
                     )
                     .child(
@@ -1788,6 +1768,11 @@ fn render_plugins_tab<V: 'static>(
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .truncate()
                                     .text_color(if is_selected {
                                         palette.text_primary
@@ -1811,9 +1796,10 @@ fn render_plugins_tab<V: 'static>(
 
     let on_add_toggle = on_action.clone();
     let left = div()
-        .w(px(232.0))
+        .w(px(236.0))
         .h_full()
         .flex_shrink_0()
+        .bg(palette.sidebar_bg)
         .flex()
         .flex_col()
         .border_r_1()
@@ -2132,21 +2118,30 @@ fn render_plugins_tab<V: 'static>(
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p_4()
+                        .p_5()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
-                        .children(detail_rows)
+                        .gap_3()
+                        .child(
+                            div()
+                                .rounded(radius_lg())
+                                .bg(palette.card_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .px_4()
+                                .py_1p5()
+                                .flex()
+                                .flex_col()
+                                .children(detail_rows),
+                        )
                         .when(props.plugin_add_open, |body| {
-                            body.child(
-                                div().mt_3().child(plugin_add_form(
-                                    props.plugin_install_input,
-                                    props.plugin_busy,
-                                    palette,
-                                    cx,
-                                    on_action.clone(),
-                                )),
-                            )
+                            body.child(plugin_add_form(
+                                props.plugin_install_input,
+                                props.plugin_busy,
+                                palette,
+                                cx,
+                                on_action.clone(),
+                            ))
                         }),
                 )
         });
@@ -2172,7 +2167,8 @@ fn render_plugins_tab<V: 'static>(
                 .justify_between()
                 .gap_3()
                 .px_4()
-                .py_2()
+                .py_2p5()
+                .bg(palette.sidebar_bg)
                 .border_t_1()
                 .border_color(palette.border_subtle)
                 .child(
@@ -2206,12 +2202,12 @@ fn plugin_add_form<V: 'static>(
     div()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(radius_md())
-        .bg(palette.panel_bg)
+        .gap_2p5()
+        .p_4()
+        .rounded(radius_lg())
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.border_subtle)
+        .border_color(palette.border)
         .child(
             div()
                 .text_xs()
@@ -2295,13 +2291,16 @@ fn render_skills_tab<V: 'static>(
                             .flex()
                             .flex_col()
                             .gap_0p5()
-                            .px_3()
-                            .py_2()
-                            .rounded(radius_sm())
-                            .bg(palette.panel_bg)
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded(radius_md())
+                            .bg(palette.card_bg)
+                            .border_1()
+                            .border_color(palette.border)
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(name),
                             )
@@ -2413,12 +2412,12 @@ fn render_mcp_tab<V: 'static>(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(radius_sm())
+                    .px_2p5()
+                    .py_2()
+                    .rounded(radius_md())
                     .cursor_pointer()
-                    .when(is_selected, |row| row.bg(palette.panel_bg))
-                    .hover(|s| s.bg(palette.hover_bg))
+                    .when(is_selected, |row| row.bg(palette.selected_bg))
+                    .when(!is_selected, |row| row.hover(|s| s.bg(palette.hover_bg)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_select(
                             this,
@@ -2436,7 +2435,7 @@ fn render_mcp_tab<V: 'static>(
                             .bg(if item.enabled {
                                 palette.accent
                             } else {
-                                palette.border
+                                palette.border_strong
                             }),
                     )
                     .child(
@@ -2448,6 +2447,11 @@ fn render_mcp_tab<V: 'static>(
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .truncate()
                                     .text_color(if is_selected {
                                         palette.text_primary
@@ -2472,9 +2476,10 @@ fn render_mcp_tab<V: 'static>(
 
     let on_add_toggle = on_action.clone();
     let left = div()
-        .w(px(232.0))
+        .w(px(236.0))
         .h_full()
         .flex_shrink_0()
+        .bg(palette.sidebar_bg)
         .flex()
         .flex_col()
         .border_r_1()
@@ -2739,22 +2744,29 @@ fn render_mcp_tab<V: 'static>(
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .p_4()
+                        .p_5()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
-                        .children(detail_rows)
+                        .gap_3()
+                        .child(
+                            div()
+                                .rounded(radius_lg())
+                                .bg(palette.card_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .px_4()
+                                .py_1p5()
+                                .flex()
+                                .flex_col()
+                                .children(detail_rows),
+                        )
                         .when(props.mcp_add_open, |body| {
-                            body.child(
-                                div()
-                                    .mt_3()
-                                    .child(mcp_add_form(
-                                        &props.mcp_form,
-                                        palette,
-                                        cx,
-                                        on_action.clone(),
-                                    )),
-                            )
+                            body.child(mcp_add_form(
+                                &props.mcp_form,
+                                palette,
+                                cx,
+                                on_action.clone(),
+                            ))
                         }),
                 )
         });
@@ -2776,7 +2788,8 @@ fn render_mcp_tab<V: 'static>(
                 .justify_between()
                 .gap_3()
                 .px_4()
-                .py_2()
+                .py_2p5()
+                .bg(palette.sidebar_bg)
                 .border_t_1()
                 .border_color(palette.border_subtle)
                 .child(
@@ -2806,10 +2819,10 @@ fn detail_row(
         .flex()
         .items_start()
         .gap_4()
-        .py_1p5()
+        .py_2()
         .child(
             div()
-                .w(px(78.0))
+                .w(px(82.0))
                 .flex_shrink_0()
                 .text_xs()
                 .text_color(palette.text_muted)
@@ -2841,11 +2854,11 @@ fn extension_item_row<V: 'static>(
     let on_delete = on_action.clone();
     div()
         .id((slot, idx))
-                .p_3()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
-                .border_1()
-                .border_color(palette.border_subtle)
+        .p_3p5()
+        .rounded(radius_lg())
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.border)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2933,9 +2946,9 @@ fn extension_item_row<V: 'static>(
 /// 插件页 / MCP 页的空状态提示卡。
 fn empty_notice(label: &str, palette: &PiPalette) -> impl IntoElement {
     div()
-        .p_4()
-        .rounded(radius_md())
-        .bg(palette.panel_bg)
+        .p_5()
+        .rounded(radius_lg())
+        .bg(palette.surface_subtle)
         .border_1()
         .border_color(palette.border_subtle)
         .text_xs()
@@ -2951,10 +2964,9 @@ fn mcp_add_form<V: 'static>(
     on_add_mcp: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     div()
-        .mt_1()
-        .p_3p5()
-        .rounded(radius_md())
-        .bg(palette.panel_bg)
+        .p_4()
+        .rounded(radius_lg())
+        .bg(palette.card_bg)
         .border_1()
         .border_color(palette.border)
         .flex()
@@ -3020,28 +3032,31 @@ fn render_runtime_proxy_tab<V: 'static>(
         // HTTP Proxy
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
+                .p_4()
+                .rounded(radius_lg())
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border)
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_3()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_4()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child("HTTP / HTTPS 代理 (settings.json)"),
                                 )
@@ -3097,14 +3112,14 @@ fn render_runtime_proxy_tab<V: 'static>(
         // Agent Runtime & ~/.pi/agent path
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
+                .p_4()
+                .rounded(radius_lg())
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border)
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_3()
                 .child(
                     div()
                         .flex()
@@ -3112,8 +3127,8 @@ fn render_runtime_proxy_tab<V: 'static>(
                         .justify_between()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child("pi CLI 与运行时状态"),
                         )
@@ -3123,16 +3138,17 @@ fn render_runtime_proxy_tab<V: 'static>(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_1p5()
                         .child(field_label("Agent 配置目录 (~/.pi/agent)", palette))
                         .child(
                             div()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(radius_sm())
+                                .px_3()
+                                .py_2()
+                                .rounded(radius_md())
                                 .bg(palette.code_bg)
                                 .border_1()
                                 .border_color(palette.border_subtle)
+                                .font_family("monospace")
                                 .text_xs()
                                 .text_color(palette.text_primary)
                                 .truncate()
@@ -3305,8 +3321,18 @@ fn render_desktop_purge_tab<V: 'static>(
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .py_1p5()
-                // 当前模型那一行描边，其余保持安静
+                .px_2p5()
+                .py_2()
+                .rounded(radius_md())
+                // 当前模型那一行柔和描边，其余保持安静
+                .when(is_current, |s| {
+                    s.bg(palette.selected_bg)
+                        .border_1()
+                        .border_color(palette.focus_border)
+                })
+                .when(!is_current, |s| {
+                    s.border_1().border_color(gpui_kit::transparent_black())
+                })
                 .child(
                     div()
                         .flex()
@@ -3315,6 +3341,11 @@ fn render_desktop_purge_tab<V: 'static>(
                         .child(
                             div()
                                 .text_sm()
+                                .font_weight(if is_current {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
                                 .text_color(if row_enabled {
                                     palette.text_primary
                                 } else {
@@ -3387,11 +3418,11 @@ fn render_desktop_purge_tab<V: 'static>(
         // 身份：整页只有一个选择器，选完再决定哪些族用它
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
+                .p_4()
+                .rounded(radius_lg())
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border)
                 .flex()
                 .flex_col()
                 .gap_2p5()
@@ -3407,18 +3438,18 @@ fn render_desktop_purge_tab<V: 'static>(
         // 用在哪些模型：只决定开不开，不决定用哪份人设
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
+                .p_4()
+                .rounded(radius_lg())
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border)
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(section_title("用在哪些模型", palette))
                 .child(
                     div()
-                        .pb_1()
+                        .pb_1p5()
                         .text_xs()
                         .text_color(palette.text_muted)
                         .child("按会话当前模型的 provider/model 匹配。开着的族用上面那份人设，没开的族保持 pi 原样。"),
@@ -3427,11 +3458,13 @@ fn render_desktop_purge_tab<V: 'static>(
                 .when(needs_notice, |this| {
                     this.child(
                         div()
-                            .mt_1()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(radius_sm())
-                            .bg(palette.panel_bg)
+                            .mt_1p5()
+                            .px_3()
+                            .py_2()
+                            .rounded(radius_md())
+                            .bg(palette.surface_subtle)
+                            .border_1()
+                            .border_color(palette.warning)
                             .text_xs()
                             .text_color(palette.warning)
                             .child(format!(
@@ -3502,11 +3535,11 @@ fn render_desktop_purge_tab<V: 'static>(
         // Custom persona file, shared by every "自定义文件" row
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
+                .p_4()
+                .rounded(radius_lg())
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border)
                 .flex()
                 .flex_col()
                 .gap_2p5()
@@ -3550,14 +3583,14 @@ fn render_desktop_purge_tab<V: 'static>(
         // Live session status
         .child(
             div()
-                .p_3p5()
-                .rounded(radius_md())
-                .bg(palette.panel_bg)
+                .p_4()
+                .rounded(radius_lg())
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border)
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_3()
                 .child(
                     div()
                         .flex()
@@ -3576,8 +3609,8 @@ fn render_desktop_purge_tab<V: 'static>(
                 )
                 .child(
                     div()
-                        .p_2p5()
-                        .rounded(radius_sm())
+                        .p_3()
+                        .rounded(radius_md())
                         .bg(palette.code_bg)
                         .border_1()
                         .border_color(palette.border_subtle)
@@ -3634,10 +3667,10 @@ fn field_label(label: &str, palette: &PiPalette) -> impl IntoElement {
 
 fn badge_pill(label: &str, palette: &PiPalette) -> impl IntoElement {
     div()
-        .px_1p5()
+        .px_2()
         .py_0p5()
         .rounded(radius_sm())
-        .bg(palette.code_bg)
+        .bg(palette.pill_bg)
         .border_1()
         .border_color(palette.border_subtle)
         .text_xs()
@@ -3650,10 +3683,10 @@ fn status_pill(label: &str, ok: bool, palette: &PiPalette) -> impl IntoElement {
         .flex()
         .items_center()
         .gap_1p5()
-        .px_2()
+        .px_2p5()
         .py_0p5()
         .rounded_full()
-        .bg(palette.code_bg)
+        .bg(palette.pill_bg)
         .border_1()
         .border_color(palette.border_subtle)
         .child(
@@ -3678,24 +3711,26 @@ fn setting_row_card(
     control: impl IntoElement,
 ) -> impl IntoElement {
     div()
-        .p_3p5()
-        .rounded(radius_md())
-        .bg(palette.panel_bg)
+        .p_4()
+        .rounded(radius_lg())
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.border_subtle)
+        .border_color(palette.border)
         .flex()
         .items_center()
         .justify_between()
         .gap_4()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .child(title.to_string()),
                 )

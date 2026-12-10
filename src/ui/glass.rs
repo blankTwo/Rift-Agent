@@ -1,16 +1,8 @@
-//! Glass controls for GPUI, following `bilalgursen/liquid-glass`.
+//! Refined native desktop controls for GPUI (buttons, segmented control, switch, search field).
 //!
-//! Buttons use the CSS fallback in `glass-button.tsx`: the look when there is
-//! no WebGL engine (`engine.ts` returns null without WebGL2, and the host keeps
-//! its CSS). That is a 32px pill, frosted white at 60% (`bg-white/60`), a 1px
-//! `border-black/10` hairline, and `shadow-sm`. Emphasis only changes the label
-//! color. The WebGL lens in `glass-layer.tsx` (growX / growY on
-//! `SPRINGS.hoverX` / `hoverY`) is not drawn here, and a button does not change
-//! size on hover.
-//!
-//! A press sinks one pixel on `SPRINGS.press` from `engine.ts`. A segmented
-//! thumb slides on `SPRINGS.slide`. A switch knob travels as `controls/Switch.tsx`
-//! does. Separate controls stay at least [`GLASS_GAP`] px apart.
+//! Preserves spring-driven tactile feedback (1px press sink, sliding segmented thumb,
+//! smooth switch knob travel) with crisp native surfaces, 1px hairlines, and high-clarity
+//! Light & Dark contrast.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,26 +13,26 @@ use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::theme::{lg_specular_border_bg, PiPalette};
+use super::theme::{radius_md, radius_sm, PiPalette};
 
-/// Minimum space between two glass buttons, in px. Closer than this, they read as one drop.
+/// Minimum space between adjacent controls, in px.
 pub const GLASS_GAP: f32 = 8.0;
 
 pub const GLASS_H_SM: f32 = 32.0;
 pub const GLASS_H_MD: f32 = 40.0;
 pub const GLASS_H_LG: f32 = 48.0;
 
-/// `SPRINGS.press` in `engine.ts`: the host's press scale, and the one-pixel sink here.
+/// Press spring parameters for the subtle 1px tactile sink.
 pub const PRESS_OMEGA: f32 = 16.0;
 pub const PRESS_ZETA: f32 = 0.6;
-/// Knob travel in `controls/Switch.tsx`: ω = 15, ζ = 1 − knobBounce (0.3).
+/// Switch knob travel spring.
 const FLIP_OMEGA: f32 = 15.0;
 const FLIP_ZETA: f32 = 0.7;
-/// `SPRINGS.slide` in `engine.ts`.
+/// Segmented thumb slide spring.
 const SLIDE_OMEGA: f32 = 14.0;
 const SLIDE_ZETA: f32 = 0.75;
 
-// Settings switch beside 12px text. Not the 32px glass button (GLASS_H_SM).
+// Compact settings switch beside 12px text.
 const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 24.0;
 const KNOB: f32 = 20.0;
@@ -82,8 +74,6 @@ pub fn step_spring(position: &mut f32, velocity: &mut f32, target: f32, omega: f
 }
 
 /// Half-extents of a slider thumb as it grows from a resting pill into a lens.
-/// `press` is the press spring and may pass 0 or 1. No slider is mounted in
-/// this app; the mapping is here so a real slider can use it later.
 #[allow(dead_code)]
 pub fn pressed_lens_halves(press: f32, rest: (f32, f32), lens: (f32, f32)) -> (f32, f32) {
     let p = press.clamp(-0.12, 1.15);
@@ -97,58 +87,42 @@ fn child_id(id: &ElementId, name: &str) -> ElementId {
     ElementId::NamedChild(Arc::new(id.clone()), SharedString::from(name))
 }
 
-/// CSS fallback from `glass-button.tsx`: `bg-white/60` / `dark:bg-white/10`.
-/// Hover is a static fill, not a size change. The WebGL lens is not painted.
+/// Secondary button fill: clean crisp surface in both Light and Dark modes.
 fn button_fill(palette: &PiPalette, hovered: bool) -> Hsla {
     if palette.is_dark {
-        hsla(0.0, 0.0, 1.0, if hovered { 0.16 } else { 0.10 })
+        if hovered {
+            rgb(0x252a36).into()
+        } else {
+            palette.surface_subtle
+        }
+    } else if hovered {
+        palette.surface_subtle
     } else {
-        hsla(0.0, 0.0, 1.0, if hovered { 0.78 } else { 0.60 })
+        palette.card_bg
     }
 }
 
-/// `border-black/10` / `dark:border-white/15`.
+/// Resting 1px border for secondary buttons.
 fn button_border(palette: &PiPalette) -> Hsla {
-    if palette.is_dark {
-        hsla(0.0, 0.0, 1.0, 0.15)
-    } else {
-        hsla(0.0, 0.0, 0.0, 0.10)
-    }
-}
-
-fn face_fill(palette: &PiPalette) -> Background {
-    if palette.is_dark {
-        linear_gradient(
-            180.0,
-            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.10), 0.0),
-            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.04), 1.0),
-        )
-    } else {
-        linear_gradient(
-            180.0,
-            linear_color_stop(hsla(0.0, 0.0, 1.0, 0.97), 0.0),
-            linear_color_stop(hsla(220.0 / 360.0, 0.10, 0.96, 0.94), 1.0),
-        )
-    }
+    palette.border_strong
 }
 
 fn track_well(palette: &PiPalette) -> Hsla {
     if palette.is_dark {
-        hsla(0.0, 0.0, 1.0, 0.08)
+        rgb(0x13161c).into()
     } else {
-        hsla(0.0, 0.0, 0.0, 0.06)
+        palette.pill_bg
     }
 }
 
-/// Flat track. On is system blue `#3291FF`. Off is `#E5E5EA` in light mode,
-/// and the dark-mode iOS gray so the pill does not read as a light button.
+/// Switch track: accent when enabled, calm neutral when disabled.
 fn switch_track(palette: &PiPalette, enabled: bool) -> Hsla {
     if enabled {
         palette.accent
     } else if palette.is_dark {
-        rgb(0x39393d).into()
+        rgb(0x2d3340).into()
     } else {
-        rgb(0xe5e5ea).into()
+        rgb(0xd8dce3).into()
     }
 }
 
@@ -173,7 +147,7 @@ impl GlassHeight {
     }
 }
 
-/// Clear-glass pill (`glass-button.tsx` fallback). Callers chain `.small()`, `.label()`, `.on_click()`.
+/// Crisp native desktop button. Callers chain `.small()`, `.label()`, `.icon()`, `.on_click()`.
 #[derive(IntoElement)]
 pub struct GlassButton {
     id: ElementId,
@@ -199,7 +173,7 @@ pub fn glass_button(id: impl Into<ElementId>, palette: &PiPalette, _cx: &App) ->
     }
 }
 
-/// Same clear pill as [`glass_button`], with the accent label (`#3291FF`) for 发送 / 保存 / 完成.
+/// Primary accent CTA button (e.g. 发送 / 保存 / 完成 / 新建会话).
 pub fn glass_emphasis(id: impl Into<ElementId>, palette: &PiPalette, cx: &App) -> GlassButton {
     let mut button = glass_button(id, palette, cx);
     button.emphasis = true;
@@ -217,7 +191,7 @@ impl GlassButton {
         self
     }
 
-    /// 32px. The compact size used by modal actions.
+    /// 32px. Compact button used in toolbars and modal actions.
     pub fn xsmall(mut self) -> Self {
         self.height = GlassHeight::Sm;
         self
@@ -261,7 +235,6 @@ impl RenderOnce for GlassButton {
         let pressed_state = window.use_keyed_state(child_id(&id, "pressed"), cx, |_, _| false);
         let pressed = enabled && *pressed_state.read(cx);
 
-        // One spring, one pixel. Hover does not resize the pill.
         let press = spring(
             (id.clone(), "spring-press"),
             if pressed { 1.0 } else { 0.0 },
@@ -273,15 +246,22 @@ impl RenderOnce for GlassButton {
         let base = self.height.px();
         let sink = press * 1.0;
         let icon_only = self.label.is_empty() && self.icon.is_some();
-        // `sm` in glass-button.tsx: h-8, px-4, gap-1.5.
-        let pad_x = if icon_only { 0.0 } else { 16.0 };
-        let text = if self.emphasis {
-            self.palette.accent
+        let pad_x = if icon_only { 0.0 } else { 12.0 };
+        let (fill, fill_hover, border, text) = if self.emphasis {
+            (
+                self.palette.accent,
+                self.palette.accent_hover,
+                self.palette.accent,
+                self.palette.accent_fg,
+            )
         } else {
-            self.palette.text_primary
+            (
+                button_fill(&self.palette, false),
+                button_fill(&self.palette, true),
+                button_border(&self.palette),
+                self.palette.text_primary,
+            )
         };
-        let fill = button_fill(&self.palette, false);
-        let fill_hover = button_fill(&self.palette, true);
         let on_click = self.on_click.clone();
 
         div()
@@ -292,21 +272,19 @@ impl RenderOnce for GlassButton {
             .h(px(base))
             .mt(px(sink))
             .px(px(pad_x))
-            .rounded_full()
+            .rounded(radius_md())
             .flex()
             .items_center()
             .justify_center()
             .gap(px(6.0))
             .bg(fill)
             .border_1()
-            .border_color(button_border(&self.palette))
-            // CSS `shadow-sm`. GPUI's `shadow_sm` blurs about twice as wide as
-            // that class, which halos a 32px pill, so this uses the tighter step.
+            .border_color(border)
             .shadow_xs()
             .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(text)
-            .opacity(if enabled { 1.0 } else { 0.4 })
+            .opacity(if enabled { 1.0 } else { 0.45 })
             .when(enabled, |this| {
                 this.cursor_pointer().hover(|style| style.bg(fill_hover))
             })
@@ -374,7 +352,7 @@ impl GlassSegment {
     }
 }
 
-/// One track, one thumb. The thumb slides; the labels do not each paint their own pill.
+/// Native segmented control with a spring-animated sliding thumb.
 #[derive(IntoElement)]
 pub struct GlassSegmented {
     id: ElementId,
@@ -413,9 +391,9 @@ impl RenderOnce for GlassSegmented {
         let frac = (pos / n).clamp(-0.02, (1.0 - 1.0 / n) + 0.02);
         let palette = self.palette;
         let thumb = if palette.is_dark {
-            palette.lg_surface_elevated
+            rgb(0x232834).into()
         } else {
-            hsla(0.0, 0.0, 1.0, 0.98)
+            palette.card_bg
         };
 
         div()
@@ -423,8 +401,10 @@ impl RenderOnce for GlassSegmented {
             .flex_shrink_0()
             .h(px(GLASS_H_SM))
             .p(px(2.0))
-            .rounded_full()
+            .rounded(radius_md())
             .bg(track_well(&palette))
+            .border_1()
+            .border_color(palette.border_subtle)
             .child(
                 div()
                     .relative()
@@ -437,16 +417,11 @@ impl RenderOnce for GlassSegmented {
                             .h_full()
                             .left(relative(frac))
                             .w(relative(1.0 / n))
-                            .p(px(1.0))
-                            .rounded_full()
-                            .bg(lg_specular_border_bg(&palette))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .rounded_full()
-                                    .bg(thumb)
-                                    .shadow_xs(),
-                            ),
+                            .rounded(radius_sm())
+                            .bg(thumb)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .shadow_xs(),
                     )
                     .child(
                         div().flex().size_full().children(self.segments.into_iter().enumerate().map(
@@ -462,7 +437,7 @@ impl RenderOnce for GlassSegmented {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_full()
+                                    .rounded(radius_sm())
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(if selected {
@@ -484,7 +459,7 @@ impl RenderOnce for GlassSegmented {
     }
 }
 
-/// Knob flips across a 40×24 track. Resting size stays under the 32px glass button.
+/// Compact 40×24 settings toggle switch with spring knob travel.
 #[derive(IntoElement)]
 pub struct GlassSwitch {
     id: ElementId,
@@ -539,14 +514,13 @@ impl RenderOnce for GlassSwitch {
                     .h(px(KNOB))
                     .rounded_full()
                     .bg(switch_knob())
-                    // Hairline only, so the white knob stays visible on `#E5E5EA`.
                     .border_1()
-                    .border_color(hsla(0.0, 0.0, 0.0, 0.10)),
+                    .border_color(hsla(0.0, 0.0, 0.0, 0.08)),
             )
     }
 }
 
-/// Search field. The clear control is a fixed circle while the field has text.
+/// Clean native search input container with integrated clear button.
 #[derive(IntoElement)]
 pub struct GlassSearch {
     id: ElementId,
@@ -596,7 +570,7 @@ impl GlassSearch {
         self
     }
 
-    /// The whole field is the click target (titlebar opens the command search).
+    /// The whole field is the click target (e.g. titlebar opens the command palette).
     pub fn on_activate(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_activate = Some(Rc::new(handler));
         self
@@ -606,72 +580,70 @@ impl GlassSearch {
 impl RenderOnce for GlassSearch {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
-        let drop = (self.height - 10.0).clamp(18.0, 28.0);
+        let drop = (self.height - 12.0).clamp(18.0, 24.0);
         let show_clear = self.has_text;
         let on_clear = self.on_clear.clone();
         let on_activate = self.on_activate.clone();
         let muted = self.palette.text_muted;
-        let reserve = if show_clear { drop } else { 0.0 };
+        let reserve = if show_clear { drop + 4.0 } else { 0.0 };
+        let border_hover = self.palette.border_strong;
 
         div()
             .id(id.clone())
+            .relative()
             .when(self.full_width, |this| this.w_full())
             .when_some(self.width, |this, width| this.w(px(width)))
             .h(px(self.height))
             .flex_shrink_0()
-            .p(px(1.0))
-            .rounded_full()
-            .bg(lg_specular_border_bg(&self.palette))
-            .when(on_activate.is_some(), |this| this.cursor_pointer())
+            .rounded(radius_md())
+            .bg(self.palette.input_bg)
+            .border_1()
+            .border_color(self.palette.border)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .pl(px(10.0))
+            .pr(px(8.0 + reserve))
+            .text_xs()
+            .text_color(muted)
+            .when(on_activate.is_some(), |this| {
+                this.cursor_pointer().hover(move |s| s.border_color(border_hover))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .when_some(on_activate, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .rounded_full()
-                    .bg(face_fill(&self.palette))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pl(px(12.0))
-                    .pr(px(8.0 + reserve))
-                    .text_xs()
-                    .text_color(muted)
-                    .child(Icon::new(IconName::Search).size(px(14.0)).text_color(muted))
-                    .child(div().flex_1().min_w_0().child(self.field))
-                    .when(show_clear, |this| {
-                        let clear_id = child_id(&id, "clear");
-                        this.child(
-                            div()
-                                .id(clear_id)
-                                .absolute()
-                                .right(px(5.0))
-                                .top(px(((self.height - drop) / 2.0).max(0.0)))
-                                .w(px(drop))
-                                .h(px(drop))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(track_well(&self.palette))
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |event, window, cx| {
-                                    cx.stop_propagation();
-                                    on_clear(event, window, cx);
-                                })
-                                .child(Icon::new(IconName::Close).size(px(11.0)).text_color(muted)),
-                        )
-                    }),
-            )
+            .child(Icon::new(IconName::Search).size(px(13.0)).text_color(muted))
+            .child(div().flex_1().min_w_0().child(self.field))
+            .when(show_clear, |this| {
+                let clear_id = child_id(&id, "clear");
+                this.child(
+                    div()
+                        .id(clear_id)
+                        .absolute()
+                        .right(px(5.0))
+                        .top(px(((self.height - drop) / 2.0 - 1.0).max(0.0)))
+                        .w(px(drop))
+                        .h(px(drop))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(track_well(&self.palette))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            on_clear(event, window, cx);
+                        })
+                        .child(Icon::new(IconName::Close).size(px(11.0)).text_color(muted)),
+                )
+            })
     }
 }
 
@@ -703,22 +675,20 @@ mod tests {
     }
 
     #[test]
-    fn clear_button_fill_is_flat_frost() {
+    fn secondary_button_uses_clean_native_surfaces() {
         let light = PiPalette::from_mode(false);
         let fill = button_fill(&light, false);
         let hover = button_fill(&light, true);
-        assert!((fill.a - 0.60).abs() < 1e-4, "rest alpha {}", fill.a);
-        assert!(fill.s < 0.01, "fill is not a tinted gradient");
-        assert!((fill.l - 1.0).abs() < 1e-4);
-        assert!(hover.a > fill.a, "hover is a static fill change");
-        let border = button_border(&light);
-        assert!((border.a - 0.10).abs() < 1e-4);
-        assert!(border.s < 0.01);
+        assert_eq!(fill, light.card_bg);
+        assert_eq!(hover, light.surface_subtle);
+        assert_eq!(button_border(&light), light.border_strong);
 
         let dark = PiPalette::from_mode(true);
         let dark_fill = button_fill(&dark, false);
-        assert!((dark_fill.a - 0.10).abs() < 1e-4);
-        assert!((button_border(&dark).a - 0.15).abs() < 1e-4);
+        let dark_hover = button_fill(&dark, true);
+        assert_eq!(dark_fill, dark.surface_subtle);
+        assert_ne!(dark_hover, dark_fill);
+        assert_eq!(button_border(&dark), dark.border_strong);
     }
 
     #[test]
@@ -735,13 +705,13 @@ mod tests {
         assert!(SWITCH_W - KNOB - SWITCH_PAD * 2.0 > 0.0);
 
         let light = PiPalette::from_mode(false);
-        assert_eq!(switch_track(&light, true), rgb(0x3291ff).into());
-        assert_eq!(switch_track(&light, false), rgb(0xe5e5ea).into());
+        assert_eq!(switch_track(&light, true), light.accent);
+        assert_eq!(switch_track(&light, false), rgb(0xd8dce3).into());
         assert_eq!(switch_knob(), hsla(0.0, 0.0, 1.0, 1.0));
 
         let dark = PiPalette::from_mode(true);
-        assert_eq!(switch_track(&dark, true), rgb(0x3291ff).into());
-        assert_eq!(switch_track(&dark, false), rgb(0x39393d).into());
+        assert_eq!(switch_track(&dark, true), dark.accent);
+        assert_eq!(switch_track(&dark, false), rgb(0x2d3340).into());
     }
 
     #[test]

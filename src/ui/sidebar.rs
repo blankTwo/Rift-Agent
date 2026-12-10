@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::glass::{glass_button, glass_emphasis, glass_search_field, GLASS_GAP};
-use super::theme::{radius_lg, radius_md, PiPalette};
+use super::theme::{radius_sm, PiPalette};
 
 /// A single session entry displayed under a project group.
 #[derive(Clone, Debug)]
@@ -93,24 +93,15 @@ pub fn render_sidebar<V: 'static>(
         .w(px(props.width))
         .h_full()
         .flex_shrink_0()
-        .bg(palette.lg_surface)
+        .bg(palette.sidebar_bg)
         .border_r_1()
         .border_color(palette.border)
-        // Subtle 1px top specular highlight
-        .child(
-            div()
-                .w_full()
-                .h(px(1.0))
-                .flex_shrink_0()
-                .bg(palette.lg_specular_top)
-                .opacity(if palette.is_dark { 0.4 } else { 0.8 }),
-        )
-        // Top: Primary Liquid Glass New Session pill + Collapse/Expand All + Refresh + Search pill
+        // Top: Primary New Session CTA + Collapse/Expand All + Refresh + Search field
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_2()
                 .p_3()
                 .border_b_1()
                 .border_color(palette.border_subtle)
@@ -177,7 +168,7 @@ pub fn render_sidebar<V: 'static>(
                 .p_2()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1p5()
                 .when(props.groups.is_empty(), |this| {
                     this.child(
                         div()
@@ -231,9 +222,9 @@ pub fn render_sidebar<V: 'static>(
                                     .justify_between()
                                     .px_2()
                                     .py_1()
-                                    .rounded(radius_md())
+                                    .rounded(radius_sm())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(palette.lg_pill))
+                                    .hover(|s| s.bg(palette.hover_bg))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         on_toggle(
                                             this,
@@ -259,7 +250,7 @@ pub fn render_sidebar<V: 'static>(
                                             )
                                             .child(
                                                 div()
-                                                    .text_color(palette.text_secondary)
+                                                    .text_color(palette.text_muted)
                                                     .child(Icon::new(if is_collapsed {
                                                         IconName::FolderClosed
                                                     } else {
@@ -277,12 +268,10 @@ pub fn render_sidebar<V: 'static>(
                                     )
                                     .child(
                                         div()
-                                            .px_2()
+                                            .px_1p5()
                                             .py_0p5()
-                                            .rounded_full()
-                                            .bg(palette.lg_pill)
-                                            .border_1()
-                                            .border_color(palette.border_subtle)
+                                            .rounded(radius_sm())
+                                            .bg(palette.pill_bg)
                                             .text_xs()
                                             .text_color(palette.text_muted)
                                             .child(format!("{}", filtered.len())),
@@ -296,12 +285,7 @@ pub fn render_sidebar<V: 'static>(
                                         let on_open = on_action.clone();
 
                                         let bg = if session.is_active {
-                                            palette.lg_surface_elevated
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        };
-                                        let border = if session.is_active {
-                                            palette.focus_border
+                                            palette.selected_bg
                                         } else {
                                             gpui_kit::transparent_black()
                                         };
@@ -316,17 +300,18 @@ pub fn render_sidebar<V: 'static>(
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .ml_2p5()
+                                            .ml_2()
                                             .px_2p5()
                                             .py_1p5()
-                                            .rounded(radius_md())
+                                            .rounded(radius_sm())
                                             .bg(bg)
-                                            .border_1()
-                                            .border_color(border)
                                             .cursor_pointer()
                                             .hover(|s| {
-                                                s.bg(palette.lg_pill)
-                                                    .border_color(palette.border_subtle)
+                                                if session.is_active {
+                                                    s.bg(palette.selected_bg)
+                                                } else {
+                                                    s.bg(palette.hover_bg)
+                                                }
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 on_open(
@@ -341,16 +326,16 @@ pub fn render_sidebar<V: 'static>(
                                             }))
                                             .child(
                                                 div()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
                                                     .rounded_full()
                                                     .flex_shrink_0()
                                                     .bg(if session.is_streaming {
                                                         palette.streaming_green
                                                     } else if session.is_active {
-                                                        palette.prism_cyan
+                                                        palette.accent
                                                     } else {
-                                                        palette.text_muted
+                                                        palette.border_strong
                                                     }),
                                             )
                                             .child(
@@ -385,20 +370,17 @@ pub fn render_sidebar<V: 'static>(
                     )
                 })),
         )
-        // Bottom floating Liquid Glass footer: ~/.pi/agent status + Settings trigger
+        // Bottom docked footer: ~/.pi/agent RPC status + Settings trigger
         .child(
             div()
-                .mx_2()
-                .mb_2()
-                .px_3()
+                .px_2p5()
                 .py_2()
-                .rounded(radius_lg())
-                .bg(palette.lg_pill)
-                .border_1()
+                .border_t_1()
                 .border_color(palette.border_subtle)
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .id("sidebar-rpc-status")
@@ -406,9 +388,9 @@ pub fn render_sidebar<V: 'static>(
                         .items_center()
                         .gap_1p5()
                         .min_w_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(radius_sm())
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.hover_bg))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -416,8 +398,8 @@ pub fn render_sidebar<V: 'static>(
                         }))
                         .child(
                             div()
-                                .w(px(7.0))
-                                .h(px(7.0))
+                                .w(px(6.0))
+                                .h(px(6.0))
                                 .rounded_full()
                                 .flex_shrink_0()
                                 .bg(if props.rpc_connected {
@@ -429,14 +411,18 @@ pub fn render_sidebar<V: 'static>(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(palette.text_muted)
+                                .text_color(palette.text_secondary)
                                 .truncate()
                                 .child(props.agent_dir_label.to_string()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(palette.text_muted)
+                                .text_color(if props.rpc_connected {
+                                    palette.text_muted
+                                } else {
+                                    palette.warning
+                                })
                                 .flex_shrink_0()
                                 .child(if props.rpc_connected {
                                     "重连"
@@ -451,15 +437,13 @@ pub fn render_sidebar<V: 'static>(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .p_1p5()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(radius_sm())
                         .text_color(palette.text_secondary)
                         .cursor_pointer()
                         .hover(|s| {
                             s.bg(palette.hover_bg)
-                                .border_color(palette.border_subtle)
                                 .text_color(palette.text_primary)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {

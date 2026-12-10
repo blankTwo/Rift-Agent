@@ -10,7 +10,8 @@ use gpui_kit::*;
 
 use crate::sessions::git::{FileChangeStatus, GitChanges};
 
-use super::theme::{radius_lg, radius_md, radius_sm, PiPalette};
+use super::glass::glass_search_field;
+use super::theme::{radius_md, radius_sm, PiPalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -77,25 +78,16 @@ pub fn render_inspector<V: 'static>(
         .w(px(props.width))
         .h_full()
         .flex_shrink_0()
-        .bg(palette.lg_surface)
+        .bg(palette.panel_bg)
         .border_l_1()
         .border_color(palette.border)
-        // Subtle 1px top specular highlight
-        .child(
-            div()
-                .w_full()
-                .h(px(1.0))
-                .flex_shrink_0()
-                .bg(palette.lg_specular_top)
-                .opacity(if palette.is_dark { 0.4 } else { 0.8 }),
-        )
-        // Header Liquid Glass Segmented Tabs: Changes (N) | Files | Refresh
+        // Header Segmented Tabs: Changes (N) | Files | Tree + Refresh
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .px_2p5()
+                .px_3()
                 .py_2()
                 .border_b_1()
                 .border_color(palette.border_subtle)
@@ -103,12 +95,12 @@ pub fn render_inspector<V: 'static>(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_0p5()
                         .p_0p5()
-                        .rounded_full()
-                        .bg(palette.lg_pill)
+                        .rounded(radius_md())
+                        .bg(palette.surface_subtle)
                         .border_1()
-                        .border_color(palette.border)
+                        .border_color(palette.border_subtle)
                         .child(render_tab_pill(
                             "tab-changes",
                             &format!("变更 ({})", changes_count),
@@ -158,16 +150,13 @@ pub fn render_inspector<V: 'static>(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .p_1p5()
-                        .rounded_full()
-                        .bg(palette.lg_pill)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(radius_sm())
                         .text_color(palette.text_secondary)
                         .cursor_pointer()
                         .hover(|s| {
                             s.bg(palette.hover_bg)
-                                .border_color(palette.border)
                                 .text_color(palette.text_primary)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -210,7 +199,7 @@ fn render_tab_pill(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        palette.lg_surface_elevated
+        palette.active_tab_bg
     } else {
         gpui_kit::transparent_black()
     };
@@ -229,19 +218,26 @@ fn render_tab_pill(
         .id(id)
         .px_2p5()
         .py_1()
-        .rounded_full()
+        .rounded(radius_sm())
         .bg(bg)
         .border_1()
         .border_color(border)
+        .when(active, |s| s.shadow_xs())
         .text_xs()
         .font_weight(if active {
-            FontWeight::SEMIBOLD
+            FontWeight::MEDIUM
         } else {
             FontWeight::NORMAL
         })
         .text_color(fg)
         .cursor_pointer()
-        .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+        .hover(|s| {
+            if active {
+                s.bg(palette.active_tab_bg)
+            } else {
+                s.bg(palette.hover_bg).text_color(palette.text_primary)
+            }
+        })
         .on_click(on_click)
         .child(label.to_string())
 }
@@ -306,9 +302,9 @@ fn render_tree_tab<V: 'static>(
                     let accent = if row.is_current {
                         palette.accent
                     } else if row.is_leaf {
-                        palette.prism_cyan
+                        palette.success
                     } else {
-                        palette.text_muted
+                        palette.border_strong
                     };
 
                     div()
@@ -318,11 +314,17 @@ fn render_tree_tab<V: 'static>(
                         .gap_2()
                         .pl(px(indent))
                         .pr_2()
-                        .py_1()
+                        .py_1p5()
                         .rounded(radius_sm())
                         .cursor_pointer()
-                        .when(row.is_current, |s| s.bg(palette.accent_soft))
-                        .hover(|s| s.bg(palette.hover_bg))
+                        .when(row.is_current, |s| s.bg(palette.selected_bg))
+                        .hover(|s| {
+                            if row.is_current {
+                                s.bg(palette.selected_bg)
+                            } else {
+                                s.bg(palette.hover_bg)
+                            }
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             on_pick(
                                 this,
@@ -349,6 +351,11 @@ fn render_tree_tab<V: 'static>(
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_weight(if row.is_current {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
                                         .text_color(if row.is_current {
                                             palette.text_primary
                                         } else {
@@ -370,12 +377,10 @@ fn render_tree_tab<V: 'static>(
                                 div()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded_full()
-                                    .bg(palette.lg_pill)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
+                                    .rounded(radius_sm())
+                                    .bg(palette.pill_bg)
                                     .text_xs()
-                                    .text_color(palette.prism_cyan)
+                                    .text_color(palette.text_secondary)
                                     .child("叶子"),
                             )
                         })
@@ -470,18 +475,18 @@ fn render_changes_tab<V: 'static>(
                 .child(
                     div()
                         .id("toggle-all-diffs")
-                        .px_2p5()
+                        .px_2()
                         .py_0p5()
-                        .rounded_full()
-                        .bg(palette.lg_pill)
+                        .rounded(radius_sm())
+                        .bg(palette.card_bg)
                         .border_1()
-                        .border_color(palette.border_subtle)
+                        .border_color(palette.border)
                         .text_xs()
                         .text_color(palette.text_secondary)
                         .cursor_pointer()
                         .hover(|s| {
                             s.bg(palette.hover_bg)
-                                .border_color(palette.border)
+                                .border_color(palette.border_strong)
                                 .text_color(palette.text_primary)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -527,14 +532,14 @@ fn render_changes_tab<V: 'static>(
                     div()
                         .flex()
                         .flex_col()
-                        .rounded(radius_lg())
+                        .rounded(radius_md())
                         .border_1()
                         .border_color(if is_selected {
                             palette.focus_border
                         } else {
                             palette.border
                         })
-                        .bg(palette.lg_surface_elevated)
+                        .bg(palette.card_bg)
                         .overflow_hidden()
                         .child(
                             div()
@@ -546,12 +551,18 @@ fn render_changes_tab<V: 'static>(
                                 .px_2p5()
                                 .py_1p5()
                                 .bg(if is_selected {
-                                    palette.lg_pill
+                                    palette.selected_bg
                                 } else {
                                     gpui_kit::transparent_black()
                                 })
                                 .cursor_pointer()
-                                .hover(|s| s.bg(palette.hover_bg))
+                                .hover(|s| {
+                                    if is_selected {
+                                        s.bg(palette.selected_bg)
+                                    } else {
+                                        s.bg(palette.hover_bg)
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_select(
                                         this,
@@ -586,7 +597,7 @@ fn render_changes_tab<V: 'static>(
                                             div()
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .rounded_full()
+                                                .rounded(radius_sm())
                                                 .bg(badge_bg)
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -596,6 +607,11 @@ fn render_changes_tab<V: 'static>(
                                         .child(
                                             div()
                                                 .text_xs()
+                                                .font_weight(if is_selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
                                                 .text_color(if is_selected {
                                                     palette.text_primary
                                                 } else {
@@ -616,7 +632,8 @@ fn render_changes_tab<V: 'static>(
                                             this.child(
                                                 div()
                                                     .px_1p5()
-                                                    .rounded_full()
+                                                    .py_0p5()
+                                                    .rounded(radius_sm())
                                                     .bg(palette.diff_add_bg)
                                                     .text_color(palette.diff_add_fg)
                                                     .child(format!("+{}", file.added)),
@@ -626,7 +643,8 @@ fn render_changes_tab<V: 'static>(
                                             this.child(
                                                 div()
                                                     .px_1p5()
-                                                    .rounded_full()
+                                                    .py_0p5()
+                                                    .rounded(radius_sm())
                                                     .bg(palette.diff_del_bg)
                                                     .text_color(palette.diff_del_fg)
                                                     .child(format!("-{}", file.removed)),
@@ -841,54 +859,23 @@ fn render_files_tab<V: 'static>(
         // Filter bar
         .child(
             div()
-                .p_2()
+                .p_2p5()
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_1p5()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(palette.lg_surface_elevated)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .text_color(palette.text_muted)
-                                .child(Icon::new(IconName::Search).size(px(13.0))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(search_input).appearance(false)),
-                        )
-                        .when(is_searching, |this| {
-                            this.child(
-                                div()
-                                    .id("inspector-clear-files-search")
-                                    .p_1()
-                                    .rounded_full()
-                                    .text_color(palette.text_muted)
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(palette.hover_bg).text_color(palette.text_primary)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_clear(this, InspectorAction::ClearFilesSearch, window, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Close).size(px(11.0))),
-                            )
+                    glass_search_field(
+                        "inspector-files-search",
+                        palette,
+                        is_searching,
+                        Input::new(search_input).appearance(false),
+                        cx.listener(move |this, _, window, cx| {
+                            on_clear(this, InspectorAction::ClearFilesSearch, window, cx);
                         }),
+                    )
+                    .w_full(),
                 )
                 .when(is_searching, |this| {
                     this.child(
@@ -946,9 +933,9 @@ fn render_files_tab<V: 'static>(
                                 .justify_between()
                                 .px_2()
                                 .py_1()
-                                .rounded(radius_md())
+                                .rounded(radius_sm())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(palette.lg_pill))
+                                .hover(|s| s.bg(palette.hover_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_toggle_dir(
                                         this,
@@ -992,12 +979,10 @@ fn render_files_tab<V: 'static>(
                                 )
                                 .child(
                                     div()
-                                        .px_2()
+                                        .px_1p5()
                                         .py_0p5()
-                                        .rounded_full()
-                                        .bg(palette.lg_pill)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
+                                        .rounded(radius_sm())
+                                        .bg(palette.pill_bg)
                                         .text_xs()
                                         .text_color(palette.text_muted)
                                         .child(format!("{}", entries.len())),
@@ -1015,12 +1000,12 @@ fn render_files_tab<V: 'static>(
                                         .ml_3()
                                         .px_2()
                                         .py_1()
-                                        .rounded(radius_md())
+                                        .rounded(radius_sm())
                                         .text_xs()
                                         .text_color(palette.text_secondary)
                                         .cursor_pointer()
                                         .hover(|s| {
-                                            s.bg(palette.lg_pill).text_color(palette.text_primary)
+                                            s.bg(palette.hover_bg).text_color(palette.text_primary)
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_insert(
@@ -1046,10 +1031,9 @@ fn render_files_tab<V: 'static>(
                                         .child(
                                             div()
                                                 .px_1p5()
-                                                .rounded_full()
-                                                .bg(palette.lg_pill)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
+                                                .py_0p5()
+                                                .rounded(radius_sm())
+                                                .bg(palette.pill_bg)
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
                                                 .child("@"),

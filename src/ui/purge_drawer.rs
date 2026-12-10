@@ -3,7 +3,8 @@ use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::theme::{PiPalette, TITLEBAR_HEIGHT};
+use super::glass::{glass_button, GLASS_GAP};
+use super::theme::{radius_md, radius_sm, PiPalette, TITLEBAR_HEIGHT};
 
 #[derive(Clone, Debug)]
 pub enum PurgeDrawerAction {
@@ -42,7 +43,7 @@ pub fn render_purge_drawer<V: 'static>(
         .bottom(px(0.0))
         .flex()
         .justify_end()
-        .bg(hsla(0.0, 0.0, 0.0, 0.32))
+        .bg(palette.scrim_bg)
         .on_click(cx.listener(move |this, _, window, cx| {
             on_backdrop(this, PurgeDrawerAction::Close, window, cx);
         }))
@@ -50,14 +51,14 @@ pub fn render_purge_drawer<V: 'static>(
             div()
                 .id("purge-drawer")
                 .occlude()
-                .w(px(360.0))
+                .w(px(368.0))
                 .h_full()
                 .flex()
                 .flex_col()
-                .bg(palette.panel_bg)
+                .bg(palette.elevated_bg)
                 .border_l_1()
                 .border_color(palette.border)
-                .shadow_lg()
+                .shadow_xl()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -78,12 +79,23 @@ fn drawer_header<V: 'static>(
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_2p5()
         .px_4()
-        .py_3()
+        .py_3p5()
         .border_b_1()
         .border_color(palette.border_subtle)
-        .child(Icon::new(IconName::Bot).small().text_color(palette.accent))
+        .child(
+            div()
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(radius_md())
+                .bg(palette.accent_soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(Icon::new(IconName::Bot).xsmall().text_color(palette.accent)),
+        )
         .child(
             div()
                 .flex()
@@ -108,10 +120,10 @@ fn drawer_header<V: 'static>(
         .child(
             div()
                 .id("purge-drawer-refresh")
-                .p_1()
-                .rounded(px(6.0))
+                .p_1p5()
+                .rounded(radius_sm())
                 .cursor_pointer()
-                .text_color(palette.text_secondary)
+                .text_color(palette.text_muted)
                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -127,10 +139,10 @@ fn drawer_header<V: 'static>(
         .child(
             div()
                 .id("purge-drawer-close")
-                .p_1()
-                .rounded(px(6.0))
+                .p_1p5()
+                .rounded(radius_sm())
                 .cursor_pointer()
-                .text_color(palette.text_secondary)
+                .text_color(palette.text_muted)
                 .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -153,70 +165,38 @@ fn drawer_footer<V: 'static>(
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(GLASS_GAP))
         .px_4()
         .py_3()
+        .bg(palette.sidebar_bg)
         .border_t_1()
         .border_color(palette.border_subtle)
         .child(
-            div()
-                .id("purge-drawer-on")
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette.border_subtle)
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+            glass_button("purge-drawer-on", &palette, cx)
+                .small()
+                .w_full()
+                .label("套人设")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_on(this, PurgeDrawerAction::On, window, cx);
-                }))
-                .child("套人设"),
+                })),
         )
         .child(
-            div()
-                .id("purge-drawer-bare")
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette.border_subtle)
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+            glass_button("purge-drawer-bare", &palette, cx)
+                .small()
+                .w_full()
+                .label("无身份")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_bare(this, PurgeDrawerAction::Bare, window, cx);
-                }))
-                .child("无身份"),
+                })),
         )
         .child(
-            div()
-                .id("purge-drawer-off")
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(palette.border_subtle)
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+            glass_button("purge-drawer-off", &palette, cx)
+                .small()
+                .w_full()
+                .label("关闭")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_off(this, PurgeDrawerAction::Off, window, cx);
-                }))
-                .child("关闭"),
+                })),
         )
 }
 
@@ -233,20 +213,26 @@ fn drawer_body(status_text: Option<&str>, busy: bool, palette: PiPalette) -> imp
         .p_4()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_2p5()
         .when(busy && status_text.is_some(), |body| {
             body.child(
                 div()
                     .text_xs()
-                    .text_color(palette.text_muted)
+                    .text_color(palette.accent)
                     .child("正在刷新…"),
             )
         })
         .child(match status_text {
             Some(text) => div()
+                .p_3()
+                .rounded(radius_md())
+                .bg(palette.code_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
                 .flex()
                 .flex_col()
                 .gap_1p5()
+                .font_family("monospace")
                 .children(text.lines().filter(|line| !line.is_empty()).map(|line| {
                     div()
                         .text_xs()
@@ -256,6 +242,11 @@ fn drawer_body(status_text: Option<&str>, busy: bool, palette: PiPalette) -> imp
                 }))
                 .into_any_element(),
             None => div()
+                .p_4()
+                .rounded(radius_md())
+                .bg(palette.surface_subtle)
+                .border_1()
+                .border_color(palette.border_subtle)
                 .text_xs()
                 .text_color(palette.text_muted)
                 .child(placeholder.to_string())

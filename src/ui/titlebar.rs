@@ -4,8 +4,8 @@ use gpui_kit::component::{Icon, IconName, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::glass::{glass_search_field, GLASS_H_SM};
-use super::theme::{PiPalette, TITLEBAR_HEIGHT};
+use super::glass::glass_search_field;
+use super::theme::{radius_sm, PiPalette, TITLEBAR_HEIGHT};
 
 fn app_icon_image() -> Arc<Image> {
     static APP_ICON: OnceLock<Arc<Image>> = OnceLock::new();
@@ -83,14 +83,12 @@ pub fn render_titlebar<V: 'static>(
             .w_full()
             .min_w_0()
             .h(px(TITLEBAR_HEIGHT))
-            .bg(palette.lg_surface)
-            .border_t_1()
+            .bg(palette.sidebar_bg)
             .border_b_1()
             .border_color(palette.border)
-            .pl_2()
-            .pr_2p5()
+            .px_3()
             .gap_2()
-            // Left: App icon + Sidebar toggle icon + Active Session Title (never overflows)
+            // Left: App icon + Sidebar toggle + Active Session indicator (never overflows)
             .child(
                 div()
                     .flex()
@@ -113,32 +111,21 @@ pub fn render_titlebar<V: 'static>(
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_full()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(radius_sm())
                             .bg(if props.sidebar_open {
-                                palette.lg_pill
+                                palette.surface_subtle
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .border_1()
-                            .border_color(if props.sidebar_open {
-                                palette.border
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .text_xs()
                             .text_color(if props.sidebar_open {
                                 palette.text_primary
                             } else {
                                 palette.text_secondary
                             })
                             .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(palette.lg_pill)
-                                    .border_color(palette.border)
-                                    .text_color(palette.text_primary)
-                            })
+                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -161,13 +148,14 @@ pub fn render_titlebar<V: 'static>(
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
+                                .h(px(28.0))
                                 .overflow_hidden()
                                 .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(palette.lg_pill)
+                                .rounded(radius_sm())
+                                .bg(palette.active_tab_bg)
                                 .border_1()
-                                .border_color(palette.border_subtle)
+                                .border_color(palette.border)
+                                .shadow_xs()
                                 .child(
                                     div()
                                         .w(px(6.0))
@@ -177,7 +165,7 @@ pub fn render_titlebar<V: 'static>(
                                         .bg(if tab.is_streaming {
                                             palette.streaming_green
                                         } else {
-                                            palette.prism_cyan
+                                            palette.accent
                                         }),
                                 )
                                 .child(
@@ -191,8 +179,7 @@ pub fn render_titlebar<V: 'static>(
                         )
                     }),
             )
-            // Center: 32px glass search. The titlebar itself holds no text;
-            // the clear drop lives on the command field this opens.
+            // Center: Compact command & session search trigger
             .child(
                 glass_search_field(
                     "command-search-trigger",
@@ -204,13 +191,13 @@ pub fn render_titlebar<V: 'static>(
                         .child("搜索命令与会话..."),
                     |_, _, _| {},
                 )
-                .height(GLASS_H_SM)
-                .width(236.0)
+                .height(28.0)
+                .width(240.0)
                 .on_activate(cx.listener(move |this, _, window, cx| {
                     on_cmd_search(this, TitlebarAction::OpenCommandSearch, window, cx);
                 })),
             )
-            // Right: Workspace badge, Git branch pill, Inspector toggle icon
+            // Right: Workspace badge, Git branch chip, Purge & Inspector toggles
             .child(
                 div()
                     .flex()
@@ -223,18 +210,17 @@ pub fn render_titlebar<V: 'static>(
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(palette.lg_pill)
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(radius_sm())
                             .border_1()
-                            .border_color(palette.border)
+                            .border_color(gpui_kit::transparent_black())
                             .text_xs()
                             .text_color(palette.text_secondary)
                             .cursor_pointer()
                             .hover(|s| {
                                 s.bg(palette.hover_bg)
-                                    .border_color(palette.focus_border)
+                                    .border_color(palette.border)
                                     .text_color(palette.text_primary)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -243,7 +229,11 @@ pub fn render_titlebar<V: 'static>(
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_pick_workspace(this, TitlebarAction::PickWorkspace, window, cx);
                             }))
-                            .child(Icon::new(IconName::Folder).size(px(12.0)))
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .size(px(13.0))
+                                    .text_color(palette.text_muted),
+                            )
                             .child(
                                 div()
                                     .max_w(px(128.0))
@@ -257,19 +247,31 @@ pub fn render_titlebar<V: 'static>(
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .bg(palette.accent_soft)
+                                .h(px(24.0))
+                                .px_2()
+                                .rounded(radius_sm())
+                                .bg(palette.pill_bg)
                                 .border_1()
-                                .border_color(palette.border)
+                                .border_color(palette.border_subtle)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent)
-                                .child("git:")
-                                .child(div().max_w(px(110.0)).truncate().child(branch.to_string())),
+                                .child(div().text_color(palette.text_muted).child("git:"))
+                                .child(
+                                    div()
+                                        .max_w(px(110.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(branch.to_string()),
+                                ),
                         )
                     })
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx_0p5()
+                            .bg(palette.border_subtle),
+                    )
                     .child(
                         div()
                             .id("toggle-purge-drawer-btn")
@@ -278,14 +280,16 @@ pub fn render_titlebar<V: 'static>(
                             .justify_center()
                             .w(px(28.0))
                             .h(px(28.0))
-                            .rounded_full()
+                            .rounded(radius_sm())
                             .bg(if props.purge_drawer_open {
-                                palette.lg_pill
+                                palette.active_tab_bg
+                            } else if props.purge_on {
+                                palette.accent_soft
                             } else {
                                 gpui_kit::transparent_black()
                             })
                             .border_1()
-                            .border_color(if props.purge_drawer_open || props.purge_on {
+                            .border_color(if props.purge_drawer_open {
                                 palette.border
                             } else {
                                 gpui_kit::transparent_black()
@@ -299,7 +303,7 @@ pub fn render_titlebar<V: 'static>(
                             })
                             .cursor_pointer()
                             .hover(|s| {
-                                s.bg(palette.lg_pill)
+                                s.bg(palette.hover_bg)
                                     .border_color(palette.border)
                                     .text_color(palette.text_primary)
                             })
@@ -322,11 +326,11 @@ pub fn render_titlebar<V: 'static>(
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(radius_sm())
                             .bg(if props.inspector_open {
-                                palette.lg_pill
+                                palette.active_tab_bg
                             } else {
                                 gpui_kit::transparent_black()
                             })
@@ -337,6 +341,11 @@ pub fn render_titlebar<V: 'static>(
                                 gpui_kit::transparent_black()
                             })
                             .text_xs()
+                            .font_weight(if props.inspector_open {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(if props.inspector_open {
                                 palette.text_primary
                             } else {
@@ -344,7 +353,7 @@ pub fn render_titlebar<V: 'static>(
                             })
                             .cursor_pointer()
                             .hover(|s| {
-                                s.bg(palette.lg_pill)
+                                s.bg(palette.hover_bg)
                                     .border_color(palette.border)
                                     .text_color(palette.text_primary)
                             })
@@ -368,9 +377,22 @@ pub fn render_titlebar<V: 'static>(
                                 .xsmall(),
                             )
                             .child(if props.changes_count > 0 {
-                                format!("变更 ({})", props.changes_count)
+                                "变更"
                             } else {
-                                "检查器".to_string()
+                                "检查器"
+                            })
+                            .when(props.changes_count > 0, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(radius_sm())
+                                        .bg(palette.accent_soft)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.accent)
+                                        .child(format!("{}", props.changes_count)),
+                                )
                             }),
                     ),
             ),

@@ -9,7 +9,7 @@ use gpui_kit::*;
 use crate::rpc::ThinkingLevel;
 
 use super::glass::{glass_button, glass_search_field, GLASS_H_MD};
-use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPalette};
+use super::theme::{radius_lg, radius_md, radius_sm, radius_xl, PiPalette};
 
 // ============================================================================
 // Command Palette
@@ -453,7 +453,7 @@ pub fn render_command_palette<V: 'static>(
         .items_start()
         .justify_center()
         .pt_20()
-        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .bg(palette.scrim_bg)
         .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
@@ -466,10 +466,14 @@ pub fn render_command_palette<V: 'static>(
                 .occlude()
                 .w(px(580.0))
                 .max_w(px(640.0))
-                .p(px(1.5))
                 .rounded(radius_xl())
-                .bg(lg_specular_border_bg(&palette))
+                .bg(palette.elevated_bg)
+                .border_1()
+                .border_color(palette.border)
                 .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -479,70 +483,67 @@ pub fn render_command_palette<V: 'static>(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
+                // Search bar
                 .child(
                     div()
-                        .w_full()
-                        .rounded(px(16.5))
-                        .bg(palette.lg_surface_elevated)
-                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px_3p5()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child({
+                            let input = props.search_input.clone();
+                            glass_search_field(
+                                "command-palette-search",
+                                &palette,
+                                !props.query.is_empty(),
+                                div().flex_1().min_w_0().child(
+                                    Input::new(props.search_input).appearance(false),
+                                ),
+                                move |_, window, cx| {
+                                    input.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
+                                    });
+                                },
+                            )
+                            .height(GLASS_H_MD)
+                            .w_full()
+                        })
+                        .child(
+                            div()
+                                .id("cmd-palette-esc")
+                                .px_2()
+                                .py_1()
+                                .rounded(radius_sm())
+                                .bg(palette.pill_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_muted)
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .hover(|s| {
+                                    s.bg(palette.hover_bg)
+                                        .text_color(palette.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_close_esc(this, CommandPaletteAction::Close, window, cx);
+                                }))
+                                .child("ESC"),
+                        ),
+                )
+                // Results list
+                .child(
+                    div()
+                        .max_h(px(380.0))
+                        .overflow_y_scrollbar()
+                        .p_2()
                         .flex()
                         .flex_col()
-                        // Search bar
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .px_4()
-                                .py_2p5()
-                                .border_b_1()
-                                .border_color(palette.border_subtle)
-                                .child({
-                                    let input = props.search_input.clone();
-                                    glass_search_field(
-                                        "command-palette-search",
-                                        &palette,
-                                        !props.query.is_empty(),
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(props.search_input).appearance(false),
-                                        ),
-                                        move |_, window, cx| {
-                                            input.update(cx, |state, cx| {
-                                                state.set_value("", window, cx);
-                                            });
-                                        },
-                                    )
-                                    .height(GLASS_H_MD)
-                                    .w_full()
-                                })
-                                .child(
-                                    div()
-                                        .id("cmd-palette-esc")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(radius_sm())
-                                        .bg(palette.lg_pill)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(palette.text_primary))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_close_esc(this, CommandPaletteAction::Close, window, cx);
-                                        }))
-                                        .child("关闭"),
-                                ),
-                        )
-                        // Results list
-                        .child(
-                            div()
-                                .max_h(px(380.0))
-                                .overflow_y_scrollbar()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
+                        .gap_0p5()
                                 .when(!filtered_commands.is_empty(), |this| {
                                     this.child(section_header("命令", &palette))
                                         .children(filtered_commands.into_iter().enumerate().map(
@@ -630,13 +631,13 @@ pub fn render_command_palette<V: 'static>(
                                                     .rounded(radius_md())
                                                     .cursor_pointer()
                                                     .when(is_selected, |s| {
-                                                        s.bg(palette.accent_soft)
+                                                        s.bg(palette.selected_bg)
                                                             .border_1()
-                                                            .border_color(palette.accent)
+                                                            .border_color(palette.focus_border)
                                                     })
                                                     .when(!is_selected, |s| {
                                                         s.border_1()
-                                                            .border_color(hsla(0.0, 0.0, 0.0, 0.0))
+                                                            .border_color(gpui_kit::transparent_black())
                                                             .hover(|h| h.bg(palette.hover_bg))
                                                     })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -689,25 +690,23 @@ pub fn render_command_palette<V: 'static>(
                                 .items_center()
                                 .justify_between()
                                 .px_4()
-                                .py_2()
-                                .rounded_b(px(16.5))
-                                .bg(palette.lg_surface)
+                                .py_2p5()
+                                .bg(palette.sidebar_bg)
                                 .border_t_1()
                                 .border_color(palette.border_subtle)
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child("点击任意项执行")
+                                .child("↑↓ 选择 · ↵ 执行 · ESC 关闭")
                                 .child("命令与会话启动器"),
                         ),
-                ),
         )
 }
 
 fn section_header(label: &str, palette: &PiPalette) -> impl IntoElement {
     div()
-        .px_2()
-        .pt_1p5()
-        .pb_0p5()
+        .px_2p5()
+        .pt_2()
+        .pb_1()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_muted)
@@ -734,13 +733,13 @@ fn render_palette_row<V: 'static>(
         .rounded(radius_md())
         .cursor_pointer()
         .when(is_selected, |s| {
-            s.bg(palette.accent_soft)
+            s.bg(palette.selected_bg)
                 .border_1()
-                .border_color(palette.accent)
+                .border_color(palette.focus_border)
         })
         .when(!is_selected, |s| {
             s.border_1()
-                .border_color(hsla(0.0, 0.0, 0.0, 0.0))
+                .border_color(gpui_kit::transparent_black())
                 .hover(|h| h.bg(palette.hover_bg))
         })
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -776,7 +775,11 @@ fn render_palette_row<V: 'static>(
                 .px_2()
                 .py_0p5()
                 .rounded(radius_sm())
-                .bg(palette.panel_bg)
+                .bg(if is_selected {
+                    palette.accent_soft
+                } else {
+                    palette.pill_bg
+                })
                 .border_1()
                 .border_color(palette.border_subtle)
                 .text_xs()
@@ -785,6 +788,7 @@ fn render_palette_row<V: 'static>(
                 } else {
                     palette.text_secondary
                 })
+                .flex_shrink_0()
                 .child(entry.category.to_string()),
         )
 }
@@ -853,7 +857,7 @@ pub fn render_model_picker_popover<V: 'static>(
         .items_end()
         .justify_center()
         .pb_24()
-        .bg(hsla(0.0, 0.0, 0.0, 0.30))
+        .bg(palette.scrim_bg)
         .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
@@ -864,12 +868,16 @@ pub fn render_model_picker_popover<V: 'static>(
             div()
                 .id("model-picker-popover")
                 .occlude()
-                .w(px(460.0))
-                .max_w(px(520.0))
-                .p(px(1.5))
-                .rounded(radius_xl())
-                .bg(lg_specular_border_bg(&palette))
+                .w(px(480.0))
+                .max_w(px(540.0))
+                .rounded(radius_lg())
+                .bg(palette.elevated_bg)
+                .border_1()
+                .border_color(palette.border)
                 .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -879,123 +887,111 @@ pub fn render_model_picker_popover<V: 'static>(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
+                // Search header
                 .child(
                     div()
-                        .w_full()
-                        .rounded(px(16.5))
-                        .bg(palette.lg_surface_elevated)
-                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3p5()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            Icon::new(IconName::Search)
+                                .xsmall()
+                                .text_color(palette.text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(props.search_input).appearance(false)),
+                        )
+                        .child(
+                            div()
+                                .id("model-picker-esc")
+                                .p_1()
+                                .rounded(radius_sm())
+                                .text_color(palette.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(palette.hover_bg)
+                                        .text_color(palette.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_close_esc(this, ModelPickerAction::Close, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+                // Grouped model list
+                .child(
+                    div()
+                        .max_h(px(340.0))
+                        .overflow_y_scrollbar()
+                        .p_2()
                         .flex()
                         .flex_col()
-                        // Search header
+                        .gap_0p5()
+                        .when(!configured_models.is_empty(), |this| {
+                            this.child(section_header("已配置模型 (models.json)", &palette))
+                                .children(configured_models.into_iter().enumerate().map(
+                                    |(idx, m)| {
+                                        let is_active = m.provider == props.active_provider
+                                            && m.id == props.active_model_id;
+                                        render_model_row(
+                                            ("model-configured", idx),
+                                            m,
+                                            is_active,
+                                            &palette,
+                                            cx,
+                                            on_action.clone(),
+                                        )
+                                    },
+                                ))
+                        })
+                        .when(no_results, |this| {
+                            this.child(
+                                div()
+                                    .py_6()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("未找到匹配的模型"),
+                            )
+                        }),
+                )
+                // Footer action
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3p5()
+                        .py_2p5()
+                        .bg(palette.sidebar_bg)
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3p5()
-                                .py_2p5()
-                                .border_b_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .xsmall()
-                                        .text_color(palette.accent),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(props.search_input).appearance(false)),
-                                )
-                                .child(
-                                    div()
-                                        .id("model-picker-esc")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(radius_sm())
-                                        .bg(palette.lg_pill)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(palette.text_primary))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_close_esc(this, ModelPickerAction::Close, window, cx);
-                                        }))
-                                        .child("×"),
-                                ),
+                            glass_button("model-picker-add-3p", &palette, cx)
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("配置 / 添加第三方模型")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_add_third_party(
+                                        this,
+                                        ModelPickerAction::OpenThirdPartySetup,
+                                        window,
+                                        cx,
+                                    );
+                                })),
                         )
-                        // Grouped model list
                         .child(
                             div()
-                                .max_h(px(340.0))
-                                .overflow_y_scrollbar()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .when(!configured_models.is_empty(), |this| {
-                                    this.child(section_header("已配置模型 (models.json)", &palette))
-                                        .children(configured_models.into_iter().enumerate().map(
-                                            |(idx, m)| {
-                                                let is_active = m.provider == props.active_provider
-                                                    && m.id == props.active_model_id;
-                                                render_model_row(
-                                                    ("model-configured", idx),
-                                                    m,
-                                                    is_active,
-                                                    &palette,
-                                                    cx,
-                                                    on_action.clone(),
-                                                )
-                                            },
-                                        ))
-                                })
-                                .when(no_results, |this| {
-                                    this.child(
-                                        div()
-                                            .py_6()
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child("未找到匹配的模型"),
-                                    )
-                                }),
-                        )
-                        // Footer action
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_3p5()
-                                .py_2p5()
-                                .rounded_b(px(16.5))
-                                .bg(palette.lg_surface)
-                                .border_t_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    glass_button("model-picker-add-3p", &palette, cx)
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("配置 / 添加第三方模型")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_add_third_party(
-                                                this,
-                                                ModelPickerAction::OpenThirdPartySetup,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(format!("{} 个可用", props.models.len())),
-                                ),
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(format!("{} 个可用", props.models.len())),
                         ),
                 ),
         )
@@ -1024,13 +1020,13 @@ fn render_model_row<V: 'static>(
         .rounded(radius_md())
         .cursor_pointer()
         .when(is_active, |s| {
-            s.bg(palette.accent_soft)
+            s.bg(palette.selected_bg)
                 .border_1()
-                .border_color(palette.accent)
+                .border_color(palette.focus_border)
         })
         .when(!is_active, |s| {
             s.border_1()
-                .border_color(hsla(0.0, 0.0, 0.0, 0.0))
+                .border_color(gpui_kit::transparent_black())
                 .hover(|h| h.bg(palette.hover_bg))
         })
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1056,7 +1052,7 @@ fn render_model_row<V: 'static>(
                         .px_1p5()
                         .py_0p5()
                         .rounded(radius_sm())
-                        .bg(palette.panel_bg)
+                        .bg(palette.pill_bg)
                         .border_1()
                         .border_color(palette.border_subtle)
                         .text_xs()
@@ -1104,7 +1100,9 @@ fn render_model_row<V: 'static>(
                             .px_1p5()
                             .py_0p5()
                             .rounded(radius_sm())
-                            .bg(palette.panel_bg)
+                            .bg(palette.pill_bg)
+                            .border_1()
+                            .border_color(palette.border_subtle)
                             .text_xs()
                             .text_color(palette.text_muted)
                             .child(label),
@@ -1217,7 +1215,7 @@ pub fn render_thinking_picker_popover<V: 'static>(
         .items_end()
         .justify_center()
         .pb_24()
-        .bg(hsla(0.0, 0.0, 0.0, 0.30))
+        .bg(palette.scrim_bg)
         .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
@@ -1229,10 +1227,14 @@ pub fn render_thinking_picker_popover<V: 'static>(
                 .id("thinking-picker-popover")
                 .occlude()
                 .w(px(360.0))
-                .p(px(1.5))
-                .rounded(radius_xl())
-                .bg(lg_specular_border_bg(&palette))
+                .rounded(radius_lg())
+                .bg(palette.elevated_bg)
+                .border_1()
+                .border_color(palette.border)
                 .shadow_xl()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -1242,121 +1244,110 @@ pub fn render_thinking_picker_popover<V: 'static>(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
+                // Header
                 .child(
                     div()
-                        .w_full()
-                        .rounded(px(16.5))
-                        .bg(palette.lg_surface_elevated)
-                        .overflow_hidden()
                         .flex()
-                        .flex_col()
-                        // Header
+                        .items_center()
+                        .justify_between()
+                        .px_3p5()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
                         .child(
                             div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("思考深度"),
+                        )
+                        .child(
+                            div()
+                                .id("thinking-picker-esc")
+                                .p_1()
+                                .rounded(radius_sm())
+                                .text_color(palette.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(palette.hover_bg)
+                                        .text_color(palette.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_close_esc(this, ThinkingPickerAction::Close, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+                // Levels list
+                .child(
+                    div()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(levels.iter().enumerate().map(|(idx, (level, title, desc))| {
+                            let level = *level;
+                            let is_active = level == props.active_level;
+                            let on_pick = on_action.clone();
+                            div()
+                                .id(("thinking-level", idx))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .px_3p5()
-                                .py_2p5()
-                                .border_b_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child("思考深度"),
-                                )
-                                .child(
-                                    div()
-                                        .id("thinking-picker-esc")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(radius_sm())
-                                        .bg(palette.lg_pill)
+                                .gap_3()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(radius_md())
+                                .cursor_pointer()
+                                .when(is_active, |s| {
+                                    s.bg(palette.selected_bg)
                                         .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(palette.text_primary))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_close_esc(this, ThinkingPickerAction::Close, window, cx);
-                                        }))
-                                        .child("×"),
-                                ),
-                        )
-                        // Levels list
-                        .child(
-                            div()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .children(levels.iter().enumerate().map(|(idx, (level, title, desc))| {
-                                    let level = *level;
-                                    let is_active = level == props.active_level;
-                                    let on_pick = on_action.clone();
+                                        .border_color(palette.focus_border)
+                                })
+                                .when(!is_active, |s| {
+                                    s.border_1()
+                                        .border_color(gpui_kit::transparent_black())
+                                        .hover(|h| h.bg(palette.hover_bg))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_pick(
+                                        this,
+                                        ThinkingPickerAction::SelectLevel(level),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
                                     div()
-                                        .id(("thinking-level", idx))
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .px_2p5()
-                                        .py_2()
-                                        .rounded(radius_md())
-                                        .cursor_pointer()
-                                        .when(is_active, |s| {
-                                            s.bg(palette.accent_soft)
-                                                .border_1()
-                                                .border_color(palette.accent)
-                                        })
-                                        .when(!is_active, |s| {
-                                            s.border_1()
-                                                .border_color(hsla(0.0, 0.0, 0.0, 0.0))
-                                                .hover(|h| h.bg(palette.hover_bg))
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_pick(
-                                                this,
-                                                ThinkingPickerAction::SelectLevel(level),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
+                                        .flex_col()
+                                        .gap_0p5()
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if is_active {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.text_primary
-                                                        })
-                                                        .child((*title).to_string()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child((*desc).to_string()),
-                                                ),
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_primary
+                                                })
+                                                .child((*title).to_string()),
                                         )
-                                        .when(is_active, |this| {
-                                            this.child(
-                                                Icon::new(IconName::Check)
-                                                    .xsmall()
-                                                    .text_color(palette.accent),
-                                            )
-                                        })
-                                })),
-                        ),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child((*desc).to_string()),
+                                        ),
+                                )
+                                .when(is_active, |this| {
+                                    this.child(
+                                        Icon::new(IconName::Check)
+                                            .xsmall()
+                                            .text_color(palette.accent),
+                                    )
+                                })
+                        })),
                 ),
         )
 }

@@ -4233,7 +4233,7 @@ impl Render for PiDesktopApp {
                         .child(
                             div()
                                 .id("sidebar-resize-handle")
-                                .w(px(4.0))
+                                .w(px(3.0))
                                 .h_full()
                                 .flex_shrink_0()
                                 .cursor_col_resize()
@@ -4242,7 +4242,7 @@ impl Render for PiDesktopApp {
                                 } else {
                                     gpui_kit::transparent_black()
                                 })
-                                .hover(|s| s.bg(palette.accent))
+                                .hover(|s| s.bg(palette.focus_border))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -4260,6 +4260,7 @@ impl Render for PiDesktopApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .bg(palette.app_bg)
                             .flex()
                             .flex_col()
                             .child(render_chat_view(
@@ -4299,7 +4300,7 @@ impl Render for PiDesktopApp {
                         this.child(
                             div()
                                 .id("inspector-resize-handle")
-                                .w(px(4.0))
+                                .w(px(3.0))
                                 .h_full()
                                 .flex_shrink_0()
                                 .cursor_col_resize()
@@ -4308,7 +4309,7 @@ impl Render for PiDesktopApp {
                                 } else {
                                     gpui_kit::transparent_black()
                                 })
-                                .hover(|s| s.bg(palette.accent))
+                                .hover(|s| s.bg(palette.focus_border))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -4358,17 +4359,17 @@ impl Render for PiDesktopApp {
                         .absolute()
                         .top(px(52.0))
                         .right(px(16.0))
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(8.0))
-                        .bg(palette.panel_bg)
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .bg(palette.elevated_bg)
                         .border_1()
                         .border_color(if *is_err {
                             palette.danger
                         } else {
                             palette.border
                         })
-                        .shadow_md()
+                        .shadow_lg()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if *is_err {
