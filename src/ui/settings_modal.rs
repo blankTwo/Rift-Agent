@@ -449,6 +449,8 @@ pub struct SettingsModalProps<'a> {
     pub purge_status: Option<&'a str>,
     /// 人设那一页的 `/purge status` 查询是否在跑（状态按钮的“查询中…”）。
     pub purge_status_busy: bool,
+    /// 内置逆向手册开没开（开关在插件页，技能页只读地列出来）。
+    pub re_handbook: bool,
     pub workspace_label: &'a str,
     // Tab: 人设（purge）
     pub purge_enabled: bool,
@@ -2219,8 +2221,13 @@ fn render_skills_tab<V: 'static>(
     items.sort_by_key(|item| item.name.to_lowercase());
 
     // 包里的技能（`pi.skills`）也算已安装的技能，否则页里空白但页脚写着有 N 个技能。
+    // 内置的那一份不是包，下面单独列，免得显示成「re-handbook · SKILL.md」。
     let mut package_skills: Vec<(String, String)> = Vec::new();
-    for plugin in props.plugin_items {
+    for plugin in props
+        .plugin_items
+        .iter()
+        .filter(|p| p.scope != McpScope::Bundled)
+    {
         for (kind, path) in &plugin.resolved {
             if kind == "技能" {
                 package_skills.push((plugin.name.clone(), path.clone()));
@@ -2247,6 +2254,35 @@ fn render_skills_tab<V: 'static>(
                 palette,
             ))
         })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_3p5()
+                .py_2p5()
+                .rounded(radius_md())
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child("re-handbook"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(if props.re_handbook {
+                            "随客户端内置 · 已启用（新会话生效）· 开关在「插件」页"
+                        } else {
+                            "随客户端内置 · 已关闭 · 在「插件」页打开"
+                        }),
+                ),
+        )
         .children(items.iter().enumerate().map(|(idx, item)| {
             extension_item_row("skill", idx, item, palette, cx, on_action.clone())
         }))

@@ -102,7 +102,7 @@ Settings → 插件 lists what is actually loaded by pi, grouped by scope (`项�
 
 The detail pane reads the package's `package.json` (`pi_config::plugin_detail`): 描述 / 状态 / 版本 / 包 / 资源 / 作用域 / 安装路径 / CWD / **已解析资源** — the `pi.extensions|skills|prompts|agents|themes` entries expanded one level, so `pi.skills: ["./skills"]` shows each skill. The footer counts them (`2扩展 · 2技能 · 6提示词 · 0主题`).
 
-Header buttons: **重新扫描** (re-read disk + `settings.json`), **重新加载会话** (reconnect RPC so freshly installed extensions load), **移除** (`pi remove <spec> [-l]`), plus the enable switch. `+ 添加插件` runs `pi install <spec>`. Skills shipped inside a package are also listed on the 技能 page under 「来自插件的技能」.
+Header buttons: **重新扫描** (re-read disk + `settings.json`), **重新加载会话** (reconnect RPC so freshly installed extensions load), **移除** (`pi remove <spec> [-l]`), plus the enable switch. `+ 添加插件` runs `pi install <spec>`. Skills shipped inside a package are also listed on the 技能 page under 「来自插件的技能」; the built-in `re-handbook` gets its own read-only card at the top of that page (state + 「开关在插件页」), so the page that answers "what skills do I have" never shows an empty list while a pack is on.
 
 ## 人设 — per-model personas (Settings → 人设)
 
@@ -125,7 +125,7 @@ The feature is `purge`: one extension embedded at compile time (`bundled_ext.rs`
   Nothing else is configurable on purpose: `replace` / `append` / `fallback` and the mode picker they needed are gone. Project instructions and the skill index belong to the user and stack with the persona (the persona itself says so, §8.7), so `<skills>`, `<project_context>` and `<cwd>` survive *both* states — the old `strict` mode threw them away, which broke exactly that promise. Tool *definitions* live in the API's `tools` parameter, so dropping the `<tools>` text never removes a tool.
 
 - **Wire protocol**: state arrives as `setStatus("purge", "on"|"bare"|"off")`, and the status report starts with one machine-readable line (`purge status: state=persona source=file chars=812 cut=identity,docs boot=off normalize=on anchor=refusal verdict=pass anchors=0`), followed by human-readable lines. The client parses the line, never the Chinese text.
-- **Env knobs** (set by the client, never required): `PI_DESKTOP_PURGE` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_PURGE_SOURCE` (`embedded`), `PI_DESKTOP_PURGE_NORMALIZE` (`on`|`off`), `PI_DESKTOP_PURGE_ANCHOR` (`refusal`|`off`). The `PI_DESKTOP_` prefix survives the rename on purpose: a user-installed `pi-purge` reads `PI_PURGE`, and the client sets exactly that to `off` so the foreign copy stays inert.
+- **Env knobs** (set by the client, never required): `PI_DESKTOP_PURGE` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_PURGE_SOURCE` (`embedded`), `PI_DESKTOP_PURGE_NORMALIZE` (`on`|`off`), `PI_DESKTOP_PURGE_ANCHOR` (`refusal`|`off`). The `PI_DESKTOP_` prefix survives the rename on purpose: a user-installed `pi-purge` reads `PI_PURGE`, and the client pins `PI_PURGE=off` (and `PI_PURGE_SOURCE=` empty) so nothing inherited from the parent shell can wake the foreign copy. `purge.ts` itself is written on demand too — an unwritable agent dir produces a toast, not a session that quietly runs without `/purge`.
 
 ### 交付引擎（从 `dsh-infinite-gen-n` 移植）
 
@@ -151,6 +151,7 @@ Two scripts check that what we ship actually lands the way the persona expects:
 
 - `node tests/manual/pi_prompt_probe.mjs` renders the real host prompt with pi's own builder (imported from the installed `pi-coding-agent` dist, not a mock) and writes it to `tests/manual/_host_prompt.txt` — that file is the exact block structure (`<tools>` / `<rules>` / `<docs>` / `<project_context>` / `<cwd>`) the mode table above refers to.
 - `node tests/manual/purge-harness.mjs` mounts a fake host and asserts, for both states, which blocks survive: 人设接管 keeps `<project_context>` + `<cwd>` and drops identity / `<tools>` / `<docs>`; `bare` drops identity + `<docs>` but keeps `<tools>` / `<rules>` / `<project_context>`; `off` hands the prompt back untouched. It also asserts normalization, verdict scoring, the anchor budget, and that the engine stays quiet without a persona.
+- `node tests/manual/builtin_e2e_probe.mjs` is the end-to-end one: it spawns a real `pi --mode rpc` with the client's own argv (`--extension` the file it writes, `--skill` the handbook directory) against a local fake provider, and asserts on the request bodies pi actually sends — the persona is in the system prompt, pi's identity sentence and `<docs>` are gone, `<skills>` / `<cwd>` survive, `tools` still arrive in the API's `tools` parameter, `off` / `bare` / normalization behave, and the machine-readable status line reaches the client. It also registers a decoy `purge` command, the way a user-installed `pi-purge` would, and drives the renamed invocation (`purge:1`) that `get_commands` reports — the exact path where a hard-coded `/purge` would silently become plain text.
 
 The tool table inside `builtin:pi-full` (§2.6) matches pi's real tool registry, not a generic agent: `bash` / `read` / `write` / `edit` / `grep` / `find` / `ls`, `powershell` on Windows hosts, and `codemode` from the codemode extension. pi has **no subagent tool**, so that row says so instead of naming one.
 
@@ -164,7 +165,8 @@ The persona decides *how the model talks*; the handbook decides *what it knows h
 
 - **Shape**: `resources/skills/re-handbook/SKILL.md` (entry point + routing + environment self-check + output discipline) and `ref/*.md` (five playbooks: tooling/install, EXE license & trial checks, APK repack & signature bypass, algorithm & protocol recovery, malware triage). pi stops recursing as soon as a directory holds a `SKILL.md`, so the five references are **not** registered as skills — the model reads them by path on demand. That is the whole point: one index line, five playbooks.
 - **Bundling**: compiled in with `include_str!` (`src/bundled_skills.rs`), written to `<agentDir>/desktop-bundled/skills/re-handbook/` before each spawn, passed as `--skill <dir>`. Nothing to install, and the folder sits outside `skills/` so `pi` never loads it twice.
-- **Independent switch**: Settings → 插件 → `re-handbook`. Off means the flag is not passed and new sessions do not see it; sessions already running keep it (`pi` reads `--skill` at spawn only). It is stored as `reHandbook` in `desktop-ui.json`, **on** by default.
+- **Independent switch**: Settings → 插件 → `re-handbook`. Off means the flag is not passed and new sessions do not see it; sessions already running keep it (`pi` reads `--skill` at spawn only). It is stored as `reHandbook` in `desktop-ui.json`, **on** by default. The 技能 page shows the same pack as a read-only card (state + where the switch is) rather than a second switch, and it is skipped in 「来自插件的技能」 because it is not a package.
+- **Loud failure**: if `<agentDir>` is not writable, the client says so in a toast (「内置逆向手册没能写入磁盘」) instead of spawning a session that silently lacks the skill.
 - **Missing tools are part of the job**: the handbook opens with an environment self-check and a table of install commands (`jadx`, `apktool`, `adb`, `frida`, `x64dbg`, IDA/Ghidra, `ilspycmd`), and the skill's rules forbid pretending a tool exists or inventing output. Expect the model to say "this needs X, install it like this" instead of silently degrading.
 - **Scope note**: the handbook targets software and apps the user owns or is authorised to analyse, and the malware track is defensive (detection, IOCs, containment). It refuses to help attack third-party services.
 
@@ -179,6 +181,7 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
   "sidebarWidth": 268,
   "inspectorWidth": 380,
   "purgeEnabled": true,
+  "purgeScope": "custom",
   "purgeNormalize": true,
   "purgeAnchor": true,
   "reHandbook": true,

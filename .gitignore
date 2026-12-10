@@ -13,3 +13,5 @@ Thumbs.db
 .vscode/
 *.swp
 tests/manual/_host_prompt.txt
+tests/manual/_e2e_request_*.json
+tests/manual/_e2e_events_*.json

@@ -1078,9 +1078,26 @@ impl PiDesktopApp {
         // the file is written on demand and the env tells it how to boot.
         let purge_cfg = self.purge.clone();
         let mut purge_args = crate::bundled_ext::purge_extension_args(purge_cfg.enabled);
+        // Both are written on demand; an unwritable agent dir would otherwise
+        // fail silently and the session would just look "off".
+        if purge_cfg.enabled && purge_args.is_empty() {
+            self.show_toast(
+                "内置 purge 没能写入磁盘，本会话没有 /purge（检查 agent 目录是否可写）",
+                true,
+                cx,
+            );
+        }
         // The handbook is an independent decision: a session can have the
         // persona off and the skills on, or the other way round.
-        purge_args.extend(crate::bundled_skills::re_handbook_args(self.re_handbook));
+        let skill_args = crate::bundled_skills::re_handbook_args(self.re_handbook);
+        if self.re_handbook && skill_args.is_empty() {
+            self.show_toast(
+                "内置逆向手册没能写入磁盘，本会话没有技能包（检查 agent 目录是否可写）",
+                true,
+                cx,
+            );
+        }
+        purge_args.extend(skill_args);
         let purge_env = if purge_cfg.enabled {
             purge_cfg.child_env()
         } else {
@@ -2308,29 +2325,41 @@ impl PiDesktopApp {
         }
         let tab_id = self.active_tab_id.clone();
         let cwd = self.active_tab().cwd.clone();
-        let live = purge_invocation(self.active_tab());
-        let was_on = self.active_tab().purge_on;
+        // Every live tab keeps its own switch: closing the master switch only
+        // on the active tab would leave the others rewriting prompts.
+        let closing: Vec<(String, String)> = if enabled {
+            Vec::new()
+        } else {
+            self.tabs
+                .iter()
+                .filter(|tab| tab.purge_on)
+                .filter_map(|tab| {
+                    purge_invocation(tab).map(|invocation| (tab.id.clone(), invocation))
+                })
+                .collect()
+        };
         self.purge.enabled = enabled;
         self.persist_ui_prefs(cx);
 
-        if !enabled && was_on {
-            if let Some(invocation) = live {
-                self.send_purge_command(
-                    &tab_id,
-                    PurgeSessionCommand::Off.command(&invocation),
-                    Some(false),
-                    true,
-                    cx,
-                );
-            }
+        for (id, invocation) in closing {
+            self.send_purge_command(
+                &id,
+                PurgeSessionCommand::Off.command(&invocation),
+                Some(false),
+                true,
+                cx,
+            );
         }
         if enabled {
-            self.sync_session_purge(&tab_id, cx);
+            let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
+            for id in tab_ids {
+                self.sync_session_purge(&id, cx);
+            }
         }
         self.reload_plugins(&cwd);
         self.show_toast(
             if enabled {
-                "purge 已启用：新会话（或重连）后出现 /purge"
+                "purge 已启用：这个会话立刻套上人设；启动时没加载扩展的话，下个会话才有 /purge"
             } else {
                 "purge 已停用：当前会话已关闭提示词切换，新会话不再加载"
             },
@@ -2347,17 +2376,15 @@ impl PiDesktopApp {
     /// only reach sessions spawned after the change, so an already-running tab
     /// needs the command. Quiet: it is a side effect of a settings toggle.
     fn push_purge_engine_flag(&mut self, arg: String, cx: &mut Context<Self>) {
-        let tab_id = self.active_tab_id.clone();
-        let Some(invocation) = purge_invocation(self.active_tab()) else {
-            return;
-        };
-        self.send_purge_command(
-            &tab_id,
-            format!("/{invocation} {arg}"),
-            None,
-            true,
-            cx,
-        );
+        // The flag is a global preference, so every live session gets it.
+        let targets: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| purge_invocation(tab).map(|invocation| (tab.id.clone(), invocation)))
+            .collect();
+        for (tab_id, invocation) in targets {
+            self.send_purge_command(&tab_id, format!("/{invocation} {arg}"), None, true, cx);
+        }
     }
 
     fn send_purge_command(
@@ -3640,13 +3667,31 @@ impl PiDesktopApp {
                 } else {
                     crate::bundled_ext::PurgeScope::Custom
                 };
+                // Narrowing with every row off would silently switch the
+                // feature off for this very session. Keep what the tab is
+                // using on, so the click means "let me pick", not "off".
+                let mut kept: Option<&'static str> = None;
+                if !all_models && !self.purge.bindings.iter().any(|row| row.enabled) {
+                    let family =
+                        crate::bundled_ext::ModelFamily::detect(&self.active_tab().model_label);
+                    if let Some(row) = self.purge.binding_mut(family) {
+                        row.enabled = true;
+                        kept = Some(family.label());
+                    }
+                }
                 self.persist_ui_prefs(cx);
                 let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
                 for tab_id in tab_ids {
                     self.sync_session_purge(&tab_id, cx);
                 }
                 self.show_toast(
-                    format!("范围：{}", self.purge.scope.label()),
+                    match kept {
+                        Some(family) => format!(
+                            "范围：{}（先把当前模型所在的「{family}」开着，其余保持 pi 原样）",
+                            self.purge.scope.label()
+                        ),
+                        None => format!("范围：{}", self.purge.scope.label()),
+                    },
                     false,
                     cx,
                 );
@@ -4569,6 +4614,7 @@ impl Render for PiDesktopApp {
                         plugin_install_input: &self.plugin_install_input,
                         purge_status: self.active_tab().purge_status_text.as_deref(),
                         purge_status_busy: self.active_tab().purge_status_busy,
+                        re_handbook: self.re_handbook,
                         purge_enabled: self.purge.enabled,
                         purge_scope_all: self.purge.scope
                             == crate::bundled_ext::PurgeScope::All,

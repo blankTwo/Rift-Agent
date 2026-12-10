@@ -156,11 +156,12 @@ impl PiProcess {
             cmd.env(key, value);
         }
 
-        // A user-installed pi-purge must stay inert inside a desktop session:
-        // the client drives its own `purge` instead. Without this,
-        // `PI_PURGE=on` in the parent shell would swap the prompt behind the
-        // client's back.
+        // A user-installed pi-purge runs alongside the bundled `purge` (pi only
+        // renames them: `purge:1`, `purge:2`). It boots inert and stays inert
+        // unless the user calls it by its own suffix, so pin the env knobs it
+        // reads: a `PI_PURGE*` left in the parent shell must not reach it.
         cmd.env("PI_PURGE", "off");
+        cmd.env("PI_PURGE_SOURCE", "");
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())

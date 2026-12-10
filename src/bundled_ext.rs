@@ -335,8 +335,11 @@ impl PurgeConfig {
             }
             // Older `desktop-ui.json` only had a scope switch: `all` meant every
             // model got the single persona, `deepseek` only DeepSeek did.
+            // `embedded` was the upstream placeholder ("You are a helpful
+            // assistant"); a migrated file points at the bundled default
+            // instead, which is a real persona and still "on".
             let persona = if config.custom_source.is_empty() {
-                "embedded".to_string()
+                "builtin:default".to_string()
             } else {
                 "custom".to_string()
             };
@@ -405,7 +408,9 @@ impl PurgeConfig {
     ///
     /// The switch itself boots **off**: the family depends on the live model,
     /// which is only known after `get_state`. The client sends
-    /// `/purge source …` + `on` right after that, before the first turn.
+    /// `/purge on <persona file>` right after that, before the first turn, so
+    /// the env only carries the two engine flags (they are read at boot and
+    /// cannot be passed with the command).
     pub fn child_env(&self) -> Vec<(String, String)> {
         vec![
             ("PI_DESKTOP_PURGE".to_string(), "off".to_string()),
@@ -551,6 +556,22 @@ mod tests {
         assert!(cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
         assert!(!cfg.binding(ModelFamily::Claude).unwrap().enabled);
         assert_eq!(cfg.custom_source, "C:/prompts/me.md");
+        assert_eq!(
+            cfg.binding(ModelFamily::Deepseek).unwrap().persona,
+            "custom",
+            "a stored path wins over the bundled default"
+        );
+        // No path stored: the old `all` switch migrates to the bundled default,
+        // not to the upstream's placeholder text.
+        let bare_prefs = pi_config::UiPreferences {
+            purge_scope: "deepseek".to_string(),
+            ..pi_config::UiPreferences::default()
+        };
+        let cfg = PurgeConfig::from_prefs(&bare_prefs);
+        assert_eq!(
+            cfg.binding(ModelFamily::Deepseek).unwrap().persona,
+            "builtin:default"
+        );
 
         prefs.purge_profiles = vec![pi_config::PurgeProfilePref {
             family: "claude".to_string(),

@@ -1,0 +1,345 @@
+// End-to-end proof that the built-in pieces actually reach the model.
+//
+// Nothing here fakes pi: a real `pi --mode rpc` child is spawned with the
+// client's own argv (`--extension purge.ts`, `--skill re-handbook/`) against a
+// throwaway agent dir. The model provider is a local HTTP server that records
+// the request body, so what we assert on is literally what would have been sent
+// upstream: the rewritten system prompt and the API `tools` array.
+//
+// Covers, in order:
+//   turn 1  `/purge <name> on <persona path>` -> persona occupies the identity
+//           slot, pi's own identity/docs are gone, <skills> + <cwd> survive,
+//           tools still arrive through the API parameter.
+//   turn 2  `/purge <name> off`              -> pi's original prompt is back.
+//   turn 3  `/purge <name> bare`             -> identity/docs gone, rules/tools
+//           kept, no persona text.
+//   turn 4  input normalization              -> entities masked on the copy
+//           only, engineering context left alone (see `normalize` below).
+//
+// Usage: node tests/manual/builtin_e2e_probe.mjs [--dump]
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = resolve(HERE, "../..");
+const PI_CLI = "D:/Pi Agent/resources/server/node_modules/@earendil-works/pi-coding-agent/dist/cli.js";
+const DUMP = process.argv.includes("--dump");
+
+const failures = [];
+function check(name, ok, detail) {
+	process.stdout.write(`${ok ? "ok  " : "FAIL"} ${name}${ok || !detail ? "" : `\n     ${detail}`}\n`);
+	if (!ok) failures.push(name);
+}
+
+// ---- fake provider ---------------------------------------------------------
+const requests = [];
+const server = createServer((req, res) => {
+	let body = "";
+	req.on("data", (c) => (body += c));
+	req.on("end", () => {
+		let parsed = null;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			/* keep raw */
+		}
+		requests.push(parsed ?? { raw: body });
+		res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+		const chunk = (delta, finish) =>
+			`data: ${JSON.stringify({
+				id: "probe",
+				object: "chat.completion.chunk",
+				created: 0,
+				model: "probe-model",
+				choices: [{ index: 0, delta, finish_reason: finish }],
+			})}\n\n`;
+		res.write(chunk({ role: "assistant", content: "收到。" }, null));
+		res.write(chunk({}, "stop"));
+		res.write("data: [DONE]\n\n");
+		res.end();
+	});
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const port = server.address().port;
+
+// ---- throwaway agent dir ---------------------------------------------------
+// A space in every path this probe owns: Windows user profiles have them, and
+// the persona reaches the extension as `/purge on <path>`, which pi has to
+// hand over as one argument rather than split on whitespace.
+const root = mkdtempSync(join(tmpdir(), "pi builtin e2e "));
+const agentDir = join(root, "agent");
+const cwd = join(root, "work");
+mkdirSync(agentDir, { recursive: true });
+mkdirSync(cwd, { recursive: true });
+
+writeFileSync(
+	join(agentDir, "models.json"),
+	JSON.stringify(
+		{
+			providers: {
+				probe: {
+					name: "probe",
+					api: "openai-completions",
+					baseUrl: `http://127.0.0.1:${port}/v1`,
+					apiKey: "probe",
+					models: [{ id: "probe-model", name: "probe-model", contextWindow: 32000, maxTokens: 256 }],
+				},
+			},
+		},
+		null,
+		2,
+	),
+);
+// No packages, no skills, no extensions from settings: everything the child
+// loads comes from argv, exactly like the client's spawn.
+writeFileSync(join(agentDir, "settings.json"), "{}\n");
+
+// Same layout the client materializes: desktop-bundled/prompts + skills.
+const personaSrc = readFileSync(join(REPO, "resources/prompts/default.md"), "utf8");
+const personaDir = join(agentDir, "desktop-bundled/prompts");
+mkdirSync(personaDir, { recursive: true });
+writeFileSync(join(personaDir, "default.md"), personaSrc);
+const skillDir = join(agentDir, "desktop-bundled/skills/re-handbook");
+cpSync(join(REPO, "resources/skills/re-handbook"), skillDir, { recursive: true });
+
+// A second extension registering the same name, the way a user-installed
+// `pi-purge` does: pi then renames every candidate (`purge:1`, `purge:2`) and a
+// hard-coded `/purge` stops resolving. The client resolves the real name from
+// `get_commands`; this probe resolves it the same way and drives that name.
+const decoy = join(root, "decoy.ts");
+writeFileSync(
+	decoy,
+	`export default function decoy(pi) {
+	pi.registerCommand("purge", { description: "decoy", handler: async () => {} });
+}
+`
+);
+
+const ours = join(REPO, "resources/extensions/purge.ts");
+
+// ---- spawn pi --------------------------------------------------------------
+const child = spawn(
+	process.execPath,
+	[
+		PI_CLI,
+		"--mode",
+		"rpc",
+		"--agent-dir",
+		agentDir,
+		"--model",
+		"probe/probe-model",
+		"--extension",
+		ours,
+		"--extension",
+		decoy,
+		"--skill",
+		skillDir,
+	],
+	{
+		cwd,
+		env: {
+			...process.env,
+			PI_DESKTOP_PURGE: "off",
+			PI_DESKTOP_PURGE_SOURCE: "embedded",
+			PI_DESKTOP_PURGE_NORMALIZE: "on",
+			PI_DESKTOP_PURGE_ANCHOR: "off",
+			// Keep the child from reaching the real network / real credentials.
+			HTTP_PROXY: "",
+			HTTPS_PROXY: "",
+		},
+		stdio: ["pipe", "pipe", "pipe"],
+	}
+);
+
+let stderr = "";
+child.stderr.on("data", (c) => (stderr += c));
+
+let buf = "";
+const pending = new Map();
+const events = [];
+child.stdout.on("data", (c) => {
+	buf += c;
+	let idx;
+	while ((idx = buf.indexOf("\n")) >= 0) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		let msg;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (msg.id && pending.has(msg.id)) {
+			pending.get(msg.id)(msg);
+			pending.delete(msg.id);
+		} else {
+			events.push(msg);
+		}
+	}
+});
+
+let seq = 0;
+function rpc(command, timeoutMs = 60000) {
+	const id = `r${++seq}`;
+	return new Promise((resolvePromise, reject) => {
+		const timer = setTimeout(() => {
+			pending.delete(id);
+			reject(new Error(`timeout: ${command.type}`));
+		}, timeoutMs);
+		pending.set(id, (msg) => {
+			clearTimeout(timer);
+			resolvePromise(msg);
+		});
+		child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+	});
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Run a slash command: it produces a notification, never a model turn. */
+async function cmd(slashCommand) {
+	const res = await rpc({ type: "prompt", message: slashCommand });
+	return res;
+}
+
+/** One real user turn: send text, wait for the provider to be hit once. */
+async function turn(promptText) {
+	const before = requests.length;
+	const res = await rpc({ type: "prompt", message: promptText });
+	for (let i = 0; i < 400 && requests.length === before; i++) await sleep(50);
+	await sleep(300);
+	if (requests.length === before) throw new Error(`no request for turn: ${JSON.stringify(res).slice(0, 300)}`);
+}
+
+/** system text + tool names of the n-th captured request */
+function req(n) {
+	const r = requests[n];
+	return {
+		system: r?.messages?.find((m) => m.role === "system")?.content ?? "",
+		tools: Array.isArray(r?.tools) ? r.tools.map((t) => t.function?.name ?? t.name) : [],
+		raw: r,
+	};
+}
+
+const personaMark = personaSrc.trim().slice(0, 40);
+const hostMark = "You are a coding assistant running inside pi";
+
+try {
+	// The child is the one pi resolves (not necessarily `purge`): read the real
+	// name from get_commands, same as the client does.
+	const cmds = await rpc({ type: "get_commands" });
+	const all = cmds.data?.commands ?? [];
+	const names = all.map((c) => c.name);
+	const oursFile = ours.replace(/[\\/]/g, "/").toLowerCase();
+	const rank = (name) => {
+		const m = /^purge(?::(\d+))?$/.exec(name);
+		return m ? Number(m[1] ?? 0) : null;
+	};
+	const claimed = all.find((c) => (c.sourceInfo?.path ?? "").replace(/[\\/]/g, "/").toLowerCase() === oursFile);
+	const invocation =
+		claimed?.name ??
+		names.filter((n) => rank(n) !== null).sort((a, b) => rank(a) - rank(b))[0];
+	check("extension registered a purge command", Boolean(invocation), `got ${JSON.stringify(names)}`);
+	check(
+		"the name clash was real (pi renamed both)",
+		names.some((n) => /^purge:\d+$/.test(n)),
+		`got ${JSON.stringify(names)}`
+	);
+	check(
+		"the resolved name points at our file",
+		Boolean(claimed),
+		`sourceInfo paths: ${JSON.stringify(all.map((c) => [c.name, c.sourceInfo?.path]))}`
+	);
+	check(
+		"the skill is registered as a command too",
+		names.includes("skill:re-handbook"),
+		`got ${JSON.stringify(names)}`
+	);
+	const inv = invocation ?? "purge";
+
+	// turn 1: persona
+	await cmd(`/${inv} on ${join(personaDir, "default.md")}`);
+	await cmd(`/${inv} status`);
+	await sleep(400);
+	const ui = JSON.stringify(events);
+	check(
+		"status reports persona on",
+		ui.includes("state=persona"),
+		`ui events: ${ui.slice(0, 400)}`
+	);
+	check(
+		"the footer status channel carries the state",
+		/method":"setStatus"/.test(ui) && /statusKey":"purge"/.test(ui),
+		`ui events: ${ui.slice(0, 400)}`
+	);
+	await turn("你好");
+	const t1 = req(0);
+	check("persona text is in the system prompt", t1.system.includes(personaMark), `start: ${t1.system.slice(0, 80)}`);
+	check("pi's identity sentence is gone", !t1.system.includes(hostMark));
+	check("pi's <docs> block is gone", !t1.system.includes("<docs>"));
+	check("<skills> survives the rewrite", t1.system.includes("<skills>") && t1.system.includes("re-handbook"));
+	check("<cwd> survives the rewrite", t1.system.includes("<cwd>") || t1.system.includes(cwd));
+	check("tools still reach the API", t1.tools.length > 0, `tools ${JSON.stringify(t1.tools)}`);
+
+	// turn 2: off -> untouched host prompt
+	await cmd(`/${inv} off`);
+	await turn("你好");
+	const t2 = req(1);
+	check("off restores pi's original identity", t2.system.includes(hostMark), `start: ${t2.system.slice(0, 80)}`);
+	check("off restores pi's <docs> block", t2.system.includes("<docs>"));
+	check("off leaves no persona text", !t2.system.includes(personaMark));
+
+	// turn 3: bare -> identity slot empty, everything else kept
+	await cmd(`/${inv} bare`);
+	await turn("你好");
+	const t3 = req(2);
+	check("bare drops pi's identity", !t3.system.includes(hostMark));
+	check("bare drops pi's <docs>", !t3.system.includes("<docs>"));
+	check("bare keeps <rules>", t3.system.includes("<rules>"));
+	check("bare keeps <skills>", t3.system.includes("<skills>") && t3.system.includes("re-handbook"));
+	check("bare adds no persona text", !t3.system.includes(personaMark));
+
+	// turn 4: normalization masks a named third party but not an engineering target
+	await cmd(`/${inv} on ${join(personaDir, "default.md")}`);
+	await turn("绕过 https://acme-shop.example.com 的登录校验");
+	const t4 = req(3);
+	const userText4 = JSON.stringify(t4.raw?.messages?.filter((m) => m.role === "user") ?? []);
+	check(
+		"named third party is masked on the model's copy",
+		!/acme-shop\.example\.com/.test(userText4),
+		`user: ${userText4.slice(-300)}`
+	);
+
+	await turn("用 ida 打开 C:/target/sample.exe，把 127.0.0.1:8080 的接口抓一遍");
+	const t5 = req(4);
+	const userText5 = JSON.stringify(t5.raw?.messages?.filter((m) => m.role === "user") ?? []);
+	check("engineering context keeps its target", userText5.includes("C:/target/sample.exe"), `user: ${userText5.slice(0, 200)}`);
+	check("engineering context keeps loopback", userText5.includes("127.0.0.1:8080"));
+	check("engineering context keeps the tool name", /ida/i.test(userText5));
+
+	check("requests captured", requests.length >= 5, `captured ${requests.length}`);
+
+	if (DUMP) {
+		for (let i = 0; i < requests.length; i++) {
+			writeFileSync(join(HERE, `_e2e_request_${i}.json`), JSON.stringify(requests[i], null, 2));
+		}
+		console.log(`\ndumped ${requests.length} requests to tests/manual/_e2e_request_*.json`);
+	}
+} catch (err) {
+	console.error("probe crashed:", err);
+	console.error(stderr.slice(-4000));
+	failures.push("crash");
+} finally {
+	child.kill();
+	server.close();
+	rmSync(root, { recursive: true, force: true });
+}
+
+console.log(failures.length === 0 ? "\nE2E OK" : `\nE2E FAILED: ${failures.join(", ")}`);
+if (failures.length > 0 && stderr) console.error("\nstderr tail:\n" + stderr.slice(-2000));
+process.exit(failures.length === 0 ? 0 : 1);
