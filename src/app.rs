@@ -634,10 +634,19 @@ impl RiftAgentApp {
     /// Re-read `<agentDir>/mcp.json` + `<cwd>/.pi/mcp.json` and keep the selection valid.
     fn reload_mcp_servers(&mut self, cwd: &Path) {
         self.mcp_entries = pi_config::load_mcp_servers_scoped(cwd);
+        // `mcp_selected` holds a composite `file::name` key (a server name is not
+        // unique across the global and project files), so comparing it against a
+        // bare name said "gone" on every reload and reset the pane to the first
+        // server — right after flipping a switch in the detail view.
         let still_there = self
             .mcp_selected
             .as_deref()
-            .map(|name| self.mcp_entries.iter().any(|entry| entry.name == name))
+            .map(|key| {
+                self.mcp_entries.iter().any(|entry| {
+                    McpServerItem::selection_key(&entry.source_path.to_string_lossy(), &entry.name)
+                        == key
+                })
+            })
             .unwrap_or(false);
         if !still_there {
             self.mcp_selected = self.mcp_entries.first().map(|entry| {
