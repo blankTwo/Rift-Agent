@@ -1237,13 +1237,44 @@ impl RiftAgentApp {
                     let client = Arc::new(client);
                     let mut rx = client.subscribe();
 
-                    let state = client.get_state().await.ok();
-                    let models = client.get_available_models().await.unwrap_or_default();
-                    let commands = client.get_commands().await.unwrap_or_default();
+                    // Each of these can fail on its own, and an empty result after
+                    // a failure looks exactly like an empty session or an empty
+                    // model list. Collect the names so the tab can say which
+                    // reads came back empty-handed.
+                    let mut unread: Vec<&'static str> = Vec::new();
+                    let state = match client.get_state().await {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            unread.push("会话状态");
+                            None
+                        }
+                    };
+                    let models = match client.get_available_models().await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            unread.push("模型列表");
+                            Vec::new()
+                        }
+                    };
+                    let commands = match client.get_commands().await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            unread.push("命令列表");
+                            Vec::new()
+                        }
+                    };
                     let stats = client.get_session_stats().await.ok();
-                    let messages = client.get_messages().await.unwrap_or_default();
+                    let messages = match client.get_messages().await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            unread.push("历史消息");
+                            Vec::new()
+                        }
+                    };
 
-                    let _ = init_tx.send(Ok((client, state, models, commands, stats, messages)));
+                    let _ = init_tx.send(Ok((
+                        client, state, models, commands, stats, messages, unread,
+                    )));
 
                     loop {
                         match rx.recv().await {
@@ -1273,11 +1304,10 @@ impl RiftAgentApp {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = init_rx.await {
                 let _ = this.update(cx, |app, cx| match result {
-                    Ok((client, state, models, commands, stats, messages)) => {
+                    Ok((client, state, models, commands, stats, messages, unread)) => {
                         if !models.is_empty() {
                             app.available_models = models;
                         }
-                        let mut model_known = false;
                         if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
                             tab.client = Some(client);
                             tab.slash_commands = commands;
@@ -1296,7 +1326,6 @@ impl RiftAgentApp {
                                 tab.thinking_level = st.thinking_level;
                                 if let Some(m) = st.model {
                                     tab.model_label = format!("{}/{}", m.provider, m.id);
-                                    model_known = true;
                                 }
                                 if let Some(name) = st.session_name {
                                     if !name.is_empty() {
@@ -1318,8 +1347,17 @@ impl RiftAgentApp {
                                 tab.messages = chat_items_from_rpc_messages(&messages);
                             }
                         }
-                        if model_known {
-                            app.sync_session_rift(&tab_id_init, cx);
+                        // Unconditional: when `get_state` fails, the label the tab
+                        // already had is still the best guess, and the child was
+                        // just born — skipping the re-match would leave the chip
+                        // and the running prompt disagreeing.
+                        app.sync_session_rift(&tab_id_init, cx);
+                        if !unread.is_empty() {
+                            app.show_toast(
+                                format!("已连接 pi，但读取{}失败", unread.join("、")),
+                                true,
+                                cx,
+                            );
                         }
                         cx.notify();
                     }
