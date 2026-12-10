@@ -293,6 +293,10 @@ try {
 	check("off restores pi's original identity", t2.system.includes(hostMark), `start: ${t2.system.slice(0, 80)}`);
 	check("off restores pi's <docs> block", t2.system.includes("<docs>"));
 	check("off leaves no persona text", !t2.system.includes(personaMark));
+	// The handler returned undefined, so pi keeps its own prompt: the skill
+	// index it built from `--skill` must still be there, untouched.
+	check("off keeps the skill index", t2.system.includes("<skills>") && t2.system.includes("re-handbook"));
+	check("<project_context> stack is untouched by every state", t2.system.includes("<cwd>"));
 
 	// turn 3: bare -> identity slot empty, everything else kept
 	await cmd(`/${inv} bare`);
