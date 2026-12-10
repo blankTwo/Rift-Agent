@@ -74,6 +74,11 @@ type PendingMap = Arc<StdMutex<HashMap<String, oneshot::Sender<RpcResponse>>>>;
 pub struct RpcClient {
     process: Arc<Mutex<Option<PiProcess>>>,
     write_tx: mpsc::Sender<String>,
+    /// Signals the writer task to close the child's stdin. `pi` leaves RPC mode
+    /// on EOF, so this is what makes the graceful-shutdown grace period real:
+    /// without it `wait()` could never return in time and every close was a hard
+    /// tree kill with the session file possibly mid-write.
+    close_tx: StdMutex<Option<oneshot::Sender<()>>>,
     pending: PendingMap,
     events_tx: broadcast::Sender<RpcNotification>,
     config: RpcClientConfig,
@@ -89,12 +94,22 @@ impl RpcClient {
 
     fn from_stdio(process: PiProcess, stdio: PiStdio, config: RpcClientConfig) -> Self {
         let (write_tx, mut write_rx) = mpsc::channel::<String>(config.write_channel_capacity);
+        let (close_tx, mut close_rx) = oneshot::channel::<()>();
         let (events_tx, _) = broadcast::channel::<RpcNotification>(config.event_channel_capacity);
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
         let mut stdin = stdio.stdin;
         let writer_handle = tokio::spawn(async move {
-            while let Some(line) = write_rx.recv().await {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    // Sender dropped or asked to close: fall through to EOF.
+                    _ = &mut close_rx => break,
+                    line = write_rx.recv() => match line {
+                        Some(line) => line,
+                        None => break,
+                    },
+                };
                 if let Err(e) = stdin.write_all(line.as_bytes()).await {
                     warn!(error = %e, "failed to write to pi stdin");
                     break;
@@ -197,6 +212,7 @@ impl RpcClient {
         Self {
             process: Arc::new(Mutex::new(Some(process))),
             write_tx,
+            close_tx: StdMutex::new(Some(close_tx)),
             pending,
             events_tx,
             config,
@@ -313,6 +329,16 @@ impl RpcClient {
 
     /// Gracefully shut down the `pi` process and clean up the process tree.
     pub async fn shutdown(&self) {
+        // Close stdin first: `pi` exits RPC mode on EOF, which is the only way
+        // the grace period below can actually be used.
+        let close = self
+            .close_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = close {
+            let _ = tx.send(());
+        }
         if let Some(mut proc) = self.process.lock().await.take() {
             proc.shutdown(Duration::from_secs(2)).await;
         }

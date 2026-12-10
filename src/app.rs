@@ -90,6 +90,15 @@ struct TabSession {
     stream_tool_slots: HashMap<usize, String>,
     /// Consecutive automatic reconnect attempts for this tab's RPC child.
     reconnect_attempt: u32,
+    /// Bumped on every `connect_tab_rpc`. Spawned work (init handshake,
+    /// notification pump) carries the epoch it started with, so a superseded
+    /// child can neither install its client into the tab nor deliver a
+    /// `Disconnected` that tears down the current one.
+    connect_epoch: u64,
+    /// A handshake is in flight (up to five sequential requests). Auto-reconnect
+    /// must not fire during it, or a slow `get_messages` turns into a second
+    /// child on the same session file.
+    connecting: bool,
     /// Last reported rewrite state (`setStatus("rift")` / `/rift status`).
     rift_state: RiftState,
     /// Persona spec already sent to `/rift on <spec>` for this session,
@@ -146,6 +155,8 @@ impl TabSession {
             thinking_started_at: None,
             stream_tool_slots: HashMap::new(),
             reconnect_attempt: 0,
+            connect_epoch: 0,
+            connecting: false,
             rift_state: RiftState::Off,
             rift_persona: None,
             rift_requested: None,
@@ -867,22 +878,32 @@ impl RiftAgentApp {
 
     /// Manual recovery: tear down the current child (if any) and spawn a new one.
     fn reconnect_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
-        let rt = self.tokio_rt.clone();
-        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+        let old_client = if let Some(tab) = self.tab_by_id_mut(&tab_id) {
             tab.reconnect_attempt = 0;
             end_stream(tab);
-            if let Some(client) = tab.client.take() {
-                rt.spawn(async move {
-                    let _ = client.shutdown().await;
-                });
-            }
             tab.messages.push(ChatItem::SystemNotice {
                 id: Uuid::new_v4().to_string(),
                 text: "正在重启 pi --mode rpc…".to_string(),
                 is_error: false,
             });
+            tab.client.take()
+        } else {
+            None
+        };
+
+        match old_client {
+            // The replacement must not start while the old child may still be
+            // writing this session's JSONL: both would append to the same
+            // `--session` file. Spawn only after the old one is gone.
+            Some(client) => {
+                cx.spawn(async move |this, cx| {
+                    client.shutdown().await;
+                    let _ = this.update(cx, |app, cx| app.connect_tab_rpc(tab_id, cx));
+                })
+                .detach();
+            }
+            None => self.connect_tab_rpc(tab_id, cx),
         }
-        self.connect_tab_rpc(tab_id, cx);
     }
 
     /// Auto-reconnect with capped exponential backoff after an unexpected drop.
@@ -930,7 +951,7 @@ impl RiftAgentApp {
                 let still_offline = app
                     .tabs
                     .iter()
-                    .any(|t| t.id == tab_id && t.client.is_none());
+                    .any(|t| t.id == tab_id && t.client.is_none() && !t.connecting);
                 if still_offline {
                     app.connect_tab_rpc(tab_id.clone(), cx);
                 }
@@ -1227,11 +1248,14 @@ impl RiftAgentApp {
     }
 
     fn connect_tab_rpc(&mut self, tab_id: String, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
         let cwd = tab.cwd.clone();
         let session_path = tab.session_path.clone();
+        tab.connect_epoch = tab.connect_epoch.wrapping_add(1);
+        tab.connecting = true;
+        let epoch = tab.connect_epoch;
 
         let rt = self.tokio_rt.clone();
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
@@ -1368,6 +1392,18 @@ impl RiftAgentApp {
             if let Ok(result) = init_rx.await {
                 let _ = this.update(cx, |app, cx| match result {
                     Ok((client, state, models, commands, stats, messages, unread)) => {
+                        // A newer connect superseded this one; dropping `client`
+                        // here kills its child instead of leaving two on the tab.
+                        let current = app
+                            .tab_by_id_mut(&tab_id_init)
+                            .map(|tab| tab.connect_epoch == epoch)
+                            .unwrap_or(false);
+                        if !current {
+                            return;
+                        }
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
+                            tab.connecting = false;
+                        }
                         if !models.is_empty() {
                             app.available_models = models;
                         }
@@ -1428,6 +1464,10 @@ impl RiftAgentApp {
                         error!(error = %err, "failed to spawn pi --mode rpc");
                         app.status_toast = Some((format!("RPC error: {}", err), true));
                         if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
+                            if tab.connect_epoch != epoch {
+                                return;
+                            }
+                            tab.connecting = false;
                             tab.messages.push(ChatItem::SystemNotice {
                                 id: Uuid::new_v4().to_string(),
                                 text: format!("Could not start pi --mode rpc: {}", err),
@@ -1444,7 +1484,7 @@ impl RiftAgentApp {
         cx.spawn(async move |this, cx| {
             while let Some(notif) = std::future::poll_fn(|cx| notif_rx.poll_recv(cx)).await {
                 let updated = this.update(cx, |app, cx| {
-                    app.handle_rpc_notification(&tab_id, notif, cx);
+                    app.handle_rpc_notification(&tab_id, epoch, notif, cx);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -1458,12 +1498,19 @@ impl RiftAgentApp {
     fn handle_rpc_notification(
         &mut self,
         tab_id: &str,
+        epoch: u64,
         notif: RpcNotification,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
+        // Notifications from a superseded child must not touch the live tab: a
+        // stale `Disconnected` used to clear the *current* client and schedule
+        // yet another spawn.
+        if tab.connect_epoch != epoch {
+            return;
+        }
 
         let mut seed: Option<ExtensionSeed> = None;
         match notif {
