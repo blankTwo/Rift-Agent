@@ -568,7 +568,7 @@ impl PiDesktopApp {
     fn reload_plugins(&mut self, cwd: &Path) {
         let previous = self.plugin_selected.clone();
         self.plugin_entries =
-            build_plugin_items(cwd, &self.purge, self.re_handbook);
+            build_plugin_items(cwd, self.re_handbook);
         let still_there = previous
             .as_deref()
             .map(|id| self.plugin_entries.iter().any(|item| item.id == id))
@@ -3597,9 +3597,6 @@ impl PiDesktopApp {
                 })
                 .detach();
             }
-            SettingsModalAction::ViewPurgeStatus => {
-                self.query_purge_status(cx);
-            }
             SettingsModalAction::SetPurgeEnabled(enabled) => {
                 self.set_purge_enabled(enabled, cx);
             }
@@ -3749,10 +3746,10 @@ impl PiDesktopApp {
                     return;
                 };
                 if item.scope == McpScope::Bundled {
+                    // The persona switch is not a plugin: it has its own page and
+                    // no row here any more.
                     if item.id == "bundled:re-handbook" {
                         self.set_re_handbook_enabled(enabled, cx);
-                    } else {
-                        self.set_purge_enabled(enabled, cx);
                     }
                     return;
                 }
@@ -3792,9 +3789,8 @@ impl PiDesktopApp {
                         .map(|item| item.id.clone())
                         .collect();
                     for id in &ids {
-                        match id.as_str() {
-                            "bundled:re-handbook" => self.set_re_handbook_enabled(enabled, cx),
-                            _ => self.set_purge_enabled(enabled, cx),
+                        if id == "bundled:re-handbook" {
+                            self.set_re_handbook_enabled(enabled, cx);
                         }
                     }
                     if ids.is_empty() {
@@ -4571,10 +4567,7 @@ impl Render for PiDesktopApp {
                         plugin_busy: self.plugin_busy,
                         plugin_add_open: self.plugin_add_open,
                         plugin_install_input: &self.plugin_install_input,
-                        purge_status: self
-                            .active_tab()
-                            .purge_status_text
-                            .as_deref(),
+                        purge_status: self.active_tab().purge_status_text.as_deref(),
                         purge_status_busy: self.active_tab().purge_status_busy,
                         purge_enabled: self.purge.enabled,
                         purge_scope_all: self.purge.scope
@@ -4759,11 +4752,7 @@ async fn probe_mcp_servers(cwd: &Path) -> Result<HashMap<String, McpProbe>, Stri
 ///
 /// npm 包是一等公民（像 `pi list` 那样显示为 `npm:some-pkg`），而它内部的扩展/技能
 /// 收进详情的「已解析资源」，不再重复出现在左列表里。
-fn build_plugin_items(
-    cwd: &Path,
-    purge: &crate::bundled_ext::PurgeConfig,
-    re_handbook: bool,
-) -> Vec<PluginItem> {
+fn build_plugin_items(cwd: &Path, re_handbook: bool) -> Vec<PluginItem> {
     let agent_dir = pi_config::resolve_agent_dir();
     let resources = pi_config::discover_extensions_and_skills_in(&agent_dir, cwd);
     let global_packages = pi_config::load_installed_packages_at(&pi_config::settings_file_in(&agent_dir));
@@ -4858,52 +4847,6 @@ fn build_plugin_items(
             }
         }
     }
-
-    // 内置项始终列出：来源是客户端自己，开关写的是 desktop-ui.json，
-    // 而不是 settings.json 的 packages，所以没有「移除」。
-    if purge.enabled {
-        if let Err(err) = crate::bundled_ext::ensure_purge(&agent_dir) {
-            warn!(error = %err, "failed to materialize bundled purge");
-        }
-    }
-    let path = crate::bundled_ext::bundled_purge_path(&agent_dir);
-    let scope_hint = match purge.scope {
-        crate::bundled_ext::PurgeScope::All => "范围：全部模型".to_string(),
-        crate::bundled_ext::PurgeScope::Custom => {
-            let on_families: Vec<&str> = purge
-                .bindings
-                .iter()
-                .filter(|row| row.enabled)
-                .map(|row| row.family.label())
-                .collect();
-            if on_families.is_empty() {
-                "范围：只对某些模型（一个都没开 → 所有会话保持 pi 原样）".to_string()
-            } else {
-                format!("范围：{}", on_families.join(" / "))
-            }
-        }
-    };
-    items.push(PluginItem {
-        id: "bundled:purge".to_string(),
-        name: "purge".to_string(),
-        scope: McpScope::Bundled,
-        enabled: purge.enabled,
-        // Deliberately no switch here. Loading the extension and letting it
-        // rewrite the prompt are two different decisions, and two switches that
-        // can disagree read as a bug: 插件关 + 人设开 is a state nobody wants.
-        // It always loads; 「设置 → 人设」 owns whether it does anything.
-        can_toggle: false,
-        kind_label: "扩展",
-        description: format!(
-            "随客户端常驻的人设切换（按模型选人设）。{}。它只负责改写系统提示词，改不改由「设置 → 人设」的总开关决定；会话里也能临时用 /purge bare|off。",
-            scope_hint
-        ),
-        version: Some(crate::bundled_ext::PURGE_VERSION.to_string()),
-        package: None,
-        install_path: path.to_string_lossy().into_owned(),
-        uninstall_spec: None,
-        resolved: vec![("扩展".to_string(), "purge.ts".to_string())],
-    });
 
     // The skill pack is a separate decision from the persona switch: keep it
     // listed even when off, so the row is how you turn it back on.

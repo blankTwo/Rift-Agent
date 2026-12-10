@@ -393,8 +393,6 @@ pub enum SettingsModalAction {
     RescanPlugins,
     /// 重连 RPC，让新装的扩展真正加载。
     ReloadPluginSession,
-    /// 向当前会话发送 `/purge status`，把回报显示在详情里。
-    ViewPurgeStatus,
     /// 跑 `pi install <spec>`。
     InstallPlugin,
     TogglePluginAddForm,
@@ -447,8 +445,9 @@ pub struct SettingsModalProps<'a> {
     pub plugin_busy: bool,
     pub plugin_add_open: bool,
     pub plugin_install_input: &'a Entity<InputState>,
-    /// Last `/purge status` report, shown on the built-in extension detail.
+    /// Last `/purge status` report, shown on the 人设 page.
     pub purge_status: Option<&'a str>,
+    /// 人设那一页的 `/purge status` 查询是否在跑（状态按钮的“查询中…”）。
     pub purge_status_busy: bool,
     pub workspace_label: &'a str,
     // Tab: 人设（purge）
@@ -1896,7 +1895,6 @@ fn render_plugins_tab<V: 'static>(
             )
         })
         .when_some(selected, |panel, item| {
-            let busy = props.plugin_busy;
             let on_rescan = on_action.clone();
             let on_reload = on_action.clone();
             let on_remove_id = item.id.clone();
@@ -1934,42 +1932,15 @@ fn render_plugins_tab<V: 'static>(
                         )
                     })
                     .when(item.scope == McpScope::Bundled, |line| {
-                        let hint = if item.can_toggle {
-                            "随客户端内置；开关就是上面那个，新会话生效"
-                        } else {
-                            "随客户端常驻，没有单独开关：改不改提示词由「设置 → 人设」的总开关决定"
-                        };
                         line.child(
                             div()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child(hint),
+                                .child("随客户端内置；开关就是上面那个，新会话生效"),
                         )
                     })
                     .into_any_element(),
             ));
-            if item.scope == McpScope::Bundled {
-                let report = props
-                    .purge_status
-                    .unwrap_or("尚未查询。点上方「查看状态」，或到「设置 → 人设」看会话状态。");
-                detail_rows.push(detail_row(
-                    "会话状态",
-                    palette,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .font_family("monospace")
-                        .text_xs()
-                        .children(report.lines().map(|line| {
-                            div()
-                                .text_color(palette.text_secondary)
-                                .child(line.to_string())
-                                .into_any_element()
-                        }))
-                        .into_any_element(),
-                ));
-            }
             detail_rows.push(detail_row(
                 "版本",
                 palette,
@@ -2062,30 +2033,10 @@ fn render_plugins_tab<V: 'static>(
                                 .child(item.name.clone()),
                         )
                         .child(div().flex_1())
-                        .when(item.scope == McpScope::Bundled, |header| {
-                            let on_status = on_action.clone();
-                            let busy = props.purge_status_busy;
-                            header.child(
-                                glass_button("plugin-purge-status-btn", palette, cx)
-                                    .small()
-                                    .label(if busy { "查询中…" } else { "查看状态" })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if busy {
-                                            return;
-                                        }
-                                        on_status(
-                                            this,
-                                            SettingsModalAction::ViewPurgeStatus,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
                         .child(
                             glass_button("plugin-rescan-btn", palette, cx)
                                 .small()
-                                .label(if busy { "处理中…" } else { "重新扫描" })
+                                .label(if props.plugin_busy { "处理中…" } else { "重新扫描" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_rescan(this, SettingsModalAction::RescanPlugins, window, cx);
                                 })),
@@ -3461,7 +3412,23 @@ fn render_purge_tab<V: 'static>(
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(section_title("人设", palette))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(section_title("人设", palette))
+                                // 这一行以前挂在插件页那行上；那行没了，版本跟着功能走。
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "内置扩展 purge {}",
+                                            crate::bundled_ext::PURGE_VERSION
+                                        )),
+                                ),
+                        )
                         .child(
                             div()
                                 .text_xs()
