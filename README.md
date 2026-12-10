@@ -12,6 +12,7 @@ src/
 ├── app.rs                   # PiDesktopApp state, tab/RPC lifecycle, action & event routing
 ├── bundled_ext.rs           # Embeds resources/extensions/rift.ts, model-family rows, per-model persona resolution
 ├── bundled_prompts.rs       # Embeds resources/prompts/*.md (人设), materializes them under desktop-bundled/prompts
+├── bundled_tools.rs         # Scans PATH for the handbook's tools; feeds the 插件 page card and the system-prompt addendum
 ├── platform/
 │   ├── mod.rs               # Platform helpers without a portable GPUI API
 │   └── clipboard.rs         # System clipboard writer (clip / pbcopy / wl-copy / xclip / xsel)
@@ -168,6 +169,10 @@ The persona decides *how the model talks*; the handbook decides *what it knows h
 - **Independent switch**: Settings → 插件 → `re-handbook`. Off means the flag is not passed and new sessions do not see it; sessions already running keep it (`pi` reads `--skill` at spawn only). It is stored as `reHandbook` in `desktop-ui.json`, **on** by default. The 技能 page shows the same pack as a read-only card (state + where the switch is) rather than a second switch, and it is skipped in 「来自插件的技能」 because it is not a package.
 - **Loud failure**: if `<agentDir>` is not writable, the client says so in a toast (「内置逆向手册没能写入磁盘」) instead of spawning a session that silently lacks the skill.
 - **Missing tools are part of the job**: the handbook opens with an environment self-check and a table of install commands (`jadx`, `apktool`, `adb`, `frida`, `x64dbg`, IDA/Ghidra, `ilspycmd`), and the skill's rules forbid pretending a tool exists or inventing output. Expect the model to say "this needs X, install it like this" instead of silently degrading.
+- **The client probes the machine, not the model** (`src/bundled_tools.rs`): asking a model to run its own environment check costs a turn on every session and, worse, a model that cannot run it will write the output it expects to see. So the client scans `PATH` itself (pure directory scan — no process spawned, no console flash) for the 14 tools the handbook names, and
+  - shows the result as a 「本机工具」 card under `re-handbook` on the 插件 page: each tool's ✓/×, its purpose, and — for the missing ones — the install command with a 复制 button, plus two derived lines (`能做：…` / `还做不了：…（缺 X）`) computed from `CAPABILITIES`, so the units with several alternatives (IDA · Ghidra · r2) collapse correctly;
+  - passes the same fact into the session as `--append-system-prompt`, which `pi` renders as `<addendum>`. The handbook says to trust that line and **not** re-probe. `rift` keeps `<addendum>` in `persona` mode alongside `<skills>` / `<project_context>` / `<cwd>` — a persona decides how the model talks, not what the machine has, and dropping the line would push the model back to guessing.
+  - Wording is careful: the claim is "PATH 上没找到", never "没装" (a tool unpacked into `C:\tools\jadx` without a `PATH` entry is a working install), and if the scan finds nothing at all no addendum is sent — an empty list would read as "you have nothing", which the probe cannot know. 重新探测 re-scans after the user installs something; the cached snapshot is what a new session gets.
 - **Scope note**: the handbook targets software and apps the user owns or is authorised to analyse, and the malware track is defensive (detection, IOCs, containment). It refuses to help attack third-party services.
 
 ## Persisted UI Preferences

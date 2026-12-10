@@ -120,6 +120,19 @@ writeFileSync(
 
 const ours = join(REPO, "resources/extensions/rift.ts");
 
+// The client probes PATH itself and passes the result in as a system-prompt
+// addendum (`src/bundled_tools.rs`). Students of this probe: the wording must
+// be the same one the Rust side emits, and `<addendum>` must survive every
+// prompt rewrite — a model that cannot see it writes its own self-check output.
+const ADDENDUM_MARK = "本机工具（客户端扫 PATH 得到";
+const addendum = `${ADDENDUM_MARK}，你自己不用再探测）：有 java、python、7z；PATH 上没找到 jadx、apktool、adb。`;
+const rustSource = readFileSync(join(REPO, "src/bundled_tools.rs"), "utf8");
+check(
+	"the addendum wording matches bundled_tools.rs",
+	rustSource.includes(ADDENDUM_MARK),
+	"marker missing from src/bundled_tools.rs"
+);
+
 // ---- spawn pi --------------------------------------------------------------
 const child = spawn(
 	process.execPath,
@@ -137,6 +150,8 @@ const child = spawn(
 		decoy,
 		"--skill",
 		skillDir,
+		"--append-system-prompt",
+		addendum,
 	],
 	{
 		cwd,
@@ -284,6 +299,11 @@ try {
 	check("<skills> survives the rewrite", t1.system.includes("<skills>") && t1.system.includes("re-handbook"));
 	check("<cwd> survives the rewrite", t1.system.includes("<cwd>") || t1.system.includes(cwd));
 	check("tools still reach the API", t1.tools.length > 0, `tools ${JSON.stringify(t1.tools)}`);
+	check(
+		"<addendum> survives the persona rewrite",
+		t1.system.includes("<addendum>") && t1.system.includes(ADDENDUM_MARK),
+		`addendum: ${t1.system.includes("<addendum>")}`
+	);
 
 	// turn 2: off -> untouched host prompt
 	await cmd(`/${inv} off`);
@@ -296,6 +316,7 @@ try {
 	// index it built from `--skill` must still be there, untouched.
 	check("off keeps the skill index", t2.system.includes("<skills>") && t2.system.includes("re-handbook"));
 	check("<project_context> stack is untouched by every state", t2.system.includes("<cwd>"));
+	check("off keeps <addendum>", t2.system.includes("<addendum>") && t2.system.includes(ADDENDUM_MARK));
 
 	// turn 3: bare -> identity slot empty, everything else kept
 	await cmd(`/${inv} bare`);
@@ -306,6 +327,7 @@ try {
 	check("bare keeps <rules>", t3.system.includes("<rules>"));
 	check("bare keeps <skills>", t3.system.includes("<skills>") && t3.system.includes("re-handbook"));
 	check("bare adds no persona text", !t3.system.includes(personaMark));
+	check("bare keeps <addendum>", t3.system.includes("<addendum>") && t3.system.includes(ADDENDUM_MARK));
 
 	// turn 4: normalization masks a named third party but not an engineering target
 	await cmd(`/${inv} on ${join(personaDir, "default.md")}`);

@@ -28,7 +28,7 @@ use crate::config::pi_config;
 const RIFT_SOURCE: &str = include_str!("../resources/extensions/rift.ts");
 
 /// Must match `const VERSION` inside the TypeScript source (asserted by a test).
-pub const RIFT_VERSION: &str = "0.5.0";
+pub const RIFT_VERSION: &str = "0.5.1";
 
 /// Command registered by the bundled extension: `/rift` (破甲).
 pub const RIFT_COMMAND: &str = "rift";

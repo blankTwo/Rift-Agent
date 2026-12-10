@@ -255,7 +255,11 @@ Always run cargo test before claiming done.
 
 <cwd>
 D:/work
-</cwd>`;
+</cwd>
+
+<addendum>
+本机工具（客户端扫 PATH 得到，你自己不用再探测）：有 java、python、7z；PATH 上没找到 jadx、apktool、adb。
+</addendum>`;
 
 async function renderSystem(state) {
 	const handler = commands.get("rift");
@@ -282,6 +286,11 @@ check("persona: keeps project context", persona.includes('<project_instructions 
 // <skills> would hide every skill the user installed.
 check("persona: keeps the skill index", persona.includes("<available_skills>") && persona.includes("my-skill"));
 check("persona: keeps cwd block", persona.includes("<cwd>"));
+// <addendum> is the client's own instruction layer (--append-system-prompt):
+// here it carries the PATH probe. A persona decides how the model talks, not
+// what this machine has; dropping it sends the model back to inventing a
+// self-check it never ran.
+check("persona: keeps the client addendum", persona.includes("<addendum>") && persona.includes("本机工具"));
 check("persona: starts with the persona", persona.startsWith("# persona"));
 check("persona: clears the engine gate", notes.at(-1)?.text.includes("人设接管") ?? true);
 
@@ -293,6 +302,7 @@ check("bare: keeps tool list", bare.includes("<tools>"));
 check("bare: keeps rules", bare.includes("<rules>"));
 check("bare: keeps project context", bare.includes("project_context"));
 check("bare: keeps the skill index", bare.includes("<available_skills>") && bare.includes("my-skill"));
+check("bare: keeps the client addendum", bare.includes("<addendum>") && bare.includes("本机工具"));
 check("bare: no persona text", !bare.includes("# persona"));
 
 // 9. off: the host prompt is handed back untouched.

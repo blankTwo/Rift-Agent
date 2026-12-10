@@ -1077,10 +1077,10 @@ impl PiDesktopApp {
         // Resolve the bundled extension before moving into the async block:
         // the file is written on demand and the env tells it how to boot.
         let purge_cfg = self.purge.clone();
-        let mut purge_args = crate::bundled_ext::rift_extension_args(purge_cfg.enabled);
+        let mut extra_args = crate::bundled_ext::rift_extension_args(purge_cfg.enabled);
         // Both are written on demand; an unwritable agent dir would otherwise
         // fail silently and the session would just look "off".
-        if purge_cfg.enabled && purge_args.is_empty() {
+        if purge_cfg.enabled && extra_args.is_empty() {
             self.show_toast(
                 "内置破甲没能写入磁盘，本会话没有 /rift（检查 agent 目录是否可写）",
                 true,
@@ -1097,7 +1097,18 @@ impl PiDesktopApp {
                 cx,
             );
         }
-        purge_args.extend(skill_args);
+        extra_args.extend(skill_args);
+        // The handbook tells the model to check the environment before it
+        // starts. A model that cannot run that check writes the output it
+        // expects, so the client probes PATH itself and hands over the answer:
+        // the same line the 插件 page shows, as a system-prompt addendum. Only
+        // while the handbook is on — without it the line is noise.
+        if self.re_handbook {
+            if let Some(line) = crate::bundled_tools::addendum(&crate::bundled_tools::snapshot()) {
+                extra_args.push("--append-system-prompt".to_string());
+                extra_args.push(line);
+            }
+        }
         let purge_env = if purge_cfg.enabled {
             purge_cfg.child_env()
         } else {
@@ -1112,7 +1123,7 @@ impl PiDesktopApp {
                 // deliberately not the upstream's `/purge`; the name this
                 // session really got is still resolved from `get_commands`
                 // (see `rift_invocation`) rather than assumed.
-                extra_args: purge_args,
+                extra_args,
                 extra_env: purge_env,
                 runtime: None,
             };
@@ -2323,7 +2334,6 @@ impl PiDesktopApp {
         if self.purge.enabled == enabled {
             return;
         }
-        let tab_id = self.active_tab_id.clone();
         let cwd = self.active_tab().cwd.clone();
         // Every live tab keeps its own switch: closing the master switch only
         // on the active tab would leave the others rewriting prompts.
@@ -3874,6 +3884,29 @@ impl PiDesktopApp {
                     );
                 }
                 cx.notify();
+            }
+            SettingsModalAction::ReprobeTools => {
+                let found = crate::bundled_tools::refresh();
+                let (present, total) = crate::bundled_tools::present_count(&found);
+                self.show_toast(
+                    format!(
+                        "重新扫了 PATH：{present}/{total} 个工具在。缺的按插件页上的命令装，装完再点一次。"
+                    ),
+                    false,
+                    cx,
+                );
+            }
+            SettingsModalAction::CopyToolInstall(cmd) => {
+                let ok = clipboard::copy_text(cmd);
+                self.show_toast(
+                    if ok {
+                        format!("已复制：{cmd}")
+                    } else {
+                        "没法访问剪贴板，命令在下面那行，手动抄一下".to_string()
+                    },
+                    !ok,
+                    cx,
+                );
             }
             SettingsModalAction::RescanPlugins => {
                 let cwd = self.active_tab().cwd.clone();

@@ -417,6 +417,10 @@ pub enum SettingsModalAction {
     SetMcpEnabled { name: String, enabled: bool },
     SetMcpScopeEnabled { scope: McpScope, enabled: bool },
     RemoveMcpServer(String),
+    /// 重新扫一遍 PATH，刷新插件页那张「本机工具」卡。
+    ReprobeTools,
+    /// 把一条安装命令放进剪贴板。
+    CopyToolInstall(&'static str),
     /// 跑一次 `pi mcp list --json` 看看哪些服务真的连得上。
     ProbeMcpServers,
     ToggleMcpAddForm,
@@ -2113,6 +2117,15 @@ fn render_plugins_tab<V: 'static>(
                                 .flex_col()
                                 .children(detail_rows),
                         )
+                        .when(item.id == "bundled:re-handbook", |body| {
+                            // 手册要的工具现状，就挂在手册自己的卡片下面。
+                            body.child(tool_probe_card(
+                                props.re_handbook,
+                                palette,
+                                cx,
+                                on_action.clone(),
+                            ))
+                        })
                         .when(props.plugin_add_open, |body| {
                             body.child(plugin_add_form(
                                 props.plugin_install_input,
@@ -2204,6 +2217,184 @@ fn plugin_add_form<V: 'static>(
                     })),
             ),
         )
+}
+
+/// 插件页 `re-handbook` 详情下面那张「本机工具」。
+///
+/// 手册要求模型开工先自检环境，但模型跑不了命令时会编出一份「全部 ✓」的
+/// 自检输出。所以这件事交给客户端：直接扫 PATH，结果在这里给人看，同一行
+/// 也经 `--append-system-prompt` 进会话（`src/bundled_tools.rs`）。
+/// 措辞只说「PATH 上没找到」，因为装在 `C:/tools/jadx` 而没加进 PATH 的
+/// 情况很常见，说成「没装」就是错的。
+fn tool_probe_card<V: 'static>(
+    handbook_on: bool,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let found = crate::bundled_tools::snapshot();
+    let (present, total) = crate::bundled_tools::present_count(&found);
+
+    let mut ready: Vec<&'static str> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+    for capability in crate::bundled_tools::CAPABILITIES {
+        let missing = crate::bundled_tools::missing_for(capability, &found);
+        if missing.is_empty() {
+            ready.push(capability.label);
+        } else {
+            blocked.push(format!("{}（缺 {}）", capability.label, missing.join("、")));
+        }
+    }
+
+    let on_reprobe = on_action.clone();
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for item in &found {
+        let tool = item.tool;
+        let missing = !item.present();
+        let on_copy = on_action.clone();
+        rows.push(
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .py_1()
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(if missing {
+                            palette.text_muted
+                        } else {
+                            palette.success
+                        })
+                        .child(if missing { "×" } else { "✓" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if missing {
+                                    palette.text_secondary
+                                } else {
+                                    palette.text_primary
+                                })
+                                .child(format!("{} · {}", tool.label, tool.purpose)),
+                        )
+                        .when_some(item.path.clone(), |line, path| {
+                            line.child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(path.display().to_string()),
+                            )
+                        })
+                        .when(missing, |line| {
+                            line.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(tool.install.to_string()),
+                                    )
+                                    .child(
+                                        glass_button(format!("tool-copy-{}", tool.id), palette, cx)
+                                            .small()
+                                            .label("复制")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_copy(
+                                                    this,
+                                                    SettingsModalAction::CopyToolInstall(
+                                                        tool.install,
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .rounded(radius_lg())
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.border)
+        .px_4()
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child("本机工具"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "PATH 上找到 {present}/{total}；{}",
+                            if handbook_on {
+                                "这张表会随会话发给模型"
+                            } else {
+                                "手册关着，这张表暂时不随会话发出去"
+                            }
+                        )),
+                )
+                .child(div().flex_1())
+                .child(
+                    glass_button("tool-reprobe-btn", palette, cx)
+                        .small()
+                        .label("重新探测")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_reprobe(this, SettingsModalAction::ReprobeTools, window, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .child(if ready.is_empty() {
+                    "能做：暂时没有一组齐全的能力，缺什么见下面".to_string()
+                } else {
+                    format!("能做：{}", ready.join(" · "))
+                }),
+        )
+        .when(!blocked.is_empty(), |body| {
+            body.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(format!("还做不了：{}", blocked.join("；"))),
+            )
+        })
+        .child(div().mt_1().flex().flex_col().children(rows))
 }
 
 /// Skills 页：按需加载的领域能力包（受到系统提示词的技能清单控制）。
