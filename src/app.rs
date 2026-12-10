@@ -1679,6 +1679,9 @@ impl RiftAgentApp {
             RiftDrawerAction::Refresh => {
                 self.query_rift_status(cx);
             }
+            RiftDrawerAction::Diff => {
+                self.show_rift_diff(cx);
+            }
             RiftDrawerAction::On | RiftDrawerAction::Bare | RiftDrawerAction::Off => {
                 let want = matches!(action, RiftDrawerAction::On);
                 let tab_id = self.active_tab_id.clone();
@@ -2262,8 +2265,42 @@ impl RiftAgentApp {
             true,
             cx,
         );
+        self.arm_rift_probe_timeout(tab_id, cx);
+        cx.notify();
+    }
 
-        // Never leave the button spinning if the extension goes quiet.
+    /// Ask the live session to show what its rewrite actually did
+    /// (`/rift diff`): which host blocks were cut, what the persona occupies,
+    /// and which substitutions the redaction pass made on the last prompt.
+    /// Same channel as status — the reply starts with the machine line, so it
+    /// lands in the drawer as the new status text.
+    fn show_rift_diff(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id.clone();
+        let tab = self.active_tab();
+        if tab.client.is_none() {
+            self.show_toast("当前会话未连接，无法核对差异", true, cx);
+            return;
+        }
+        let Some(invocation) = rift_invocation(tab) else {
+            self.show_toast(
+                "当前会话没有 /rift：可能已在「设置 → 人设」停用，重连后再看",
+                true,
+                cx,
+            );
+            return;
+        };
+        self.rift_drawer_open = true;
+        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+            tab.rift_status_busy = true;
+            tab.rift_status_pending = true;
+        }
+        self.send_rift_command(&tab_id, format!("/{invocation} diff"), None, true, cx);
+        self.arm_rift_probe_timeout(tab_id, cx);
+        cx.notify();
+    }
+
+    /// Never leave a status/diff probe spinning if the extension goes quiet.
+    fn arm_rift_probe_timeout(&mut self, tab_id: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(8)).await;
             let _ = this.update(cx, |app, cx| {

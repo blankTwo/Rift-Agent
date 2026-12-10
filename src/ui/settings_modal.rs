@@ -2437,9 +2437,11 @@ fn render_skills_tab<V: 'static>(
                     "Skills 在系统提示词里只占一行描述，由模型按需读 SKILL.md；装到 ~/.pi/agent/skills 或项目 .pi/skills 即可。",
                 ),
         )
+        // 内置那份总会列在下面，所以这里不能说「尚未发现已安装的 Skills」——那只
+        // 在用户自己一个都没装时成立，一旦看到这行就会被下面那张卡打脸。
         .when(items.is_empty() && package_skills.is_empty(), |this| {
             this.child(empty_notice(
-                "尚未发现已安装的 Skills。",
+                "用户技能：还没有。上面那份是随客户端内置的；自己装的放在 ~/.pi/agent/skills 或项目的 .pi/skills 下，会出现在这里。",
                 palette,
             ))
         })

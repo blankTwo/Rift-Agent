@@ -10,6 +10,8 @@ use super::theme::{radius_md, radius_sm, PiPalette, TITLEBAR_HEIGHT};
 pub enum RiftDrawerAction {
     Close,
     Refresh,
+    /// 向当前会话发 `/rift diff`：宿主提示词改了什么、上一条题干被脱了什么。
+    Diff,
     /// 向当前会话发 `/rift on`。
     On,
     /// 向当前会话发 `/rift bare`：不套人设，只清宿主身份。
@@ -62,7 +64,14 @@ pub fn render_rift_drawer<V: 'static>(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .child(drawer_header(palette, busy, cx, on_close, on_refresh))
+                .child(drawer_header(
+                    palette,
+                    busy,
+                    cx,
+                    on_close,
+                    on_refresh,
+                    on_action.clone(),
+                ))
                 .child(drawer_body(props.status_text, busy, palette))
                 .child(drawer_footer(palette, cx, on_action)),
         )
@@ -74,6 +83,7 @@ fn drawer_header<V: 'static>(
     cx: &mut Context<V>,
     on_close: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
     on_refresh: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_diff: impl Fn(&mut V, RiftDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
     let on_close_click = on_close;
     div()
@@ -117,6 +127,27 @@ fn drawer_header<V: 'static>(
                 ),
         )
         .child(div().flex_1())
+        .child(
+            div()
+                .id("rift-drawer-diff")
+                .px_2()
+                .py_0p5()
+                .rounded(radius_sm())
+                .cursor_pointer()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if busy {
+                        return;
+                    }
+                    on_diff(this, RiftDrawerAction::Diff, window, cx);
+                }))
+                .child("差异"),
+        )
         .child(
             div()
                 .id("rift-drawer-refresh")

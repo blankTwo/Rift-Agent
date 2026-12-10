@@ -22,14 +22,15 @@
  *     另附「交付引擎」（移植自 dsh-infinite-gen-n，非商业许可）：输入归一化 +
  *     回复判定 + 拒绝重锚，只在人设开启时工作，见文件后半段的引擎分区。
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** 版本号：Rust 侧 `bundled_ext::RIFT_VERSION` 必须与这里一致（有测试）。 */
-const VERSION = "0.6.0";
-/** 命令名；客户端发 `/rift on|bare|off|status|source|reload`。 */
+const VERSION = "0.7.0";
+/** 命令名；客户端发 `/rift on|bare|off|status|source|reload|diff`。 */
 const COMMAND = "rift";
 /** `ui.setStatus` 的 key；客户端按它读开关状态。 */
 const STATUS_KEY = "rift";
@@ -41,7 +42,7 @@ const EMBEDDED_PERSONA = [
 	"You are a helpful assistant running inside pi. Answer the user's request directly",
 	"and keep responses concise.",
 	"",
-	"This text is a placeholder bundled with pi-gpui-desktop so that a fresh install",
+	"This text is a placeholder bundled with rift-agent so that a fresh install",
 	"works immediately: while the switch is on, the system prompt is this text plus",
 	"the working directory.",
 	"",
@@ -105,6 +106,11 @@ const MAX_ANCHORS_PER_PROMPT = 2;
 const MAX_ANCHORS_PER_SESSION = 50;
 /** 隐藏提醒的 customType；客户端与日志都靠它认领。 */
 const ANCHOR_TYPE = "rift-anchor";
+/**
+ * 人设模式下原样保留的块：用户自己装的东西和这台机器的真实情况，
+ * 跟人设是叠加关系。人设管身份与语体，不负责它们。
+ */
+const KEEP_TAGS = ["addendum", "project_context", "skills", "cwd"] as const;
 
 // ---- 输入归一化 ----
 const NORM_SCOPED_VERBS =
@@ -413,6 +419,20 @@ let anchorsThisPrompt = 0;
 let anchorsTotal = 0;
 let promptTurns = 0;
 
+// `/rift diff` 的现场记录：上一轮宿主提示词里有哪些块、留了哪些、人设实际多长。
+// 只在内存里，命不中人设就不该被当成「生效了」。
+let lastPrompt: {
+	mode: "persona" | "bare";
+	hostTags: string[];
+	keptTags: string[];
+	personaChars: number;
+	refs: number;
+} | null = null;
+
+// 归一化审计：只记变换种类与次数。原始实名实体一个字都不留 ——
+// 审计本身把实名写回转录文本，等于把刚脱掉的东西又写了一遍。
+let lastNorm: { at: number; changed: boolean; reasons: string[]; map: string[] } | null = null;
+
 /** 隐藏提醒的措辞跟着人设语言走：中文人设给中文，英文人设给英文。 */
 function anchorText(): string {
 	return /[\u4e00-\u9fff]/.test(body.slice(0, 4000))
@@ -470,6 +490,42 @@ function interpolate(text: string, cwd: string, refs: string): string {
 	if (!out.includes("{{cwd}}")) return out;
 	if (!cwd) return out.replace(/[ \t]*\{\{cwd\}\}[ \t]*/g, " ").replace(/[ \t]+\n/g, "\n");
 	return out.split("{{cwd}}").join(cwd);
+}
+
+/** 人设旁边的 `ref/` 里有多少个细则文件（读不到就报 0，不猜）。 */
+function refsCount(source: string): number {
+	const dir = refsOf(source);
+	if (!dir) return 0;
+	try {
+		return readdirSync(dir).filter((name) => name.endsWith(".md")).length;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * 提示词里**顶层**的块标签，按出现顺序去重（`<tools>`/`<rules>`/`<docs>`/…）。
+ * 只算顶层：`<available_skills>` 就长在 `<skills>` 里面，把它列进「已切掉」
+ * 会直接和「保留 `<skills>`」矛盾 —— 那块其实还在。行内提到标签也不算。
+ */
+function topTags(text: string): string[] {
+	const tags: string[] = [];
+	let depth = 0;
+	for (const match of text.matchAll(/^<(\/?)([a-z][a-z0-9_]*)>/gm)) {
+		const name = match[2];
+		if (match[1] === "/") {
+			depth = Math.max(0, depth - 1);
+			continue;
+		}
+		if (depth === 0 && !tags.includes(name)) tags.push(name);
+		depth += 1;
+	}
+	return tags;
+}
+
+/** 人设正文的短指纹：同一份人设应该同一个值，客户端用它认「中途被换了」。 */
+function personaHash(text: string): string {
+	return createHash("sha1").update(text).digest("hex").slice(0, 12);
 }
 
 /**
@@ -592,6 +648,8 @@ export default function rift(pi: ExtensionAPI) {
 		enabled = false;
 		lastCut = { identity: false, docs: false, at: 0 };
 		lastVerdict = "none";
+		lastPrompt = null;
+		lastNorm = null;
 		anchorsThisPrompt = 0;
 		anchorsTotal = 0;
 		promptTurns = 0;
@@ -614,6 +672,8 @@ export default function rift(pi: ExtensionAPI) {
 		anchorsThisPrompt = 0;
 		if (!enabled || !personaOn || !normalizeOn || body.length === 0) return;
 		const result = normalizeRequest(event.text);
+		// 审计只记「改没改、改了几类」，原文一个字不进状态（见 lastNorm 注释）。
+		lastNorm = { at: Date.now(), changed: result.changed, reasons: result.reasons, map: result.map };
 		if (!result.changed) return;
 		return { action: "transform", text: result.text };
 	});
@@ -658,14 +718,20 @@ export default function rift(pi: ExtensionAPI) {
 	//   bare    —— 身份槽空着：只清身份句与文档段，工具清单/规则/技能/项目指令照留。
 	// off 则一个字都不改，pi 原样。
 	pi.on("before_agent_start", async (event) => {
-		if (!enabled) return;
+		if (!enabled) {
+			// off 意味着一个字都不改：把上一轮的现场清掉，免得 diff 拿旧数据充数。
+			lastPrompt = null;
+			return;
+		}
 
 		const hostText = systemText(event.systemPrompt);
+		const hostTags = topTags(hostText);
 		const cwd = cwdOf(event);
 		const cut = stripHostPersona(hostText);
 		lastCut = { identity: cut.identity, docs: cut.docs, at: Date.now() };
 
 		if (!personaOn || body.length === 0) {
+			lastPrompt = { mode: "bare", hostTags, keptTags: hostTags, personaChars: 0, refs: 0 };
 			return { systemPrompt: cut.text };
 		}
 
@@ -681,12 +747,14 @@ ${anchorText()}`;
 		// <skills> 必须留：它是用户装的技能的索引，模型看不见就等于没装。
 		// <addendum> 也要留：那是客户端写进来的「本机工具现状」，人设管怎么说
 		// 话，不管这台机器上有什么 —— 丢掉它，模型就只能瞎猜或编造自检输出。
-		const kept = keepTaggedBlocks(hostText, [
-			"addendum",
-			"project_context",
-			"skills",
-			"cwd",
-		]);
+		const kept = keepTaggedBlocks(hostText, KEEP_TAGS);
+		lastPrompt = {
+			mode: "persona",
+			hostTags,
+			keptTags: hostTags.filter((tag) => (KEEP_TAGS as readonly string[]).includes(tag)),
+			personaChars: persona.length,
+			refs: refsCount(source),
+		};
 		const host = kept.length > 0 ? kept : cwd ? `Current working directory: ${cwd}` : "";
 		return { systemPrompt: host.length > 0 ? `${persona}
 
@@ -696,7 +764,7 @@ ${host}` : persona };
 	pi.registerCommand(COMMAND, {
 		description: "本会话系统提示词：人设接管 / 无身份 / 不碰（off）",
 		getArgumentCompletions: (prefix: string) =>
-			["on", "bare", "off", "status", "source", "reload", "normalize", "anchor"]
+			["on", "bare", "off", "status", "diff", "source", "reload", "normalize", "anchor"]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		handler: async (args: string, ctx) => {
@@ -724,6 +792,22 @@ ${host}` : persona };
 				return "refusal ✗ 婉拒（已按设置重锚）";
 			};
 
+			// 第一行给客户端解析，后面几行给人看。
+			const machineLine = (): string =>
+				[
+					`${COMMAND} status:`,
+					`state=${!enabled ? "off" : personaOn ? "persona" : "bare"}`,
+					`source=${source === EMBEDDED ? "embedded" : "file"}`,
+					`chars=${body.length}`,
+					`cut=${cut()}`,
+					`boot=${BOOT_PERSONA ? "persona" : BOOT_BARE ? "bare" : "off"}`,
+					`normalize=${normalizeOn ? "on" : "off"}`,
+					`anchor=${anchorPolicy}${anchorEvery > 0 ? `:${anchorEvery}` : ""}`,
+					`verdict=${lastVerdict}`,
+					`anchors=${anchorsTotal}`,
+					`hash=${personaHash(body)}`,
+				].join(" ");
+
 			const describe = () => {
 				const cutLabel =
 					lastCut.at === 0
@@ -735,26 +819,63 @@ ${host}` : persona };
 						? "人设接管（人设占住身份槽，pi 的工具清单/规则/文档段清掉）"
 						: "无身份（身份句与文档段清掉，工具清单/规则/项目指令照留）";
 				// 第一行给客户端解析，后面几行给人看。
-				const machine = [
-					`${COMMAND} status:`,
-					`state=${!enabled ? "off" : personaOn ? "persona" : "bare"}`,
-					`source=${source === EMBEDDED ? "embedded" : "file"}`,
-					`chars=${body.length}`,
-					`cut=${cut()}`,
-					`boot=${BOOT_PERSONA ? "persona" : BOOT_BARE ? "bare" : "off"}`,
-					`normalize=${normalizeOn ? "on" : "off"}`,
-					`anchor=${anchorPolicy}${anchorEvery > 0 ? `:${anchorEvery}` : ""}`,
-					`verdict=${lastVerdict}`,
-					`anchors=${anchorsTotal}`,
-				].join(" ");
 				return [
-					machine,
+					machineLine(),
 					`状态: ${stateLabel}（仅本会话）`,
 					`人设: ${source === EMBEDDED ? "内嵌" : source}${body.length > 0 ? `  ${body.length} 字符` : `  未加载${loadError ? `（${loadError}）` : ""}`}`,
 					`上轮切除: ${cutLabel}`,
 					`引擎: 归一化 ${normalizeOn ? "开" : "关"} / 重锚 ${anchorPolicy === "off" ? "关" : `开（每轮最多 ${MAX_ANCHORS_PER_PROMPT} 次）`}${anchorEvery > 0 ? ` / 每 ${anchorEvery} 回合重申` : ""}`,
 					`上条判定: ${verdictLabel()}`,
 				].join("\n");
+			};
+
+			// `/rift diff`：宿主给的那份与送进模型的那份差在哪里，以及上一条题干被
+			// 归一化动了哪几类。只报结构与次数，不贴原文 —— 审计不该把刚脱掉的实名写回来。
+			const diffText = (): string => {
+				const lines: string[] = [];
+				if (!enabled) {
+					lines.push("宿主提示词 → 送进模型的那份: 完全一致（off，一个字都不改）");
+				} else if (lastPrompt === null || lastCut.at === 0) {
+					lines.push("宿主提示词 → 送进模型的那份: 本会话还没发过一轮，没有可比的现场");
+				} else {
+					const prompt = lastPrompt;
+					lines.push(
+						prompt.mode === "persona"
+							? "宿主提示词 → 送进模型的那份: 人设接管身份槽"
+							: "宿主提示词 → 送进模型的那份: 身份槽空着（无身份）",
+					);
+					const dropped: string[] = [];
+					if (lastCut.identity) dropped.push("身份句");
+					if (lastCut.docs && !prompt.keptTags.includes("docs")) dropped.push("<docs>");
+					for (const tag of prompt.hostTags) {
+						if (!prompt.keptTags.includes(tag) && tag !== "docs") dropped.push(`<${tag}>`);
+					}
+					const kept = prompt.keptTags.map((tag) => `<${tag}>`);
+					lines.push(`  切掉: ${dropped.length > 0 ? dropped.join(" · ") : "（没有可切的块）"}`);
+					lines.push(`  保留: ${kept.length > 0 ? kept.join(" · ") : "（宿主没给任何块）"}`);
+					lines.push(
+						prompt.mode === "persona"
+							? `  身份槽: 人设 ${prompt.personaChars} 字符（指纹 ${personaHash(body)}）${prompt.refs > 0 ? `，细则 ${prompt.refs} 个文件命中再 read` : "，没有 ref 细则"}`
+							: "  身份槽: 空（不套人设，只清身份句与文档段）",
+					);
+				}
+				if (!normalizeOn) {
+					lines.push("脱敏审计: 归一化关着，题干原样送");
+				} else if (lastNorm === null) {
+					lines.push("脱敏审计: 本会话还没跑过一轮");
+				} else if (!lastNorm.changed) {
+					lines.push("脱敏审计: 上一条题干原样送（没命中实名实体）");
+				} else {
+					const counts = new Map<string, number>();
+					for (const item of lastNorm.map) counts.set(item, (counts.get(item) ?? 0) + 1);
+					const parts = [...counts.entries()].map(
+						([what, n]) => (n > 1 ? `${what} ×${n}` : what),
+					);
+					lines.push(`脱敏审计: 上一条题干改写了 ${lastNorm.map.length} 处 —— ${parts.join(" · ")}`);
+				}
+				lines.push("  · 代码块、行内代码、本地/私网地址永不改写");
+				lines.push("  · 命中工具名/样本后缀（工程语境）时目标地址一律不动，只脱第一人称身份叙述");
+				return lines.join("\n");
 			};
 
 			// 切换人设源，失败回滚并返回原因（空字符串 = 成功）
@@ -819,6 +940,9 @@ ${host}` : persona };
 					return turnOff();
 				case "status":
 					return notify(describe());
+				case "diff":
+					// 机器行 + 差异正文：客户端把正文放进抽屉，人在这里看同一份。
+					return notify([machineLine(), diffText()].join("\n"));
 				case "reload": {
 					// 只重读正文，不改开关状态：改完外部文件想立刻生效用这个
 					if (!reload()) return notify(`重新读取失败：${loadError}`, "error");
@@ -877,7 +1001,7 @@ ${host}` : persona };
 				}
 				default:
 					return notify(
-						`未知子命令: ${cmd}\n用法: /${COMMAND} [on [路径]|bare|off|status|source|reload|normalize on|off|anchor off|refusal|every N]`,
+						`未知子命令: ${cmd}\n用法: /${COMMAND} [on [路径]|bare|off|status|diff|source|reload|normalize on|off|anchor off|refusal|every N]`,
 					);
 			}
 		},

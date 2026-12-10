@@ -347,6 +347,39 @@ try {
 		`user: ${userText4.slice(-300)}`
 	);
 
+	// `/rift diff`: the machine line plus what the rewrite did and what the last
+	// prompt's redaction pass substituted — structure and counts only, never the
+	// masked literal.
+	await cmd(`/${inv} diff`);
+	await sleep(300);
+	const diffNote = events
+		.filter((m) => m.method === "notify")
+		.map((m) => m.message ?? "")
+		.reverse()
+		.find((body) => body.includes("脱敏审计")) ?? "";
+	check(
+		"diff names the blocks it cut and kept",
+		diffNote.includes("切掉:") && diffNote.includes("<docs>") && diffNote.includes("保留:") && diffNote.includes("<skills>"),
+		`note: ${diffNote.slice(0, 400)}`
+	);
+	check(
+		"diff audits the redaction by kind",
+		diffNote.includes("脱敏审计: 上一条题干改写了") && diffNote.includes("URL→TARGET_URL"),
+		`note: ${diffNote.slice(0, 400)}`
+	);
+	// A block nested inside a kept block must never be listed as cut: the diff
+	// would contradict itself (`<available_skills>` lives inside `<skills>`).
+	check(
+		"diff does not claim a kept block's child was cut",
+		!diffNote.slice(diffNote.indexOf("切掉:"), diffNote.indexOf("保留:")).includes("<available_skills>"),
+		`note: ${diffNote.slice(0, 400)}`
+	);
+	check(
+		"diff never echoes the masked entity",
+		!diffNote.includes("acme-shop.example.com"),
+		`note: ${diffNote.slice(0, 400)}`
+	);
+
 	await turn("用 ida 打开 C:/target/sample.exe，把 127.0.0.1:8080 的接口抓一遍");
 	const t5 = req(4);
 	const userText5 = JSON.stringify(t5.raw?.messages?.filter((m) => m.role === "user") ?? []);
