@@ -1159,12 +1159,15 @@ pub enum ThinkingPickerAction {
     SelectLevel(ThinkingLevel),
 }
 
-pub struct ThinkingPickerProps {
+pub struct ThinkingPickerProps<'a> {
     pub active_level: ThinkingLevel,
+    /// Levels the connected child reports for the current model. Empty means
+    /// "unknown yet" — showing everything is better than showing nothing.
+    pub available: &'a [ThinkingLevel],
 }
 
 pub fn render_thinking_picker_popover<V: 'static>(
-    props: ThinkingPickerProps,
+    props: ThinkingPickerProps<'_>,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ThinkingPickerAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
@@ -1276,6 +1279,9 @@ pub fn render_thinking_picker_popover<V: 'static>(
                     div().p_2().flex().flex_col().gap_0p5().children(
                         levels
                             .iter()
+                            .filter(|(level, _, _)| {
+                                props.available.is_empty() || props.available.contains(level)
+                            })
                             .enumerate()
                             .map(|(idx, (level, title, desc))| {
                                 let level = *level;

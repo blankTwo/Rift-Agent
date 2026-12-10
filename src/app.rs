@@ -68,6 +68,9 @@ struct TabSession {
     is_streaming: bool,
     model_label: String,
     thinking_level: ThinkingLevel,
+    /// What the child says this model accepts. Empty means "not asked yet", in
+    /// which case the picker shows every level pi knows about.
+    available_thinking_levels: Vec<ThinkingLevel>,
     context_usage_label: String,
     messages: Vec<ChatItem>,
     slash_commands: Vec<RpcSlashCommand>,
@@ -121,6 +124,7 @@ impl TabSession {
                 default_model.to_string()
             },
             thinking_level: default_thinking,
+            available_thinking_levels: Vec::new(),
             context_usage_label: "0% ctx".to_string(),
             messages: Vec::new(),
             slash_commands: Vec::new(),
@@ -2105,6 +2109,10 @@ impl RiftAgentApp {
             }
             ComposerAction::ToggleThinkingPicker => {
                 self.thinking_picker_open = !self.thinking_picker_open;
+                if self.thinking_picker_open {
+                    let tab_id = self.active_tab_id.clone();
+                    self.reload_thinking_levels(&tab_id, cx);
+                }
                 self.model_picker_open = false;
                 cx.notify();
             }
@@ -2129,8 +2137,10 @@ impl RiftAgentApp {
                                                 parsed.model.provider, parsed.model.id
                                             );
                                             tab.thinking_level = parsed.thinking_level;
+                                            tab.available_thinking_levels.clear();
                                         }
                                         app.sync_session_rift(&tab_id, cx);
+                                        app.reload_thinking_levels(&tab_id, cx);
                                         cx.notify();
                                     });
                                 }
@@ -2627,6 +2637,40 @@ impl RiftAgentApp {
     /// model gets `off`. Runs as soon as `get_state` names the model, so the
     /// first turn of a new session already uses the right persona; a model
     /// switched mid-session is picked up on the next `get_state`.
+    /// Ask the child which thinking levels the current model accepts. pi owns
+    /// that answer; showing all seven unconditionally offered levels that would
+    /// be rejected on selection.
+    fn reload_thinking_levels(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.client.clone())
+        else {
+            return;
+        };
+        let tab_id = tab_id.to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tokio_rt.spawn(async move {
+            let res = client.get_available_thinking_levels().await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(levels)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                    if tab.available_thinking_levels != levels {
+                        tab.available_thinking_levels = levels;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn sync_session_rift(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         if !self.rift.enabled {
             return;
@@ -3103,8 +3147,11 @@ impl RiftAgentApp {
                             Some(info) => {
                                 if let Some(tab) = app.tab_by_id_mut(&tab_id) {
                                     tab.model_label = format!("{}/{}", info.provider, info.id);
+                                    // Availability is per model.
+                                    tab.available_thinking_levels.clear();
                                 }
                                 app.sync_session_rift(&tab_id, cx);
+                                app.reload_thinking_levels(&tab_id, cx);
                             }
                             None => app.show_toast(
                                 format!("切换到 {label} 失败：pi 没有回应"),
@@ -4505,6 +4552,7 @@ impl Render for RiftAgentApp {
         let model_picker_query = self.model_picker_search_input.read(cx).value().to_string();
         let (active_provider, active_model_id) = split_model_label(&model_label);
         let active_thinking_level = active_tab.thinking_level;
+        let available_thinking_levels = active_tab.available_thinking_levels.as_slice();
         let slash_count = slash_suggestions.len();
         let file_count = file_suggestions.len();
         let runtime_status = if rpc_connected {
@@ -4929,6 +4977,7 @@ impl Render for RiftAgentApp {
                 this.child(render_thinking_picker_popover(
                     ThinkingPickerProps {
                         active_level: active_thinking_level,
+                        available: available_thinking_levels,
                     },
                     cx,
                     Self::handle_thinking_picker_action,
