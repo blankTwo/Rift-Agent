@@ -21,7 +21,7 @@ use crate::config::pi_config;
 const DESKTOP_PURGE_SOURCE: &str = include_str!("../resources/extensions/desktop-purge.ts");
 
 /// Must match `const VERSION` inside the TypeScript source (asserted by a test).
-pub const DESKTOP_PURGE_VERSION: &str = "0.3.1";
+pub const DESKTOP_PURGE_VERSION: &str = "0.3.2";
 
 /// Command registered by the bundled extension.
 pub const DESKTOP_PURGE_COMMAND: &str = "desktop-purge";

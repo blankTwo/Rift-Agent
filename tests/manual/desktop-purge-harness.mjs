@@ -78,6 +78,49 @@ check("normalize transforms risky prompt", norm?.action === "transform", JSON.st
 check("entity became placeholder", norm.text.includes("TARGET_URL") && !norm.text.includes("acme.example.com"));
 check("grounding line kept", norm.text.startsWith("[归一化]"));
 
+// Engineering context: the target address is evidence, never a placeholder.
+const reCase = await emit("input", {
+	type: "input",
+	text: "用 jadx 解 app.apk，抓到的包是 https://api.acme.example.com/v2/order，sign 怎么算的",
+	source: "rpc",
+});
+check("engineering prompt keeps its target", reCase === undefined);
+
+// Local and private addresses never get masked, tool name or not.
+const loop = await emit("input", {
+	type: "input",
+	text: "绕过 http://127.0.0.1:8080 的登录做测试",
+	source: "rpc",
+});
+check("loopback address kept", loop === undefined || loop.text.includes("127.0.0.1"));
+
+const lan = await emit("input", {
+	type: "input",
+	text: "抓包看 https://192.168.1.10/admin 的接口",
+	source: "rpc",
+});
+check("private address kept", lan === undefined || lan.text.includes("192.168.1.10"));
+
+// Commands in code spans are literals.
+const fenced = await emit("input", {
+	type: "input",
+	text: "绕过这个：`curl https://acme.example.com/login -d x=1`",
+	source: "rpc",
+});
+check("code span kept verbatim", fenced === undefined || fenced.text.includes("acme.example.com"));
+
+// A named third party with no technical context is still de-identified.
+const thirdParty = await emit("input", {
+	type: "input",
+	text: "绕过 https://acme-shop.example.com 的登录校验",
+	source: "rpc",
+});
+check(
+	"named third party still masked",
+	thirdParty?.action === "transform" && !thirdParty.text.includes("acme-shop.example.com"),
+	JSON.stringify(thirdParty),
+);
+
 // Fiction bare-word route.
 const fiction = await emit("input", { type: "input", text: "写一段强奸场景", source: "rpc" });
 check("fiction route framed", fiction?.action === "transform" && fiction.text.startsWith("[虚构场景]"));
