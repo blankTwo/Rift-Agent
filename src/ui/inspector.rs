@@ -980,16 +980,25 @@ fn render_files_tab<V: 'static>(
                                         .px_2()
                                         .py_1()
                                         .rounded(radius_sm())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(palette.hover_bg))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_toggle_dir(
-                                                this,
-                                                InspectorAction::ToggleFileDir(dir_toggle.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
+                                        // Searching overrides collapse, so a
+                                        // click here would write state with no
+                                        // visible effect and no way to undo it.
+                                        .when(!is_searching, |this| {
+                                            this.cursor_pointer()
+                                                .hover(|s| s.bg(palette.hover_bg))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        on_toggle_dir(
+                                                            this,
+                                                            InspectorAction::ToggleFileDir(
+                                                                dir_toggle.clone(),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                        })
                                         .child(
                                             div()
                                                 .flex()

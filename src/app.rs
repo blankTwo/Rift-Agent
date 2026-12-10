@@ -750,6 +750,13 @@ impl RiftAgentApp {
             if let Ok((git_changes, files)) = rx.await {
                 let _ = this.update(cx, |app, cx| {
                     if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                        // Diff collapse state is a set of paths: a file that was
+                        // committed, reverted or renamed must not keep its entry,
+                        // or "全部收起/展开" counts paths that are not on screen.
+                        let live: std::collections::HashSet<&str> =
+                            git_changes.files.iter().map(|f| f.path.as_str()).collect();
+                        tab.collapsed_diff_files
+                            .retain(|path| live.contains(path.as_str()));
                         tab.git_changes = git_changes;
                         tab.workspace_files = files;
                         cx.notify();
@@ -2301,10 +2308,19 @@ impl RiftAgentApp {
                     .iter()
                     .map(|f| f.path.clone())
                     .collect();
-                if tab.collapsed_diff_files.len() < all_paths.len() {
-                    tab.collapsed_diff_files.extend(all_paths);
+                // Ask "is every file that is on screen collapsed?", not "is the
+                // set smaller than the file count?" — leftover entries from a
+                // previous refresh made the second question lie.
+                let all_collapsed = !all_paths.is_empty()
+                    && all_paths
+                        .iter()
+                        .all(|path| tab.collapsed_diff_files.contains(path));
+                if all_collapsed {
+                    for path in &all_paths {
+                        tab.collapsed_diff_files.remove(path);
+                    }
                 } else {
-                    tab.collapsed_diff_files.clear();
+                    tab.collapsed_diff_files.extend(all_paths);
                 }
                 cx.notify();
             }
