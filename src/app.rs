@@ -3081,18 +3081,41 @@ impl RiftAgentApp {
             ModelPickerAction::SelectModel { provider, model_id } => {
                 self.model_picker_open = false;
                 let label = format!("{provider}/{model_id}");
-                let rt = self.tokio_rt.clone();
+                let Some(client) = self.active_tab().client.clone() else {
+                    // Without a child there is nothing to switch: the label only
+                    // describes what pi is running, so leave it alone and say so.
+                    self.show_toast(format!("未连接到 pi，{label} 没有切换"), true, cx);
+                    return;
+                };
                 let tab_id = self.active_tab_id.clone();
-                let client = self.active_tab().client.clone();
-                if let Some(tab) = self.tab_by_id_mut(&tab_id) {
-                    tab.model_label = label;
-                }
-                if let Some(client) = client {
-                    rt.spawn(async move {
-                        let _ = client.set_model(provider, model_id).await;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.tokio_rt.spawn(async move {
+                    let res = client.set_model(provider, model_id).await;
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = rx.await.ok().and_then(Result::ok);
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            // Trust the reply, not the request: pi decides what it
+                            // actually runs, and the void-id mismatch is exactly the
+                            // case where a hopeful label would be wrong.
+                            Some(info) => {
+                                if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                                    tab.model_label = format!("{}/{}", info.provider, info.id);
+                                }
+                                app.sync_session_rift(&tab_id, cx);
+                            }
+                            None => app.show_toast(
+                                format!("切换到 {label} 失败：pi 没有回应"),
+                                true,
+                                cx,
+                            ),
+                        }
+                        cx.notify();
                     });
-                }
-                self.sync_session_rift(&tab_id, cx);
+                })
+                .detach();
             }
             ModelPickerAction::OpenThirdPartySetup => {
                 self.model_picker_open = false;
@@ -3116,14 +3139,37 @@ impl RiftAgentApp {
             }
             ThinkingPickerAction::SelectLevel(level) => {
                 self.thinking_picker_open = false;
-                let rt = self.tokio_rt.clone();
-                let tab = self.active_tab_mut();
-                tab.thinking_level = level;
-                if let Some(client) = tab.client.clone() {
-                    rt.spawn(async move {
-                        let _ = client.set_thinking_level(level).await;
+                let tab_id = self.active_tab_id.clone();
+                let Some(client) = self.active_tab().client.clone() else {
+                    self.show_toast("未连接到 pi，思考深度没有切换", true, cx);
+                    return;
+                };
+                let previous = self.active_tab().thinking_level;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.tokio_rt.spawn(async move {
+                    let res = client.set_thinking_level(level).await;
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    let ok = matches!(rx.await, Ok(Ok(())));
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                            if ok {
+                                tab.thinking_level = level;
+                            } else {
+                                // Leave the pill on what pi is really running.
+                                tab.thinking_level = previous;
+                                app.show_toast(
+                                    format!("思考深度切到 {} 失败", level.as_str()),
+                                    true,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
                     });
-                }
+                })
+                .detach();
             }
         }
         cx.notify();
