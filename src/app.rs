@@ -5358,7 +5358,14 @@ fn build_plugin_items(cwd: &Path, re_handbook: bool) -> Vec<PluginItem> {
                     McpScope::Global | McpScope::Bundled => &global_packages,
                     McpScope::Project => &project_packages,
                 };
-                let enabled = listed.iter().any(|entry| entry == &spec);
+                // Compare the way the writer does: `pi install` stores the spec
+                // verbatim (`npm:foo@1.2.3`), and an exact-string read said "not
+                // listed", i.e. showed a loaded package as 已停用 and made the
+                // switch unable to turn it on.
+                let wanted = pi_config::spec_identity(&spec);
+                let enabled = listed
+                    .iter()
+                    .any(|entry| pi_config::spec_identity(entry) == wanted);
                 // 既不在 packages 里、又没有 pi manifest 的，是别的包的依赖（acorn / yaml …），
                 // 列出来只会把列表弄脏。
                 if !enabled && !detail.from_manifest {

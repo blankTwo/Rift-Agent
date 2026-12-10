@@ -1587,7 +1587,11 @@ pub fn set_package_listed_at(path: &Path, spec: &str, listed: bool) -> Result<bo
 /// made the toggle append a duplicate instead of flipping the existing one.
 /// Local paths and scoped names are returned untouched: only a trailing
 /// `@something` on a spec that is not a path can be a version.
-fn spec_identity(spec: &str) -> &str {
+/// The part of a package spec that identifies the package, ignoring a version
+/// or tag. `pi` persists the spec verbatim, so `npm:foo@1.2.3` and `npm:foo`
+/// are the same package and must compare equal wherever "is it installed?" is
+/// asked — including in the UI.
+pub(crate) fn spec_identity(spec: &str) -> &str {
     let spec = spec.trim();
     if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with("file:") {
         return spec;
@@ -2504,6 +2508,28 @@ mod tests {
         assert_eq!(
             load_installed_packages_at(&path),
             vec!["npm:gamma".to_string(), "npm:alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_versioned_spec_and_a_bare_one_are_the_same_package() {
+        // `pi install` writes what the user typed, so the file can hold
+        // `npm:alpha@1.2.3` while the UI asks about `npm:alpha`. The read side
+        // has to answer with the same rule the write side uses.
+        let dir = TempDir::new("ui-prefs");
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"packages": ["npm:alpha@1.2.3"]}"#).unwrap();
+
+        assert_eq!(
+            load_installed_packages_at(&path),
+            vec!["npm:alpha@1.2.3".to_string()]
+        );
+        assert_eq!(spec_identity("npm:alpha@1.2.3"), "npm:alpha");
+        // Already listed: nothing to write, and the verbatim entry survives.
+        assert!(!set_package_listed_at(&path, "npm:alpha", true).unwrap());
+        assert_eq!(
+            load_installed_packages_at(&path),
+            vec!["npm:alpha@1.2.3".to_string()]
         );
     }
 
