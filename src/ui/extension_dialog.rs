@@ -23,10 +23,15 @@ pub enum ActiveExtensionDialog {
     Input {
         id: String,
         title: String,
+        /// The request's own placeholder / prefill. Kept on the dialog, not on
+        /// the shared input buffer, because the buffer is one entity for every
+        /// tab: the text has to be re-applied when this tab becomes active.
+        placeholder: String,
     },
     Editor {
         id: String,
         title: String,
+        prefill: String,
     },
 }
 
@@ -37,6 +42,16 @@ impl ActiveExtensionDialog {
             | Self::Confirm { id, .. }
             | Self::Input { id, .. }
             | Self::Editor { id, .. } => id,
+        }
+    }
+
+    /// What an input/editor dialog should start with. Empty for the kinds that
+    /// take no text.
+    pub fn seed_text(&self) -> (String, String) {
+        match self {
+            Self::Input { placeholder, .. } => (String::new(), placeholder.clone()),
+            Self::Editor { prefill, .. } => (prefill.clone(), String::new()),
+            _ => (String::new(), String::new()),
         }
     }
 

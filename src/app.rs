@@ -83,6 +83,10 @@ struct TabSession {
     collapsed_diff_files: HashSet<String>,
     collapsed_file_dirs: HashSet<String>,
     active_extension_dialog: Option<ActiveExtensionDialog>,
+    /// Starting text for *this* tab's dialog. The input buffer is a single
+    /// entity shared by every tab, so which request owns its contents has to be
+    /// decided per tab, not globally.
+    extension_seed: Option<ExtensionSeed>,
     streaming_msg_id: Option<String>,
     thinking_started_at: Option<Instant>,
     /// Maps a streaming content index to the concrete tool-call id, so partial
@@ -155,6 +159,7 @@ impl TabSession {
             collapsed_diff_files: HashSet::new(),
             collapsed_file_dirs: HashSet::new(),
             active_extension_dialog: None,
+            extension_seed: None,
             streaming_msg_id: None,
             thinking_started_at: None,
             stream_tool_slots: HashMap::new(),
@@ -265,10 +270,10 @@ pub struct RiftAgentApp {
     rift: crate::bundled_ext::RiftConfig,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
     re_handbook: bool,
-    /// Text a just-requested extension dialog starts with. Applied in `render`:
-    /// `InputState::set_value` needs a `Window`, and the RPC notification
-    /// handler does not have one.
-    extension_seed: Option<ExtensionSeed>,
+    /// `tab_id request_id` of the dialog the shared input buffer currently
+    /// belongs to, so switching tabs (or opening a second dialog) re-seeds it
+    /// instead of showing another request's text.
+    extension_seed_applied: Option<String>,
     /// `riftProfiles` rows for families this build does not know. Kept so a save
     /// from here does not delete a newer build's settings.
     foreign_rift_profiles: Vec<pi_config::RiftProfilePref>,
@@ -527,7 +532,7 @@ impl RiftAgentApp {
             rift_drawer_open: false,
             rift,
             re_handbook,
-            extension_seed: None,
+            extension_seed_applied: None,
             rift_source_input,
             proxy_enabled,
             proxy_url_input,
@@ -1525,7 +1530,7 @@ impl RiftAgentApp {
             return;
         }
 
-        let mut seed: Option<ExtensionSeed> = None;
+        let mut seeded = false;
         match notif {
             RpcNotification::Disconnected => {
                 end_stream(tab);
@@ -1563,23 +1568,35 @@ impl RiftAgentApp {
                     placeholder,
                     ..
                 } => {
-                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Input { id, title });
+                    let placeholder = placeholder.unwrap_or_default();
+                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Input {
+                        id,
+                        title,
+                        placeholder: placeholder.clone(),
+                    });
                     // Every dialog shares one input buffer. Without seeding it,
                     // a request carrying a placeholder shows an empty box, and an
                     // `editor` request carrying a prefill shows an empty box too
                     // — submitting that wipes the extension's own content. The
                     // seed is applied in `render`, which has a `Window`.
-                    seed = Some(ExtensionSeed {
+                    tab.extension_seed = Some(ExtensionSeed {
                         value: String::new(),
-                        placeholder: placeholder.unwrap_or_default(),
+                        placeholder,
                     });
+                    seeded = true;
                 }
                 ExtensionUiRequest::Editor { id, title, prefill } => {
-                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Editor { id, title });
-                    seed = Some(ExtensionSeed {
-                        value: prefill.unwrap_or_default(),
+                    let prefill = prefill.unwrap_or_default();
+                    tab.active_extension_dialog = Some(ActiveExtensionDialog::Editor {
+                        id,
+                        title,
+                        prefill: prefill.clone(),
+                    });
+                    tab.extension_seed = Some(ExtensionSeed {
+                        value: prefill,
                         placeholder: String::new(),
                     });
+                    seeded = true;
                 }
                 ExtensionUiRequest::Notify {
                     message,
@@ -1961,8 +1978,7 @@ impl RiftAgentApp {
                 _ => {}
             },
         }
-        if let Some(seed) = seed.take() {
-            self.extension_seed = Some(seed);
+        if seeded {
             cx.notify();
         }
     }
@@ -4639,9 +4655,47 @@ impl RiftAgentApp {
     }
 }
 
-impl Render for RiftAgentApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(seed) = self.extension_seed.take() {
+impl RiftAgentApp {
+    /// Put the right text into the shared extension input buffer before painting.
+    ///
+    /// Runs from `render` because `InputState::set_value`/`focus` need a
+    /// `Window`. Two cases need it: a request that just arrived for the active
+    /// tab, and the buffer being left over from a *different* dialog (another
+    /// tab, or a newer request in the same tab).
+    fn apply_extension_seed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.active_tab_id.clone();
+        let applied = self.extension_seed_applied.clone();
+        let mut next_applied: Option<String> = None;
+        let mut seed: Option<ExtensionSeed> = None;
+        {
+            let Some(tab) = self.tab_by_id_mut(&active_id) else {
+                return;
+            };
+            if let Some(ident) = tab
+                .active_extension_dialog
+                .as_ref()
+                .map(|dialog| dialog.request_id().to_string())
+            {
+                let key = format!("{active_id}\u{0}{ident}");
+                seed = tab.extension_seed.take();
+                if seed.is_none() && applied.as_deref() != Some(key.as_str()) {
+                    // The buffer still holds another dialog's text: give this
+                    // one its own starting text, even if that is just empty.
+                    let (value, placeholder) = tab
+                        .active_extension_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.seed_text())
+                        .unwrap_or_default();
+                    seed = Some(ExtensionSeed { value, placeholder });
+                }
+                next_applied = Some(key);
+            }
+            // No dialog on screen: the buffer belongs to no one.
+        }
+        if self.extension_seed_applied != next_applied {
+            self.extension_seed_applied = next_applied;
+        }
+        if let Some(seed) = seed {
             self.extension_input.update(cx, |state, cx| {
                 state.set_placeholder(seed.placeholder, window, cx);
                 state.set_value(seed.value, window, cx);
@@ -4651,6 +4705,12 @@ impl Render for RiftAgentApp {
                 state.focus(window, cx);
             });
         }
+    }
+}
+
+impl Render for RiftAgentApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_extension_seed(window, cx);
         let palette = PiPalette::from_app(cx);
         let active_tab = self.active_tab();
         let active_session_path = active_tab
