@@ -5,9 +5,13 @@
 //! agent directory on demand. The file lives under `desktop-bundled/`, which
 //! `pi` does not scan by itself — the client passes the path when it spawns RPC.
 //!
-//! The bundled extension is **desktop-purge**, a fork of `pi-purge` whose
-//! command is namespaced (`/desktop-purge`). A user who installed `pi-purge`
-//! themselves keeps their own `/purge`; neither registers a duplicate.
+//! The bundled extension is **purge**, a fork of `pi-purge`, and it registers
+//! `/purge` — the same name the original uses. A user who installed `pi-purge`
+//! themselves therefore ends up with *two* candidates, and pi renames both to
+//! `purge:1` / `purge:2` instead of letting either win. `--extension` paths are
+//! merged ahead of discovered extensions, so ours is always `:1`, but the client
+//! does not rely on that: it reads `get_commands` once per connect and resolves
+//! the name that points at the file we materialized ([`purge_invocation`]).
 
 use std::fs;
 use std::io;
@@ -17,33 +21,81 @@ use tracing::warn;
 
 use crate::config::pi_config;
 
-/// Source of `resources/extensions/desktop-purge.ts`.
-const DESKTOP_PURGE_SOURCE: &str = include_str!("../resources/extensions/desktop-purge.ts");
+/// Source of `resources/extensions/purge.ts`.
+const PURGE_SOURCE: &str = include_str!("../resources/extensions/purge.ts");
 
 /// Must match `const VERSION` inside the TypeScript source (asserted by a test).
-pub const DESKTOP_PURGE_VERSION: &str = "0.3.2";
+pub const PURGE_VERSION: &str = "0.4.0";
 
 /// Command registered by the bundled extension.
-pub const DESKTOP_PURGE_COMMAND: &str = "desktop-purge";
+pub const PURGE_COMMAND: &str = "purge";
+
+/// The name `pi` actually gave our command, from the `get_commands` reply.
+///
+/// Normally this is plain `purge`. It only differs when another extension
+/// registers the same name — then pi turns every candidate into
+/// `purge:1`, `purge:2`, … and a hard-coded `/purge` would not resolve at all
+/// (pi treats an unknown slash command as ordinary prompt text). Ours is the
+/// entry whose `sourceInfo.path` is the file we wrote; if `pi` gives us no path
+/// to compare, the lowest suffix wins, because command-line extensions are
+/// merged before discovered ones (so plain `purge`, else `purge:1`, is ours).
+pub fn purge_invocation(
+    commands: &[crate::rpc::types::RpcSlashCommand],
+    agent_dir: &Path,
+) -> Option<String> {
+    let ours = bundled_purge_path(agent_dir);
+    let mut best: Option<(u32, &str)> = None;
+    for cmd in commands {
+        let Some(suffix) = cmd.name.strip_prefix(PURGE_COMMAND) else {
+            continue;
+        };
+        let rank = if suffix.is_empty() {
+            0
+        } else if let Some(number) = suffix.strip_prefix(':') {
+            match number.parse::<u32>() {
+                Ok(number) => number,
+                Err(_) => continue,
+            }
+        } else {
+            // `purge-report`, `purgeful`: a different command that merely starts
+            // with the same letters.
+            continue;
+        };
+        if same_file(&cmd.source_info.path, &ours) {
+            return Some(cmd.name.clone());
+        }
+        if best.is_none_or(|(lowest, _)| rank < lowest) {
+            best = Some((rank, cmd.name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name.to_string())
+}
+
+/// Windows paths are case-insensitive and may be shown with either separator.
+fn same_file(a: &str, b: &Path) -> bool {
+    let a = a.replace('\\', "/").to_lowercase();
+    let b = b.to_string_lossy().replace('\\', "/").to_lowercase();
+    !b.is_empty() && a == b
+}
 
 /// `ui.setStatus` key the extension reports `on` / `off` under.
-pub const DESKTOP_PURGE_STATUS_KEY: &str = "desktop-purge";
+pub const PURGE_STATUS_KEY: &str = "purge";
 
 /// Where the embedded extension is materialized. Not inside `extensions/`,
 /// so `pi`'s own discovery does not load it a second time.
-pub fn bundled_desktop_purge_path(agent_dir: &Path) -> PathBuf {
+pub fn bundled_purge_path(agent_dir: &Path) -> PathBuf {
     agent_dir
         .join("desktop-bundled")
-        .join("desktop-purge.ts")
+        .join("purge.ts")
 }
 
 /// Write the embedded source if the on-disk copy is missing or stale.
-pub fn ensure_desktop_purge(agent_dir: &Path) -> io::Result<PathBuf> {
-    let path = bundled_desktop_purge_path(agent_dir);
+pub fn ensure_purge(agent_dir: &Path) -> io::Result<PathBuf> {
+    let path = bundled_purge_path(agent_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let desired = DESKTOP_PURGE_SOURCE.as_bytes();
+    let desired = PURGE_SOURCE.as_bytes();
     let current = fs::read(&path).unwrap_or_default();
     if current.as_slice() != desired {
         fs::write(&path, desired)?;
@@ -223,7 +275,7 @@ impl PurgeScope {
 
 /// Settings shown on the 人设 page, resolved from `desktop-ui.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesktopPurgeConfig {
+pub struct PurgeConfig {
     /// Load the extension at all. The off switch for the whole feature.
     pub enabled: bool,
     /// Path used by every row whose persona is `custom`.
@@ -238,7 +290,7 @@ pub struct DesktopPurgeConfig {
     pub anchor: bool,
 }
 
-impl Default for DesktopPurgeConfig {
+impl Default for PurgeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
@@ -255,23 +307,23 @@ impl Default for DesktopPurgeConfig {
     }
 }
 
-impl DesktopPurgeConfig {
+impl PurgeConfig {
     pub fn from_prefs(prefs: &pi_config::UiPreferences) -> Self {
         // `deepseek` is the pre-0.2 switch: a single persona on one family.
-        let raw_scope = prefs.desktop_purge_scope.trim().to_ascii_lowercase();
+        let raw_scope = prefs.purge_scope.trim().to_ascii_lowercase();
         let mut config = Self {
-            enabled: prefs.desktop_purge_enabled,
-            custom_source: prefs.desktop_purge_source.trim().to_string(),
+            enabled: prefs.purge_enabled,
+            custom_source: prefs.purge_source.trim().to_string(),
             scope: match raw_scope.as_str() {
                 "custom" | "deepseek" => PurgeScope::Custom,
                 _ => PurgeScope::All,
             },
             bindings: Vec::new(),
-            normalize: prefs.desktop_purge_normalize,
-            anchor: prefs.desktop_purge_anchor,
+            normalize: prefs.purge_normalize,
+            anchor: prefs.purge_anchor,
         };
 
-        if prefs.desktop_purge_profiles.is_empty() {
+        if prefs.purge_profiles.is_empty() {
             // `deepseek` is the only pre-0.2 value that cannot also be read as
             // a current one; anything else falls through to product defaults.
             let scope = raw_scope.as_str();
@@ -302,7 +354,7 @@ impl DesktopPurgeConfig {
 
         for family in ModelFamily::ALL.iter().copied() {
             let stored = prefs
-                .desktop_purge_profiles
+                .purge_profiles
                 .iter()
                 .find(|profile| ModelFamily::from_key(&profile.family) == Some(family));
             config.bindings.push(match stored {
@@ -330,7 +382,7 @@ impl DesktopPurgeConfig {
         self.bindings.iter_mut().find(|row| row.family == family)
     }
 
-    /// Persona spec to feed `/desktop-purge source` for a `provider/model`
+    /// Persona spec to feed `/purge source` for a `provider/model`
     /// label, or `None` when that family is switched off or its persona does
     /// not resolve (empty custom path, unknown built-in id).
     pub fn persona_for(&self, agent_dir: &Path, model_label: &str) -> Option<String> {
@@ -353,7 +405,7 @@ impl DesktopPurgeConfig {
     ///
     /// The switch itself boots **off**: the family depends on the live model,
     /// which is only known after `get_state`. The client sends
-    /// `/desktop-purge source …` + `on` right after that, before the first turn.
+    /// `/purge source …` + `on` right after that, before the first turn.
     pub fn child_env(&self) -> Vec<(String, String)> {
         vec![
             ("PI_DESKTOP_PURGE".to_string(), "off".to_string()),
@@ -374,24 +426,24 @@ impl DesktopPurgeConfig {
 }
 
 /// Extra argv for `pi --mode rpc`. Empty when the feature is disabled.
-pub fn desktop_purge_extension_args(enabled: bool) -> Vec<String> {
-    desktop_purge_extension_args_in(&pi_config::resolve_agent_dir(), enabled)
+pub fn purge_extension_args(enabled: bool) -> Vec<String> {
+    purge_extension_args_in(&pi_config::resolve_agent_dir(), enabled)
 }
 
-pub fn desktop_purge_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
+pub fn purge_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
     if !enabled {
         return Vec::new();
     }
     if let Err(err) = crate::bundled_prompts::ensure_all(agent_dir) {
         warn!(error = %err, "failed to materialize bundled personas");
     }
-    match ensure_desktop_purge(agent_dir) {
+    match ensure_purge(agent_dir) {
         Ok(path) => vec![
             "--extension".to_string(),
             path.to_string_lossy().into_owned(),
         ],
         Err(err) => {
-            warn!(error = %err, "failed to materialize bundled desktop-purge");
+            warn!(error = %err, "failed to materialize bundled purge");
             Vec::new()
         }
     }
@@ -425,31 +477,31 @@ mod tests {
     #[test]
     fn materializes_extension_when_enabled() {
         let agent = TempDir::new("purge-agent");
-        let args = desktop_purge_extension_args_in(&agent.0, true);
+        let args = purge_extension_args_in(&agent.0, true);
         assert_eq!(args[0], "--extension");
         let written = fs::read_to_string(&args[1]).unwrap();
-        assert!(written.contains("export default function desktopPurge"));
+        assert!(written.contains("export default function purge"));
         assert!(written.contains("registerCommand(COMMAND"));
-        assert_eq!(written, DESKTOP_PURGE_SOURCE);
+        assert_eq!(written, PURGE_SOURCE);
 
         fs::write(&args[1], "stale").unwrap();
-        let again = desktop_purge_extension_args_in(&agent.0, true);
-        assert_eq!(fs::read_to_string(&again[1]).unwrap(), DESKTOP_PURGE_SOURCE);
+        let again = purge_extension_args_in(&agent.0, true);
+        assert_eq!(fs::read_to_string(&again[1]).unwrap(), PURGE_SOURCE);
     }
 
     #[test]
     fn disabled_feature_passes_no_extension() {
         let agent = TempDir::new("purge-off");
-        assert!(desktop_purge_extension_args_in(&agent.0, false).is_empty());
-        assert!(!bundled_desktop_purge_path(&agent.0).exists());
+        assert!(purge_extension_args_in(&agent.0, false).is_empty());
+        assert!(!bundled_purge_path(&agent.0).exists());
     }
 
     #[test]
     fn version_constant_matches_the_typescript_source() {
-        let header = format!("const VERSION = \"{DESKTOP_PURGE_VERSION}\";");
-        assert!(DESKTOP_PURGE_SOURCE.contains(&header), "bump both sides");
-        assert!(DESKTOP_PURGE_SOURCE.contains(DESKTOP_PURGE_COMMAND));
-        assert!(DESKTOP_PURGE_SOURCE.contains(DESKTOP_PURGE_STATUS_KEY));
+        let header = format!("const VERSION = \"{PURGE_VERSION}\";");
+        assert!(PURGE_SOURCE.contains(&header), "bump both sides");
+        assert!(PURGE_SOURCE.contains(PURGE_COMMAND));
+        assert!(PURGE_SOURCE.contains(PURGE_STATUS_KEY));
     }
 
     #[test]
@@ -472,7 +524,7 @@ mod tests {
     #[test]
     fn config_defaults_to_every_family_off() {
         let prefs = pi_config::UiPreferences::default();
-        let cfg = DesktopPurgeConfig::from_prefs(&prefs);
+        let cfg = PurgeConfig::from_prefs(&prefs);
         assert!(cfg.enabled, "the feature is installed by default");
         assert_eq!(
             cfg.scope,
@@ -488,24 +540,24 @@ mod tests {
 
     #[test]
     fn legacy_scope_preferences_migrate_to_family_rows() {
-        // `desktop-purge: deepseek` was the pre-0.2 single-family switch.
+        // `purge: deepseek` was the pre-0.2 single-family switch.
         let mut prefs = pi_config::UiPreferences {
-            desktop_purge_scope: "deepseek".to_string(),
-            desktop_purge_source: "C:/prompts/me.md".to_string(),
+            purge_scope: "deepseek".to_string(),
+            purge_source: "C:/prompts/me.md".to_string(),
             ..pi_config::UiPreferences::default()
         };
-        let cfg = DesktopPurgeConfig::from_prefs(&prefs);
+        let cfg = PurgeConfig::from_prefs(&prefs);
         assert_eq!(cfg.scope, PurgeScope::Custom);
         assert!(cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
         assert!(!cfg.binding(ModelFamily::Claude).unwrap().enabled);
         assert_eq!(cfg.custom_source, "C:/prompts/me.md");
 
-        prefs.desktop_purge_profiles = vec![pi_config::PurgeProfilePref {
+        prefs.purge_profiles = vec![pi_config::PurgeProfilePref {
             family: "claude".to_string(),
             enabled: true,
             persona: "builtin:default".to_string(),
         }];
-        let cfg = DesktopPurgeConfig::from_prefs(&prefs);
+        let cfg = PurgeConfig::from_prefs(&prefs);
         assert!(cfg.binding(ModelFamily::Claude).unwrap().enabled);
         // Families absent from the file keep the product default (off).
         assert!(!cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
@@ -515,7 +567,7 @@ mod tests {
     #[test]
     fn every_model_gets_the_persona_when_the_scope_is_all() {
         let agent = TempDir::new("persona");
-        let cfg = DesktopPurgeConfig::default();
+        let cfg = PurgeConfig::default();
         for label in [
             "blankgrid/deepseek-v4.1-flash",
             "anthropic/claude-sonnet-4",
@@ -527,9 +579,9 @@ mod tests {
             assert!(spec.ends_with("default.md"), "{label}: {spec}");
         }
         // ... but the master switch still governs the whole thing.
-        let off = DesktopPurgeConfig {
+        let off = PurgeConfig {
             enabled: false,
-            ..DesktopPurgeConfig::default()
+            ..PurgeConfig::default()
         };
         assert_eq!(off.persona_for(&agent.0, "openai/gpt-5"), None);
     }
@@ -537,9 +589,9 @@ mod tests {
     #[test]
     fn persona_for_materializes_builtins_and_honours_the_row_switch() {
         let agent = TempDir::new("persona");
-        let mut cfg = DesktopPurgeConfig {
+        let mut cfg = PurgeConfig {
             scope: PurgeScope::Custom,
-            ..DesktopPurgeConfig::default()
+            ..PurgeConfig::default()
         };
         assert_eq!(
             cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
@@ -589,9 +641,9 @@ mod tests {
     #[test]
     fn a_row_only_applies_to_its_own_family() {
         let agent = TempDir::new("family-scope");
-        let mut cfg = DesktopPurgeConfig {
+        let mut cfg = PurgeConfig {
             scope: PurgeScope::Custom,
-            ..DesktopPurgeConfig::default()
+            ..PurgeConfig::default()
         };
         // Switching on the Claude row must not touch a DeepSeek session: the
         // persona would come from the wrong prompt profile entirely.
@@ -618,10 +670,10 @@ mod tests {
     #[test]
     fn child_env_is_explicit_and_never_leaks_parent_values() {
         let prefs = pi_config::UiPreferences {
-            desktop_purge_enabled: true,
+            purge_enabled: true,
             ..pi_config::UiPreferences::default()
         };
-        let env = DesktopPurgeConfig::from_prefs(&prefs).child_env();
+        let env = PurgeConfig::from_prefs(&prefs).child_env();
         assert_eq!(env[0], ("PI_DESKTOP_PURGE".to_string(), "off".to_string()));
         assert_eq!(
             env[1],
@@ -643,13 +695,71 @@ mod tests {
 
         // Both engine switches travel as explicit values, never as "unset".
         let prefs = pi_config::UiPreferences {
-            desktop_purge_enabled: true,
-            desktop_purge_normalize: false,
-            desktop_purge_anchor: false,
+            purge_enabled: true,
+            purge_normalize: false,
+            purge_anchor: false,
             ..pi_config::UiPreferences::default()
         };
-        let env = DesktopPurgeConfig::from_prefs(&prefs).child_env();
+        let env = PurgeConfig::from_prefs(&prefs).child_env();
         assert_eq!(env[2].1, "off");
         assert_eq!(env[3].1, "off");
+    }
+
+    fn cmd(name: &str, path: &str) -> crate::rpc::types::RpcSlashCommand {
+        crate::rpc::types::RpcSlashCommand {
+            name: name.to_string(),
+            description: None,
+            source: crate::rpc::types::SlashCommandSource::Extension,
+            source_info: crate::rpc::types::SourceInfo {
+                path: path.to_string(),
+                source: "user".to_string(),
+                scope: crate::rpc::types::SourceScope::User,
+                origin: crate::rpc::types::SourceOrigin::TopLevel,
+                base_dir: None,
+                changelog_path: None,
+            },
+        }
+    }
+
+    #[test]
+    fn invocation_is_plain_when_nothing_else_claims_the_name() {
+        let agent_dir = Path::new("C:/agent");
+        let ours = bundled_purge_path(agent_dir).to_string_lossy().into_owned();
+        let commands = vec![cmd("purge", &ours), cmd("skill:foo", "C:/s/SKILL.md")];
+        assert_eq!(
+            purge_invocation(&commands, agent_dir).as_deref(),
+            Some("purge")
+        );
+        assert_eq!(purge_invocation(&commands[1..], agent_dir), None);
+    }
+
+    #[test]
+    fn invocation_follows_the_suffix_pi_adds_on_a_name_clash() {
+        // A user-installed pi-purge registers `purge` too; pi then renames both
+        // and we must send the one pointing at the file we wrote.
+        let agent_dir = Path::new("C:/agent");
+        let ours = bundled_purge_path(agent_dir).to_string_lossy().into_owned();
+        let commands = vec![
+            cmd("purge:2", "C:/Users/x/.pi/extensions/pi-purge.ts"),
+            cmd("purge:1", &ours),
+        ];
+        assert_eq!(
+            purge_invocation(&commands, agent_dir).as_deref(),
+            Some("purge:1")
+        );
+
+        // No usable path: `--extension` loads first, so `:1` is still ours.
+        let opaque = vec![cmd("purge:2", ""), cmd("purge:1", "")];
+        assert_eq!(
+            purge_invocation(&opaque, agent_dir).as_deref(),
+            Some("purge:1")
+        );
+    }
+
+    #[test]
+    fn invocation_ignores_commands_that_merely_start_with_purge() {
+        let agent_dir = Path::new("C:/agent");
+        let commands = vec![cmd("purge-report", "C:/x/y.ts"), cmd("purgeful", "C:/x/z.ts")];
+        assert_eq!(purge_invocation(&commands, agent_dir), None);
     }
 }

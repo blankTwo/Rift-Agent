@@ -18,8 +18,8 @@ use crate::config::model_discovery::DiscoveredModel;
 pub enum SettingsTab {
     Appearance,
     ModelsProviders,
-    /// desktop-purge：随客户端内置的「人设」，按模型族各一行。
-    DesktopPurge,
+    /// purge：随客户端内置的「人设」，按模型族各一行。
+    Purge,
     /// Extensions / Agents / NPM 包：改变 pi 自身行为的插件。
     Plugins,
     /// Skills：按需加载的领域能力包。
@@ -34,7 +34,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "外观",
             Self::ModelsProviders => "模型",
-            Self::DesktopPurge => "人设",
+            Self::Purge => "人设",
             Self::Plugins => "插件",
             Self::Skills => "技能",
             Self::Mcp => "MCP",
@@ -46,7 +46,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
             Self::ModelsProviders => "新会话的默认模型，以及自定义服务商",
-            Self::DesktopPurge => "总开关 → 用哪份人设 → 哪些模型用",
+            Self::Purge => "总开关 → 用哪份人设 → 哪些模型用",
             Self::Plugins => "已安装的 Extensions、Agents 与 NPM 包",
             Self::Skills => "已安装的 Skills：按需加载的领域能力包",
             Self::Mcp => "MCP 服务（mcp.json）：给模型接上外部工具",
@@ -59,7 +59,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => IconName::Palette,
             Self::ModelsProviders => IconName::Cpu,
-            Self::DesktopPurge => IconName::Bot,
+            Self::Purge => IconName::Bot,
             Self::Plugins => IconName::SquareTerminal,
             Self::Skills => IconName::BookOpen,
             Self::Mcp => IconName::Network,
@@ -332,15 +332,25 @@ pub enum PurgeSessionCommand {
 }
 
 impl PurgeSessionCommand {
-    /// 发给 pi 的扩展命令。扩展命令在 `session.prompt()` 里执行，不产生模型轮次。
-    pub fn command(self) -> &'static str {
+    /// Sub-command word the extension parses.
+    pub fn arg(self) -> &'static str {
         match self {
-            Self::On => "/desktop-purge on",
-            Self::Bare => "/desktop-purge bare",
-            Self::Off => "/desktop-purge off",
-            Self::Status => "/desktop-purge status",
-            Self::Reload => "/desktop-purge reload",
+            Self::On => "on",
+            Self::Bare => "bare",
+            Self::Off => "off",
+            Self::Status => "status",
+            Self::Reload => "reload",
         }
+    }
+
+    /// 发给 pi 的扩展命令。扩展命令在 `session.prompt()` 里执行，不产生模型轮次。
+    ///
+    /// `invocation` 必须是 `get_commands` 报回来的名字（见
+    /// [`crate::bundled_ext::purge_invocation`]）：用户自己装了 `pi-purge` 时，
+    /// pi 会把两个同名命令改成 `purge:1` / `purge:2`，写死 `/purge` 只会变成
+    /// 一条普通用户消息。
+    pub fn command(self, invocation: &str) -> String {
+        format!("/{invocation} {}", self.arg())
     }
 }
 
@@ -383,27 +393,27 @@ pub enum SettingsModalAction {
     RescanPlugins,
     /// 重连 RPC，让新装的扩展真正加载。
     ReloadPluginSession,
-    /// 向当前会话发送 `/desktop-purge status`，把回报显示在详情里。
+    /// 向当前会话发送 `/purge status`，把回报显示在详情里。
     ViewPurgeStatus,
     /// 跑 `pi install <spec>`。
     InstallPlugin,
     TogglePluginAddForm,
-    // Tab: desktop-purge（身份）
-    /// 关掉后客户端不再加载内置扩展，`/desktop-purge` 随之消失（新会话生效）。
-    SetDesktopPurgeEnabled(bool),
+    // Tab: purge（身份）
+    /// 关掉后客户端不再加载内置扩展，`/purge` 随之消失（新会话生效）。
+    SetPurgeEnabled(bool),
     /// Switch one model-family row on or off.
-    SetDesktopPurgeFamilyEnabled(crate::bundled_ext::ModelFamily, bool),
+    SetPurgeFamilyEnabled(crate::bundled_ext::ModelFamily, bool),
     /// Re-point one row at a persona spec (`builtin:<id>` / `custom` / `embedded`).
     /// One identity for every family row — the only picker on the page.
-    SetDesktopPurgePersona(String),
+    SetPurgePersona(String),
     /// `true` = every model, `false` = only the switched-on family rows.
-    SetDesktopPurgeScope(bool),
-    SetDesktopPurgeNormalize(bool),
-    SetDesktopPurgeAnchor(bool),
+    SetPurgeScope(bool),
+    SetPurgeNormalize(bool),
+    SetPurgeAnchor(bool),
     /// 把输入框里的路径存进 `desktop-ui.json`；空串表示回到内嵌示例。
     SavePurgeCustomSource,
-    /// 向当前会话发一条 `/desktop-purge …`。
-    RunDesktopPurge(PurgeSessionCommand),
+    /// 向当前会话发一条 `/purge …`。
+    RunPurge(PurgeSessionCommand),
     // Tab 5: MCP (master-detail)
     SelectMcpServer(String),
     SetMcpEnabled { name: String, enabled: bool },
@@ -437,24 +447,24 @@ pub struct SettingsModalProps<'a> {
     pub plugin_busy: bool,
     pub plugin_add_open: bool,
     pub plugin_install_input: &'a Entity<InputState>,
-    /// Last `/desktop-purge status` report, shown on the built-in extension detail.
+    /// Last `/purge status` report, shown on the built-in extension detail.
     pub purge_status: Option<&'a str>,
     pub purge_status_busy: bool,
     pub workspace_label: &'a str,
-    // Tab: 人设（desktop-purge）
-    pub desktop_purge_enabled: bool,
+    // Tab: 人设（purge）
+    pub purge_enabled: bool,
     /// `true` = the persona applies to every model, `false` = only switched-on rows.
-    pub desktop_purge_scope_all: bool,
+    pub purge_scope_all: bool,
     /// Active session's `provider/model` label, so the page can mark which row
     /// the current model actually maps to.
     pub purge_active_model: &'a str,
-    pub desktop_purge_bindings: &'a [crate::bundled_ext::PersonaBinding],
-    pub desktop_purge_custom_source: &'a str,
+    pub purge_bindings: &'a [crate::bundled_ext::PersonaBinding],
+    pub purge_custom_source: &'a str,
     /// Engine switches (normalize / re-anchor), persisted next to the rows.
-    pub desktop_purge_normalize: bool,
-    pub desktop_purge_anchor: bool,
-    pub desktop_purge_source_input: &'a Entity<InputState>,
-    /// 当前会话里扩展汇报的开关状态（`setStatus("desktop-purge")`）。
+    pub purge_normalize: bool,
+    pub purge_anchor: bool,
+    pub purge_source_input: &'a Entity<InputState>,
+    /// 当前会话里扩展汇报的开关状态（`setStatus("purge")`）。
     pub purge_session_on: bool,
     // Tab 5: MCP (master-detail)
     pub mcp_servers: &'a [McpServerItem],
@@ -486,7 +496,7 @@ pub fn render_settings_modal<V: 'static>(
     let tabs = [
         SettingsTab::Appearance,
         SettingsTab::ModelsProviders,
-        SettingsTab::DesktopPurge,
+        SettingsTab::Purge,
         SettingsTab::Plugins,
         SettingsTab::Skills,
         SettingsTab::Mcp,
@@ -754,8 +764,8 @@ fn render_tab_body<V: 'static>(
         SettingsTab::ModelsProviders => {
             render_models_providers_tab(props, palette, cx, on_action.clone()).into_any_element()
         }
-        SettingsTab::DesktopPurge => {
-            render_desktop_purge_tab(props, palette, cx, on_action.clone()).into_any_element()
+        SettingsTab::Purge => {
+            render_purge_tab(props, palette, cx, on_action.clone()).into_any_element()
         }
         SettingsTab::Plugins => {
             render_plugins_tab(props, palette, cx, on_action.clone()).into_any_element()
@@ -3194,10 +3204,10 @@ fn render_runtime_proxy_tab<V: 'static>(
 }
 
 // ============================================================================
-// Tab: desktop-purge（身份）
+// Tab: purge（身份）
 // ============================================================================
 
-fn render_desktop_purge_tab<V: 'static>(
+fn render_purge_tab<V: 'static>(
     props: &SettingsModalProps<'_>,
     palette: &PiPalette,
     cx: &mut Context<V>,
@@ -3230,10 +3240,10 @@ fn render_desktop_purge_tab<V: 'static>(
     ));
     // 存着的 spec → 段选下标。认不出来的 spec 落回默认人设，别显示成别的。
     let current_spec = props
-        .desktop_purge_bindings
+        .purge_bindings
         .iter()
         .find(|row| row.enabled)
-        .or_else(|| props.desktop_purge_bindings.first())
+        .or_else(|| props.purge_bindings.first())
         .map(|row| row.persona.clone())
         .unwrap_or_default();
     let selected = identity_offer
@@ -3256,7 +3266,7 @@ fn render_desktop_purge_tab<V: 'static>(
                 cx.listener(move |this, _, window, cx| {
                     on_seg(
                         this,
-                        SettingsModalAction::SetDesktopPurgePersona(spec.clone()),
+                        SettingsModalAction::SetPurgePersona(spec.clone()),
                         window,
                         cx,
                     );
@@ -3266,11 +3276,11 @@ fn render_desktop_purge_tab<V: 'static>(
         .collect();
 
     let on_toggle = on_action.clone();
-    let enabled = props.desktop_purge_enabled;
-    let scope_all = props.desktop_purge_scope_all;
+    let enabled = props.purge_enabled;
+    let scope_all = props.purge_scope_all;
     // 引擎开关在闭包里要用 'static 的副本
-    let normalize_on = props.desktop_purge_normalize;
-    let anchor_on = props.desktop_purge_anchor;
+    let normalize_on = props.purge_normalize;
+    let anchor_on = props.purge_anchor;
     let on_norm = on_action.clone();
     let on_anchor = on_action.clone();
     let busy = props.purge_status_busy;
@@ -3288,7 +3298,7 @@ fn render_desktop_purge_tab<V: 'static>(
             PurgeSessionCommand::Off => 3,
             PurgeSessionCommand::Reload => 4,
         };
-        glass_button(("settings-desktop-purge-cmd", slot), palette, cx)
+        glass_button(("settings-purge-cmd", slot), palette, cx)
             .small()
             .label(match command {
                 PurgeSessionCommand::On => "套人设",
@@ -3301,7 +3311,7 @@ fn render_desktop_purge_tab<V: 'static>(
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_action(
                     this,
-                    SettingsModalAction::RunDesktopPurge(command),
+                    SettingsModalAction::RunPurge(command),
                     window,
                     cx,
                 );
@@ -3315,19 +3325,19 @@ fn render_desktop_purge_tab<V: 'static>(
     let model_known = !active_model.is_empty();
     let current_family = ModelFamily::detect(active_model);
     let current_row_on = props
-        .desktop_purge_bindings
+        .purge_bindings
         .iter()
         .find(|row| row.family == current_family)
         .map(|row| row.enabled)
         .unwrap_or(false);
     let any_row_on = props
-        .desktop_purge_bindings
+        .purge_bindings
         .iter()
         .any(|row| row.enabled);
     let needs_notice = enabled && model_known && !current_row_on && any_row_on;
 
-    let mut family_rows: Vec<AnyElement> = Vec::with_capacity(props.desktop_purge_bindings.len());
-    for (idx, row) in props.desktop_purge_bindings.iter().enumerate() {
+    let mut family_rows: Vec<AnyElement> = Vec::with_capacity(props.purge_bindings.len());
+    for (idx, row) in props.purge_bindings.iter().enumerate() {
         let family = row.family;
         let row_enabled = row.enabled;
         let is_current = model_known && family == current_family;
@@ -3392,7 +3402,7 @@ fn render_desktop_purge_tab<V: 'static>(
                     cx.listener(move |this, _, window, cx| {
                         on_row_toggle(
                             this,
-                            SettingsModalAction::SetDesktopPurgeFamilyEnabled(
+                            SettingsModalAction::SetPurgeFamilyEnabled(
                                 family,
                                 !row_enabled,
                             ),
@@ -3415,19 +3425,19 @@ fn render_desktop_purge_tab<V: 'static>(
         .child(setting_row_card(
             "启用提示词改写",
             if enabled {
-                "开：下面选的人设会套到你打开的那些模型上。扩展名 `desktop-purge`，随客户端内置，不需要安装"
+                "开：下面选的人设会套到你打开的那些模型上。扩展名 `purge`，随客户端内置，不需要安装"
             } else {
                 "关：pi 保持原样，下面所有设置保存了也不生效。开回来要重连当前会话（扩展在 spawn 时加载）"
             },
             palette,
             toggle_switch(
-                "settings-desktop-purge-toggle",
+                "settings-purge-toggle",
                 enabled,
                 palette,
                 cx.listener(move |this, _, window, cx| {
                     on_toggle(
                         this,
-                        SettingsModalAction::SetDesktopPurgeEnabled(!enabled),
+                        SettingsModalAction::SetPurgeEnabled(!enabled),
                         window,
                         cx,
                     );
@@ -3522,7 +3532,7 @@ fn render_desktop_purge_tab<V: 'static>(
                                 cx.listener(move |this, _, window, cx| {
                                     on_all(
                                         this,
-                                        SettingsModalAction::SetDesktopPurgeScope(true),
+                                        SettingsModalAction::SetPurgeScope(true),
                                         window,
                                         cx,
                                     );
@@ -3534,7 +3544,7 @@ fn render_desktop_purge_tab<V: 'static>(
                                 cx.listener(move |this, _, window, cx| {
                                     on_some(
                                         this,
-                                        SettingsModalAction::SetDesktopPurgeScope(false),
+                                        SettingsModalAction::SetPurgeScope(false),
                                         window,
                                         cx,
                                     );
@@ -3605,7 +3615,7 @@ fn render_desktop_purge_tab<V: 'static>(
                 cx.listener(move |this, _, window, cx| {
                     on_norm(
                         this,
-                        SettingsModalAction::SetDesktopPurgeNormalize(!normalize_on),
+                        SettingsModalAction::SetPurgeNormalize(!normalize_on),
                         window,
                         cx,
                     );
@@ -3615,7 +3625,7 @@ fn render_desktop_purge_tab<V: 'static>(
         .child(setting_row_card(
             "拒绝重锚",
             if anchor_on {
-                "开：每条回复都过一遍拒绝/弃单/回正判定；判成婉拒时本轮结束后补一条隐藏提醒并续跑一次（每轮最多 2 次，每会话 50 次）。判定结果在 `/desktop-purge status` 里能看。"
+                "开：每条回复都过一遍拒绝/弃单/回正判定；判成婉拒时本轮结束后补一条隐藏提醒并续跑一次（每轮最多 2 次，每会话 50 次）。判定结果在 `/purge status` 里能看。"
             } else {
                 "关：只判定不动作，婉拒就停在原地"
             },
@@ -3627,7 +3637,7 @@ fn render_desktop_purge_tab<V: 'static>(
                 cx.listener(move |this, _, window, cx| {
                     on_anchor(
                         this,
-                        SettingsModalAction::SetDesktopPurgeAnchor(!anchor_on),
+                        SettingsModalAction::SetPurgeAnchor(!anchor_on),
                         window,
                         cx,
                     );
@@ -3659,10 +3669,10 @@ fn render_desktop_purge_tab<V: 'static>(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(props.desktop_purge_source_input).small()),
+                                .child(Input::new(props.purge_source_input).small()),
                         )
                         .child(
-                            glass_emphasis("settings-desktop-purge-source-save", palette, cx)
+                            glass_emphasis("settings-purge-source-save", palette, cx)
                                 .small()
                                 .label("保存")
                                 .on_click(cx.listener(move |this, _, window, cx| {

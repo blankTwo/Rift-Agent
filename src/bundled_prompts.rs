@@ -1,6 +1,6 @@
 //! Persona prompts shipped with the client.
 //!
-//! `desktop-purge` can load a persona from any Markdown file, but asking the
+//! `purge` can load a persona from any Markdown file, but asking the
 //! user to type an absolute path for the common case is pointless. These
 //! prompts are compiled in, written to `<agentDir>/desktop-bundled/prompts/`
 //! when a session spawns, and referenced as `builtin:<id>`.
@@ -60,7 +60,7 @@ pub const PERSONAS: &[BundledPersona] = &[
     },
 ];
 
-/// Spec string stored in the preferences and accepted by `desktop-purge`.
+/// Spec string stored in the preferences and accepted by `purge`.
 pub const SPEC_PREFIX: &str = "builtin:";
 
 pub fn find(id: &str) -> Option<&'static BundledPersona> {
@@ -110,7 +110,7 @@ pub fn ensure_one(agent_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-/// Turn a stored persona spec into what `/desktop-purge source` takes.
+/// Turn a stored persona spec into what `/purge source` takes.
 ///
 /// - `embedded` → the extension's built-in example (no file)
 /// - `custom` → the user's own absolute path, empty means "nothing to load"

@@ -10,11 +10,11 @@ use super::theme::{radius_md, radius_sm, PiPalette, TITLEBAR_HEIGHT};
 pub enum PurgeDrawerAction {
     Close,
     Refresh,
-    /// 向当前会话发 `/desktop-purge on`。
+    /// 向当前会话发 `/purge on`。
     On,
-    /// 向当前会话发 `/desktop-purge bare`：不套人设，只清宿主身份。
+    /// 向当前会话发 `/purge bare`：不套人设，只清宿主身份。
     Bare,
-    /// 向当前会话发 `/desktop-purge off`。
+    /// 向当前会话发 `/purge off`。
     Off,
 }
 
@@ -113,7 +113,7 @@ fn drawer_header<V: 'static>(
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("当前会话的 /desktop-purge status"),
+                        .child("当前会话的 /purge status"),
                 ),
         )
         .child(div().flex_1())

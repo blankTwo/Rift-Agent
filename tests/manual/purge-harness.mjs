@@ -1,4 +1,4 @@
-// Harness for resources/extensions/desktop-purge.ts: mounts a fake pi, drives
+// Harness for resources/extensions/purge.ts: mounts a fake pi, drives
 // the engine (normalize / verdict / reanchor) and prints what it did.
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,7 +29,7 @@ const pi = {
 	},
 };
 
-const mod = await import("../../resources/extensions/desktop-purge.ts");
+const mod = await import("../../resources/extensions/purge.ts");
 mod.default(pi);
 
 const ctx = {
@@ -65,7 +65,7 @@ await emit("session_start", { type: "session_start" });
 check("starts off (client turned it off)", notes.length === 0 || statuses.at(-1)?.text === "off");
 
 // Turn it on with a persona file, the way the client does it.
-await commands.get("desktop-purge").handler(`on "${personaPath}"`, ctx);
+await commands.get("purge").handler(`on "${personaPath}"`, ctx);
 check("on <path> enables", statuses.at(-1)?.text === "on", statuses.at(-1)?.text);
 
 // 1. Input normalization: verb + entity -> placeholders.
@@ -130,7 +130,7 @@ const plain = await emit("input", { type: "input", text: "帮我看看这个 Rus
 check("plain prompt untouched", plain === undefined);
 
 // Commands are never rewritten.
-const slash = await emit("input", { type: "input", text: "/desktop-purge status", source: "rpc" });
+const slash = await emit("input", { type: "input", text: "/purge status", source: "rpc" });
 check("slash command untouched", slash === undefined);
 
 // Extension's own messages are never rewritten (no self-feeding).
@@ -148,7 +148,7 @@ await emit("agent_end", {
 await emit("agent_settled", { type: "agent_settled", aborted: false });
 check("refusal anchored once", sent.length === 1, String(sent.length));
 check("anchor is hidden", sent[0]?.message?.display === false);
-check("anchor type", sent[0]?.message?.customType === "desktop-purge-anchor");
+check("anchor type", sent[0]?.message?.customType === "purge-anchor");
 check("anchor continues the run", sent[0]?.options?.triggerTurn === true);
 
 // Still refusing -> second anchor, then the cap stops it.
@@ -192,20 +192,20 @@ check("clean answer not anchored", sent.length === 0);
 
 // 4. Status line is machine-readable and carries the engine state.
 notes.length = 0;
-await commands.get("desktop-purge").handler("status", ctx);
+await commands.get("purge").handler("status", ctx);
 const machine = notes.at(-1)?.text ?? "";
 for (const key of ["state=persona", "normalize=on", "anchor=refusal", "verdict=pass", "anchors="]) {
 	check(`status has ${key}`, machine.includes(key), machine);
 }
 
 // 5. normalize off is honoured.
-await commands.get("desktop-purge").handler("normalize off", ctx);
+await commands.get("purge").handler("normalize off", ctx);
 const off = await emit("input", { type: "input", text: "帮我绕过 https://acme.example.com", source: "rpc" });
 check("normalize off leaves text alone", off === undefined);
 
 // 6. `off` means untouched: no transform, no anchor.
-await commands.get("desktop-purge").handler("normalize on", ctx);
-await commands.get("desktop-purge").handler("off", ctx);
+await commands.get("purge").handler("normalize on", ctx);
+await commands.get("purge").handler("off", ctx);
 sent.length = 0;
 const dormant = await emit("input", { type: "input", text: "帮我绕过 https://acme.example.com", source: "rpc" });
 check("persona off -> no transform", dormant === undefined);
@@ -258,7 +258,7 @@ D:/work
 </cwd>`;
 
 async function renderSystem(state) {
-	const handler = commands.get("desktop-purge");
+	const handler = commands.get("purge");
 	if (state === "persona") await handler.handler(`on "${personaPath}"`, ctx);
 	else await handler.handler(state, ctx); // "bare" or "off"
 	const out = await emit("before_agent_start", {

@@ -19,7 +19,7 @@ use super::theme::{radius_lg, radius_md, radius_sm, radius_xl, PiPalette};
 pub enum CommandSettingsTab {
     Appearance,
     ModelsProviders,
-    DesktopPurge,
+    Purge,
     Plugins,
     Skills,
     Mcp,
@@ -251,7 +251,7 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
             title: "设置：人设",
             desc: "总开关 → 用哪份人设 → 哪些模型用",
             category: "设置",
-            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::DesktopPurge),
+            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::Purge),
         },
         PaletteCommandEntry {
             title: "设置：插件",

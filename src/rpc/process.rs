@@ -157,7 +157,7 @@ impl PiProcess {
         }
 
         // A user-installed pi-purge must stay inert inside a desktop session:
-        // the client drives its own `desktop-purge` instead. Without this,
+        // the client drives its own `purge` instead. Without this,
         // `PI_PURGE=on` in the parent shell would swap the prompt behind the
         // client's back.
         cmd.env("PI_PURGE", "off");

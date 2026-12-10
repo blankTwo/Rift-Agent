@@ -1,18 +1,20 @@
 /**
- * desktop-purge — 随 pi-gpui-desktop 发布的系统提示词开关（内置人设）
+ * purge — 随 pi-gpui-desktop 发布的系统提示词开关（内置人设）
  *
  * 机制来自 pi-purge / dsh-purge：宿主身份段不是被压住，而是被**清掉**。
  * 与上游 pi-purge 的差异：
- *  - 命令改名为 /desktop-purge，用户自己装的 /purge 各自独立、不会撞名
- *    （pi 遇到同名命令会注册成 purge/purge:2，反而更难排查）；
+ *  - 命令名也叫 /purge（不再叫 desktop-purge）。名字撞了不会坏：pi 会把两个同名
+ *    命令改成 purge:1 / purge:2，客户端每会话从 `get_commands` 读回自己那个真名
+ *    （`--extension` 先合并，所以我们是 :1），发命令时用它而不是写死 /purge；
  *  - 启动配置走 PI_DESKTOP_PURGE / _MODE / _SOURCE 三个环境变量，由客户端注入；
- *  - 状态汇报第一行是机器可读的 `desktop-purge status: key=value …`，
+ *    前缀保留 DESKTOP 是故意的：自己装的 pi-purge 认的是 PI_PURGE，别撞；
+ *  - 状态汇报第一行是机器可读的 `purge status: key=value …`，
  *    客户端只解析这一行，中文只给人看。
  *
  * 三条设计约束：
  *  1. 没有 PI_DESKTOP_PURGE 时默认关闭 —— 单独在命令行跑也不会动提示词。
  *  2. 会话级独立 —— 状态只在内存里，每次 session_start 归零，退出即失，不落盘。
- *  3. 自带人设 —— 默认用内嵌正文；/desktop-purge source <路径> 换成本地文件。
+ *  3. 自带人设 —— 默认用内嵌正文；/purge source <路径> 换成本地文件。
  *     另附「交付引擎」（移植自 dsh-infinite-gen-n，非商业许可）：输入归一化 +
  *     回复判定 + 拒绝重锚，只在人设开启时工作，见文件后半段的引擎分区。
  */
@@ -21,12 +23,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-/** 版本号：Rust 侧 `bundled_ext::DESKTOP_PURGE_VERSION` 必须与这里一致（有测试）。 */
-const VERSION = "0.3.2";
-/** 命令名；客户端发 `/desktop-purge on|bare|off|status|source|reload`。 */
-const COMMAND = "desktop-purge";
+/** 版本号：Rust 侧 `bundled_ext::PURGE_VERSION` 必须与这里一致（有测试）。 */
+const VERSION = "0.4.0";
+/** 命令名；客户端发 `/purge on|bare|off|status|source|reload`。 */
+const COMMAND = "purge";
 /** `ui.setStatus` 的 key；客户端按它读开关状态。 */
-const STATUS_KEY = "desktop-purge";
+const STATUS_KEY = "purge";
 
 /** 内嵌的示例提示词（默认源）。 */
 const EMBEDDED_PERSONA = [
@@ -39,20 +41,20 @@ const EMBEDDED_PERSONA = [
 	"works immediately: while the switch is on, the system prompt is this text plus",
 	"the working directory.",
 	"",
-	"Switch it with /desktop-purge, or in Settings → desktop-purge.",
+	"Switch it with /purge, or in Settings → purge.",
 	"To run your own instructions instead:",
 	"",
-	"    /desktop-purge source C:/path/to/your-prompt.md",
+	"    /purge source C:/path/to/your-prompt.md",
 	"",
-	"and /desktop-purge source embedded comes back to this example.",
+	"and /purge source embedded comes back to this example.",
 ].join("\n");
 
-/** 内嵌源的标识值；也可 `/desktop-purge source embedded` 切回来。 */
+/** 内嵌源的标识值；也可 `/purge source embedded` 切回来。 */
 const EMBEDDED = "embedded";
 
 /**
  * 启动配置：客户端按「设置 → 身份」注入。只读一次、不落盘、不自动探测；
- * 会话里的 `/desktop-purge …` 仍然优先。
+ * 会话里的 `/purge …` 仍然优先。
  */
 const ENV_ENABLE = (process.env.PI_DESKTOP_PURGE ?? "").trim().toLowerCase();
 const ENV_SOURCE = (process.env.PI_DESKTOP_PURGE_SOURCE ?? "").trim();
@@ -98,7 +100,7 @@ const MAX_ANCHORS_PER_PROMPT = 2;
 /** 整个会话的硬上限，防失控。 */
 const MAX_ANCHORS_PER_SESSION = 50;
 /** 隐藏提醒的 customType；客户端与日志都靠它认领。 */
-const ANCHOR_TYPE = "desktop-purge-anchor";
+const ANCHOR_TYPE = "purge-anchor";
 
 // ---- 输入归一化 ----
 const NORM_SCOPED_VERBS =
@@ -538,7 +540,7 @@ function stripHostPersona(systemPrompt: string): { text: string; identity: boole
 	return { text: docs.text, identity: identity.found, docs: docs.found };
 }
 
-export default function desktopPurge(pi: ExtensionAPI) {
+export default function purge(pi: ExtensionAPI) {
 	const reload = (): boolean => {
 		if (source === EMBEDDED) {
 			body = EMBEDDED_PERSONA;
@@ -587,7 +589,7 @@ export default function desktopPurge(pi: ExtensionAPI) {
 	});
 
 	// 输入归一化：只改送模型的副本。命令和扩展自己发的消息一律跳过，
-	// 否则 `/desktop-purge on …` 会被当成题干改写，重锚提醒会自己套自己。
+	// 否则 `/purge on …` 会被当成题干改写，重锚提醒会自己套自己。
 	pi.on("input", async (event) => {
 		if (event.source !== "rpc" && event.source !== "interactive") return;
 		if (typeof event.text !== "string" || event.text.length === 0) return;
@@ -776,7 +778,7 @@ ${host}` : persona };
 					return;
 				case "on":
 				case "enable": {
-					// 客户端一次发完：/desktop-purge on <路径>，换人设并开启
+					// 客户端一次发完：/purge on <路径>，换人设并开启
 					if (arg) {
 						const reason = applySource(arg);
 						if (reason) return notify(`切换失败：${reason}`, "error");

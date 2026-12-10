@@ -247,20 +247,20 @@ pub struct UiPreferences {
     pub font_scale: String,
     pub sidebar_width: Option<f32>,
     pub inspector_width: Option<f32>,
-    /// Master switch for the bundled desktop-purge extension.
-    pub desktop_purge_enabled: bool,
+    /// Master switch for the bundled purge extension.
+    pub purge_enabled: bool,
     /// Path used by rows whose persona is `custom`.
-    pub desktop_purge_source: String,
+    pub purge_source: String,
     /// Per-model-family persona rows. Empty means "use the product defaults".
-    pub desktop_purge_profiles: Vec<PurgeProfilePref>,
+    pub purge_profiles: Vec<PurgeProfilePref>,
     /// Input normalization: swap named entities for placeholders before the model sees them.
-    pub desktop_purge_normalize: bool,
+    pub purge_normalize: bool,
     /// Re-anchor: judge every reply, and continue once when it is a refusal.
-    pub desktop_purge_anchor: bool,
+    pub purge_anchor: bool,
     /// Legacy pre-0.2 switch (`deepseek` | `all` | `none`), migrated on load.
-    pub desktop_purge_scope: String,
+    pub purge_scope: String,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
-    pub desktop_re_handbook: bool,
+    pub re_handbook: bool,
 }
 
 impl Default for UiPreferences {
@@ -270,13 +270,13 @@ impl Default for UiPreferences {
             font_scale: "default".to_string(),
             sidebar_width: None,
             inspector_width: None,
-            desktop_purge_enabled: true,
-            desktop_purge_source: String::new(),
-            desktop_purge_profiles: Vec::new(),
-            desktop_purge_normalize: true,
-            desktop_purge_anchor: true,
-            desktop_purge_scope: "all".to_string(),
-            desktop_re_handbook: true,
+            purge_enabled: true,
+            purge_source: String::new(),
+            purge_profiles: Vec::new(),
+            purge_normalize: true,
+            purge_anchor: true,
+            purge_scope: "all".to_string(),
+            re_handbook: true,
         }
     }
 }
@@ -295,29 +295,35 @@ impl UiPreferences {
         }
         prefs.sidebar_width = read_non_empty_f32(obj, "sidebarWidth");
         prefs.inspector_width = read_non_empty_f32(obj, "inspectorWidth");
-        if let Some(enabled) = obj.get("desktopPurgeEnabled").and_then(|v| v.as_bool()) {
-            prefs.desktop_purge_enabled = enabled;
+        // Keys renamed when the feature dropped its `desktop-` prefix. The new
+        // name wins; the old one is still honoured so an existing
+        // `desktop-ui.json` keeps its switches. Writes only use the new name.
+        let flag = |new: &str, old: &str| renamed(obj, new, old).and_then(|v| v.as_bool());
+        let text = |new: &str, old: &str| renamed(obj, new, old).and_then(|v| v.as_str());
+        let list = |new: &str, old: &str| renamed(obj, new, old).and_then(|v| v.as_array());
+        if let Some(enabled) = flag("purgeEnabled", "desktopPurgeEnabled") {
+            prefs.purge_enabled = enabled;
         }
-        if let Some(scope) = obj.get("desktopPurgeScope").and_then(|v| v.as_str()) {
+        if let Some(scope) = text("purgeScope", "desktopPurgeScope") {
             let scope = scope.trim().to_ascii_lowercase();
             if !scope.is_empty() {
-                prefs.desktop_purge_scope = scope;
+                prefs.purge_scope = scope;
             }
         }
-        if let Some(normalize) = obj.get("desktopPurgeNormalize").and_then(|v| v.as_bool()) {
-            prefs.desktop_purge_normalize = normalize;
+        if let Some(normalize) = flag("purgeNormalize", "desktopPurgeNormalize") {
+            prefs.purge_normalize = normalize;
         }
-        if let Some(on) = obj.get("desktopReHandbook").and_then(|v| v.as_bool()) {
-            prefs.desktop_re_handbook = on;
+        if let Some(on) = flag("reHandbook", "desktopReHandbook") {
+            prefs.re_handbook = on;
         }
-        if let Some(anchor) = obj.get("desktopPurgeAnchor").and_then(|v| v.as_bool()) {
-            prefs.desktop_purge_anchor = anchor;
+        if let Some(anchor) = flag("purgeAnchor", "desktopPurgeAnchor") {
+            prefs.purge_anchor = anchor;
         }
-        if let Some(source) = obj.get("desktopPurgeSource").and_then(|v| v.as_str()) {
-            prefs.desktop_purge_source = source.trim().to_string();
+        if let Some(source) = text("purgeSource", "desktopPurgeSource") {
+            prefs.purge_source = source.trim().to_string();
         }
-        if let Some(profiles) = obj.get("desktopPurgeProfiles").and_then(|v| v.as_array()) {
-            prefs.desktop_purge_profiles = profiles
+        if let Some(profiles) = list("purgeProfiles", "desktopPurgeProfiles") {
+            prefs.purge_profiles = profiles
                 .iter()
                 .filter_map(|entry| {
                     let entry = entry.as_object()?;
@@ -355,34 +361,34 @@ impl UiPreferences {
             obj.insert("inspectorWidth".to_string(), json_f32(width));
         }
         obj.insert(
-            "desktopPurgeEnabled".to_string(),
-            Value::Bool(self.desktop_purge_enabled),
+            "purgeEnabled".to_string(),
+            Value::Bool(self.purge_enabled),
         );
         obj.insert(
-            "desktopPurgeScope".to_string(),
-            Value::String(self.desktop_purge_scope.clone()),
+            "purgeScope".to_string(),
+            Value::String(self.purge_scope.clone()),
         );
         obj.insert(
-            "desktopPurgeNormalize".to_string(),
-            Value::Bool(self.desktop_purge_normalize),
+            "purgeNormalize".to_string(),
+            Value::Bool(self.purge_normalize),
         );
         obj.insert(
-            "desktopPurgeAnchor".to_string(),
-            Value::Bool(self.desktop_purge_anchor),
+            "purgeAnchor".to_string(),
+            Value::Bool(self.purge_anchor),
         );
         obj.insert(
-            "desktopReHandbook".to_string(),
-            Value::Bool(self.desktop_re_handbook),
+            "reHandbook".to_string(),
+            Value::Bool(self.re_handbook),
         );
-        if !self.desktop_purge_source.is_empty() {
+        if !self.purge_source.is_empty() {
             obj.insert(
-                "desktopPurgeSource".to_string(),
-                Value::String(self.desktop_purge_source.clone()),
+                "purgeSource".to_string(),
+                Value::String(self.purge_source.clone()),
             );
         }
-        if !self.desktop_purge_profiles.is_empty() {
+        if !self.purge_profiles.is_empty() {
             let rows = self
-                .desktop_purge_profiles
+                .purge_profiles
                 .iter()
                 .map(|profile| {
                     let mut row = Map::new();
@@ -392,7 +398,7 @@ impl UiPreferences {
                     Value::Object(row)
                 })
                 .collect();
-            obj.insert("desktopPurgeProfiles".to_string(), Value::Array(rows));
+            obj.insert("purgeProfiles".to_string(), Value::Array(rows));
         }
         obj
     }
@@ -427,6 +433,15 @@ pub fn save_ui_prefs(prefs: &UiPreferences) -> Result<()> {
 /// Persist UI preferences to an explicit path atomically.
 pub fn save_ui_prefs_to(path: &Path, prefs: &UiPreferences) -> Result<()> {
     write_json_object_atomic(path, &prefs.to_object(), false)
+}
+
+/// Read a key that was renamed on disk (`desktopPurge*` -> `purge*`).
+///
+/// The new name wins; the old one is still honoured so an existing
+/// `desktop-ui.json` keeps its switches after the rename. Writes only ever use
+/// the new name, so the old keys disappear on the next save.
+fn renamed<'a>(obj: &'a Map<String, Value>, new: &str, old: &str) -> Option<&'a Value> {
+    obj.get(new).or_else(|| obj.get(old))
 }
 
 fn read_non_empty_f32(obj: &Map<String, Value>, key: &str) -> Option<f32> {
@@ -2490,26 +2505,26 @@ mod tests {
     }
 
     #[test]
-    fn desktop_purge_prefs_round_trip_and_defaults() {
+    fn purge_prefs_round_trip_and_defaults() {
         let dir = TempDir::new("ui-prefs");
         let path = dir.path().join(DESKTOP_UI_FILE);
 
         // Missing file -> product defaults: extension installed, every row off.
         let defaults = load_ui_prefs_from(&path);
-        assert!(defaults.desktop_purge_enabled);
-        assert!(defaults.desktop_purge_source.is_empty());
-        assert!(defaults.desktop_purge_profiles.is_empty());
-        assert_eq!(defaults.desktop_purge_scope, "all");
+        assert!(defaults.purge_enabled);
+        assert!(defaults.purge_source.is_empty());
+        assert!(defaults.purge_profiles.is_empty());
+        assert_eq!(defaults.purge_scope, "all");
         // The engine ships on: normalize + re-anchor are part of the product.
-        assert!(defaults.desktop_purge_normalize);
-        assert!(defaults.desktop_purge_anchor);
+        assert!(defaults.purge_normalize);
+        assert!(defaults.purge_anchor);
 
         let prefs = UiPreferences {
-            desktop_purge_enabled: false,
-            desktop_purge_source: "C:/prompts/me.md".to_string(),
-            desktop_purge_normalize: false,
-            desktop_purge_anchor: false,
-            desktop_purge_profiles: vec![
+            purge_enabled: false,
+            purge_source: "C:/prompts/me.md".to_string(),
+            purge_normalize: false,
+            purge_anchor: false,
+            purge_profiles: vec![
                 PurgeProfilePref {
                     family: "deepseek".to_string(),
                     enabled: true,
@@ -2531,13 +2546,52 @@ mod tests {
         obj.insert("theme".to_string(), Value::String("dark".to_string()));
         fs::write(&path, serde_json::to_string_pretty(&Value::Object(obj)).unwrap()).unwrap();
         let merged = load_ui_prefs_from(&path);
-        assert!(!merged.desktop_purge_enabled);
-        assert_eq!(merged.desktop_purge_source, "C:/prompts/me.md");
-        assert_eq!(merged.desktop_purge_profiles.len(), 2);
+        assert!(!merged.purge_enabled);
+        assert_eq!(merged.purge_source, "C:/prompts/me.md");
+        assert_eq!(merged.purge_profiles.len(), 2);
         assert_eq!(
-            merged.desktop_purge_profiles[1].persona, "custom",
+            merged.purge_profiles[1].persona, "custom",
             "unknown keys must not reset ours"
         );
+    }
+
+    #[test]
+    fn pre_rename_keys_are_still_honoured() {
+        // `desktop-ui.json` written before the rename used the `desktopPurge*`
+        // prefix. Reading it must not silently reset every switch.
+        let dir = TempDir::new("ui-prefs-legacy");
+        let path = dir.path().join(DESKTOP_UI_FILE);
+        let legacy = serde_json::json!({
+            "darkMode": true,
+            "desktopPurgeEnabled": false,
+            "desktopPurgeSource": "C:/prompts/old.md",
+            "desktopPurgeNormalize": false,
+            "desktopPurgeAnchor": false,
+            "desktopPurgeScope": "deepseek",
+            "desktopReHandbook": false,
+            "desktopPurgeProfiles": [
+                { "family": "DeepSeek", "enabled": true, "persona": "builtin:default" }
+            ]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let prefs = load_ui_prefs_from(&path);
+        assert!(prefs.dark_mode);
+        assert!(!prefs.purge_enabled);
+        assert_eq!(prefs.purge_source, "C:/prompts/old.md");
+        assert!(!prefs.purge_normalize);
+        assert!(!prefs.purge_anchor);
+        assert_eq!(prefs.purge_scope, "deepseek");
+        assert!(!prefs.re_handbook);
+        assert_eq!(prefs.purge_profiles.len(), 1);
+        assert_eq!(prefs.purge_profiles[0].family, "deepseek");
+
+        // Saving rewrites them under the new names and drops the old ones.
+        save_ui_prefs_to(&path, &prefs).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"purgeEnabled\""));
+        assert!(!raw.contains("desktopPurge"));
+        assert_eq!(load_ui_prefs_from(&path), prefs);
     }
 
     #[test]

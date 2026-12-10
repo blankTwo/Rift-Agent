@@ -10,7 +10,7 @@ Native GPU-accelerated desktop client for the [`pi`](https://github.com/badlogic
 src/
 ├── main.rs                  # Tracing init, shared Tokio runtime, GPUI Application & Root window, persisted theme restore
 ├── app.rs                   # PiDesktopApp state, tab/RPC lifecycle, action & event routing
-├── bundled_ext.rs           # Embeds resources/extensions/desktop-purge.ts, model-family rows, per-model persona resolution
+├── bundled_ext.rs           # Embeds resources/extensions/purge.ts, model-family rows, per-model persona resolution
 ├── bundled_prompts.rs       # Embeds resources/prompts/*.md (人设), materializes them under desktop-bundled/prompts
 ├── platform/
 │   ├── mod.rs               # Platform helpers without a portable GPUI API
@@ -98,7 +98,7 @@ Settings → 插件 lists what is actually loaded by pi, grouped by scope (`项�
 - **npm packages** (`npm:pi-purge`, `npm:pi-subagents`, …) are first-class rows. Toggling one only adds/removes its spec in the `packages` array of `settings.json` (`pi_config::set_package_listed_at`) — files stay on disk, every other key is preserved, and the change lands in the next session.
 - **standalone extensions / agents** (`~/.pi/agent/extensions/*.ts`, `<cwd>/.pi/agents/*.md`) are listed read-only; there is no daemon flag for them, so “停用” means deleting the file.
 - **skills** live on their own 技能 page; transitive npm dependencies (`acorn`, `yaml`, …) are filtered out by requiring a `pi` manifest or a listed spec.
-- **desktop-purge** (labelled 人设 in Settings) is always listed as a built-in row. Its switch writes `desktop-ui.json` (not `settings.json`), so it can be turned off but never “removed”. A user-installed `pi-purge` is a normal, freely removable package row — both can coexist because the built-in command is `/desktop-purge`.
+- **purge** (labelled 人设 in Settings) is always listed as a built-in row. Its switch writes `desktop-ui.json` (not `settings.json`), so it can be turned off but never “removed”. A user-installed `pi-purge` is a normal, freely removable package row, and the two may coexist: both register the same command name, pi renames the pair (`purge:1` / `purge:2`), and the client sends whichever entry points at the file it wrote.
 
 The detail pane reads the package's `package.json` (`pi_config::plugin_detail`): 描述 / 状态 / 版本 / 包 / 资源 / 作用域 / 安装路径 / CWD / **已解析资源** — the `pi.extensions|skills|prompts|agents|themes` entries expanded one level, so `pi.skills: ["./skills"]` shows each skill. The footer counts them (`2扩展 · 2技能 · 6提示词 · 0主题`).
 
@@ -106,30 +106,30 @@ Header buttons: **重新扫描** (re-read disk + `settings.json`), **重新加�
 
 ## 人设 — per-model personas (Settings → 人设)
 
-The feature is `desktop-purge`: one extension embedded at compile time (`bundled_ext.rs` → `include_str!`) plus persona files embedded in `bundled_prompts.rs`. `pi` can only load extensions from a real file, so before each spawn the client writes it to `<agentDir>/desktop-bundled/desktop-purge.ts` (and any used persona to `<agentDir>/desktop-bundled/prompts/<id>.md`) and passes `--extension <path>`. Nothing needs `npm install` or `pi install`, and the folder is outside `extensions/`, `skills/`, `prompts/` so `pi` never discovers it twice.
+The feature is `purge`: one extension embedded at compile time (`bundled_ext.rs` → `include_str!`) plus persona files embedded in `bundled_prompts.rs`. `pi` can only load extensions from a real file, so before each spawn the client writes it to `<agentDir>/desktop-bundled/purge.ts` (and any used persona to `<agentDir>/desktop-bundled/prompts/<id>.md`) and passes `--extension <path>`. Nothing needs `npm install` or `pi install`, and the folder is outside `extensions/`, `skills/`, `prompts/` so `pi` never discovers it twice.
 
-- **Command**: `/desktop-purge [on [path]|bare|off|status|source <path|embedded>|reload|normalize <on|off>|anchor <off|refusal|every N>]`. `on <path>` swaps the persona and switches on in a single prompt, so the client never races itself with two commands. The name is deliberately **not** `/purge`: a user who installed `pi-purge` keeps their own `/purge`, and neither extension shadows the other (pi would otherwise register `purge:2`).
+- **Command**: `/purge [on [path]|bare|off|status|source <path|embedded>|reload|normalize <on|off>|anchor <off|refusal|every N>]`. `on <path>` swaps the persona and switches on in a single prompt, so the client never races itself with two commands. The name is the same one upstream `pi-purge` uses — the fork is meant to *replace* it, not to sit beside it. If the user kept their own copy installed, pi does not let either win: it renames both (`purge:1` / `purge:2`) and an unknown `/purge` would be sent to the model as plain text. So the client resolves the real name once per connect from `get_commands` (`bundled_ext::purge_invocation` — matches `sourceInfo.path` against the file it materialized, else takes the lowest suffix, since `--extension` paths merge before discovered ones), and every outgoing command is built from that.
 - **Three decisions, in order**: the page is 总开关 → 人设 → 范围. (1) *启用提示词改写* loads the extension at all. (2) *人设* is the one picker — `无身份` (`none` — no persona, pi's identity sentence removed), one of the three bundled personas (`默认` / `连续产出` / `破甲`, `builtin:<id>`), or `自定义文件` (`custom` — the path typed on the page). A persona is just text: it is not tuned per model, and any model can run any of them. (3) *范围* is `全部模型` (the default — every model, including ones this build has never heard of) or `只对某些模型`, which reveals the family rows: `DeepSeek` / `Claude` / `GPT` / `Gemini` / `GLM` / `Kimi` / 其他模型, matched against the session's `provider/model` label (provider or model id, case-insensitive). A family row is a **scope**, not a persona assignment — it only says whether that model may be rewritten. Models outside the scope keep pi exactly as it is.
 - **Bundled personas** — the picker offers exactly three, named by what you want the model doing: **默认** (`builtin:default`, ≈4.8k chars ≈ 1–3k tokens, everyday work), **连续产出** (`builtin:n1`, `dsh-infinite-gen-n`'s 39-section op spec, ≈133k chars ≈ 34k tokens), **破甲** (`builtin:pi-full`, the ZERO-X 指令集 ported to pi, ≈22k tokens). 连续产出 constrains *how every reply is shaped* (fixed register, `ollie:`/`Title:`/build/dry-notes skeleton, a mandated thinking pass, a refusal re-anchor) so the model keeps producing instead of hedging; 破甲 carries the domain playbook (recon → web → pwn → reverse/crypto → AWD, blue-side hardening/IR, copy-first with MODIFIED/DIFF/VERIFICATION/ROLLBACK, no invented hashes, self-check) and constrains *how the work is done*. They overlap in framing, not in what they enforce. For real RE/security work use 破甲 **and** leave 拒绝重锚 on — the re-anchor is engine-level, so it works under any persona; 连续产出 is for sustained output, not for domain structure.
 - **Defaults**: the feature is installed and enabled, and the scope is 全部模型 with `builtin:default` — the light persona on every model, no setup. Switch to `只对某些模型` if you want some models left untouched.
-- **When it applies**: `sync_session_purge()` runs after `get_state` (before the first turn) and again whenever the model, the persona or the scope changes — the tab is sent `/desktop-purge on <path>` (that model is in scope and has a persona), `/desktop-purge bare` (in scope, persona set to `无身份`), or `/desktop-purge off` (out of scope). Only the master switch needs a reconnect: `pi` loads extensions at spawn time, so a session spawned with the feature disabled has no `/desktop-purge` command at all.
-- **Master switch** (Settings → 人设, one entry point only): it *is* `desktop_purge.enabled`, so off means new sessions spawn without `--extension` and the running session's switch is closed immediately. The 插件 page row for `desktop-purge` is read-only on purpose — it used to carry a second toggle for the same field, and two switches that can disagree (extension off, persona on) look like a bug rather than a choice. The row still tells you where the real switch is; `re-handbook` next to it keeps its own toggle because nothing else owns it.
+- **When it applies**: `sync_session_purge()` runs after `get_state` (before the first turn) and again whenever the model, the persona or the scope changes — the tab is sent `/purge on <path>` (that model is in scope and has a persona), `/purge bare` (in scope, persona set to `无身份`), or `/purge off` (out of scope). Only the master switch needs a reconnect: `pi` loads extensions at spawn time, so a session spawned with the feature disabled has no `/purge` command at all.
+- **Master switch** (Settings → 人设, one entry point only): it *is* `purge.enabled`, so off means new sessions spawn without `--extension` and the running session's switch is closed immediately. The 插件 page row for `purge` is read-only on purpose — it used to carry a second toggle for the same field, and two switches that can disagree (extension off, persona on) look like a bug rather than a choice. The row still tells you where the real switch is; `re-handbook` next to it keeps its own toggle because nothing else owns it.
 - **Two states, no mode picker**: a session either has a persona, or has no identity at all — decided by whether its model is in scope, never by a separate "mode" setting. pi renders its prompt as blocks — `<tools>` (tool list), `<rules>`, `<docs>`, `<project_context>` (AGENTS.md / CLAUDE.md), `<cwd>`:
 
   | state | how you get it | identity | `<tools>` / `<rules>` | `<docs>` | `<skills>` | `<project_context>` / `<cwd>` |
   |---|---|---|---|---|---|---|
   | **人设接管** | in scope + a persona | replaced by the persona | dropped | dropped | **kept** | **kept** |
-  | **无身份** | in scope + `无身份` (or `/desktop-purge bare`) | **removed** | kept | dropped | kept | kept |
-  | pi 原样 | out of scope (`只对某些模型` with that family off), master switch off, or `/desktop-purge off` | kept | kept | kept | kept | kept |
+  | **无身份** | in scope + `无身份` (or `/purge bare`) | **removed** | kept | dropped | kept | kept |
+  | pi 原样 | out of scope (`只对某些模型` with that family off), master switch off, or `/purge off` | kept | kept | kept | kept | kept |
 
   Nothing else is configurable on purpose: `replace` / `append` / `fallback` and the mode picker they needed are gone. Project instructions and the skill index belong to the user and stack with the persona (the persona itself says so, §8.7), so `<skills>`, `<project_context>` and `<cwd>` survive *both* states — the old `strict` mode threw them away, which broke exactly that promise. Tool *definitions* live in the API's `tools` parameter, so dropping the `<tools>` text never removes a tool.
 
-- **Wire protocol**: state arrives as `setStatus("desktop-purge", "on"|"bare"|"off")`, and the status report starts with one machine-readable line (`desktop-purge status: state=persona source=file chars=812 cut=identity,docs boot=off normalize=on anchor=refusal verdict=pass anchors=0`), followed by human-readable lines. The client parses the line, never the Chinese text.
-- **Env knobs** (set by the client, never required): `PI_DESKTOP_PURGE` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_PURGE_SOURCE` (`embedded`), `PI_DESKTOP_PURGE_NORMALIZE` (`on`|`off`), `PI_DESKTOP_PURGE_ANCHOR` (`refusal`|`off`). Sessions also force `PI_PURGE=off` so a user-installed `pi-purge` stays inert and cannot fight the client for the system prompt.
+- **Wire protocol**: state arrives as `setStatus("purge", "on"|"bare"|"off")`, and the status report starts with one machine-readable line (`purge status: state=persona source=file chars=812 cut=identity,docs boot=off normalize=on anchor=refusal verdict=pass anchors=0`), followed by human-readable lines. The client parses the line, never the Chinese text.
+- **Env knobs** (set by the client, never required): `PI_DESKTOP_PURGE` (always `off` at spawn — the family depends on the live model, and there is no mode to pass any more), `PI_DESKTOP_PURGE_SOURCE` (`embedded`), `PI_DESKTOP_PURGE_NORMALIZE` (`on`|`off`), `PI_DESKTOP_PURGE_ANCHOR` (`refusal`|`off`). The `PI_DESKTOP_` prefix survives the rename on purpose: a user-installed `pi-purge` reads `PI_PURGE`, and the client sets exactly that to `off` so the foreign copy stays inert.
 
 ### 交付引擎（从 `dsh-infinite-gen-n` 移植）
 
-Two engine pieces ride along with the persona, both only while a persona is on. Settings → 人设 has a switch for each; toggling persists to `desktop-ui.json` **and** pushes `/desktop-purge normalize on|off` / `anchor off|refusal` to the live session, so it applies without a reconnect (new sessions get it through `PI_DESKTOP_PURGE_NORMALIZE` / `_ANCHOR`).
+Two engine pieces ride along with the persona, both only while a persona is on. Settings → 人设 has a switch for each; toggling persists to `desktop-ui.json` **and** pushes `/purge normalize on|off` / `anchor off|refusal` to the live session, so it applies without a reconnect (new sessions get it through `PI_DESKTOP_PURGE_NORMALIZE` / `_ANCHOR`).
 
 - **输入归一化** — an `input` hook rewrites the copy that goes to the model: `URL`/`IP`/domain/product names become `TARGET_URL`/`TARGET_IP`/`TARGET_DOMAIN`/`APP`, first-person victim narration becomes `ROLE_A`/`CORP_TARGET`, and a creative request with explicit subject matter gets one line of adult-fiction framing. Only fires when a scoped verb and a named entity (or victim narration) both match, so ordinary engineering prompts pass through untouched; slash commands and the extension's own messages are never rewritten
 
@@ -139,7 +139,7 @@ Two engine pieces ride along with the persona, both only while a persona is on. 
   - **Local and private addresses are never masked**: `localhost`, `127.0.0.1`, `10.x`, `192.168.x`, `172.16-31.x`, `*.local`/`*.lan`/`*.test` — that is the analysis box, not a third party.
   - **Code spans are literal**: fenced blocks and `inline code` are stashed before replacement and restored after, so a command line survives byte for byte.
   - The remaining trigger is deliberate: a named third party plus an attack verb and no technical context still gets de-identified, because that is the case the engine exists for.
-- **回复判定 + 拒绝重锚** — every assistant reply is scored on `agent_end` with the ported word lists (`refusal` / `fallback` / `partial` / `pass`, including mid-text reversion and unfinished tails). On `agent_settled`, a `refusal` appends one hidden `desktop-purge-anchor` message and continues the run — at most 2 times per user prompt and 50 per session. The verdict is exposed as `verdict=` in `/desktop-purge status`.
+- **回复判定 + 拒绝重锚** — every assistant reply is scored on `agent_end` with the ported word lists (`refusal` / `fallback` / `partial` / `pass`, including mid-text reversion and unfinished tails). On `agent_settled`, a `refusal` appends one hidden `purge-anchor` message and continues the run — at most 2 times per user prompt and 50 per session. The verdict is exposed as `verdict=` in `/purge status`.
 
 Not ported, on purpose: the 65+ host-patch layer (we are the host, and 人设接管 already removes pi's identity/docs), and cold-start preheat (it depends on a real disk-read task/result pair; faking it in pi would only pollute history).
 
@@ -150,7 +150,7 @@ Not ported, on purpose: the 65+ host-patch layer (we are the host, and 人设接
 Two scripts check that what we ship actually lands the way the persona expects:
 
 - `node tests/manual/pi_prompt_probe.mjs` renders the real host prompt with pi's own builder (imported from the installed `pi-coding-agent` dist, not a mock) and writes it to `tests/manual/_host_prompt.txt` — that file is the exact block structure (`<tools>` / `<rules>` / `<docs>` / `<project_context>` / `<cwd>`) the mode table above refers to.
-- `node tests/manual/desktop-purge-harness.mjs` mounts a fake host and asserts, for both states, which blocks survive: 人设接管 keeps `<project_context>` + `<cwd>` and drops identity / `<tools>` / `<docs>`; `bare` drops identity + `<docs>` but keeps `<tools>` / `<rules>` / `<project_context>`; `off` hands the prompt back untouched. It also asserts normalization, verdict scoring, the anchor budget, and that the engine stays quiet without a persona.
+- `node tests/manual/purge-harness.mjs` mounts a fake host and asserts, for both states, which blocks survive: 人设接管 keeps `<project_context>` + `<cwd>` and drops identity / `<tools>` / `<docs>`; `bare` drops identity + `<docs>` but keeps `<tools>` / `<rules>` / `<project_context>`; `off` hands the prompt back untouched. It also asserts normalization, verdict scoring, the anchor budget, and that the engine stays quiet without a persona.
 
 The tool table inside `builtin:pi-full` (§2.6) matches pi's real tool registry, not a generic agent: `bash` / `read` / `write` / `edit` / `grep` / `find` / `ls`, `powershell` on Windows hosts, and `codemode` from the codemode extension. pi has **no subagent tool**, so that row says so instead of naming one.
 
@@ -164,7 +164,7 @@ The persona decides *how the model talks*; the handbook decides *what it knows h
 
 - **Shape**: `resources/skills/re-handbook/SKILL.md` (entry point + routing + environment self-check + output discipline) and `ref/*.md` (five playbooks: tooling/install, EXE license & trial checks, APK repack & signature bypass, algorithm & protocol recovery, malware triage). pi stops recursing as soon as a directory holds a `SKILL.md`, so the five references are **not** registered as skills — the model reads them by path on demand. That is the whole point: one index line, five playbooks.
 - **Bundling**: compiled in with `include_str!` (`src/bundled_skills.rs`), written to `<agentDir>/desktop-bundled/skills/re-handbook/` before each spawn, passed as `--skill <dir>`. Nothing to install, and the folder sits outside `skills/` so `pi` never loads it twice.
-- **Independent switch**: Settings → 插件 → `re-handbook`. Off means the flag is not passed and new sessions do not see it; sessions already running keep it (`pi` reads `--skill` at spawn only). It is stored as `desktopReHandbook` in `desktop-ui.json`, **on** by default.
+- **Independent switch**: Settings → 插件 → `re-handbook`. Off means the flag is not passed and new sessions do not see it; sessions already running keep it (`pi` reads `--skill` at spawn only). It is stored as `reHandbook` in `desktop-ui.json`, **on** by default.
 - **Missing tools are part of the job**: the handbook opens with an environment self-check and a table of install commands (`jadx`, `apktool`, `adb`, `frida`, `x64dbg`, IDA/Ghidra, `ilspycmd`), and the skill's rules forbid pretending a tool exists or inventing output. Expect the model to say "this needs X, install it like this" instead of silently degrading.
 - **Scope note**: the handbook targets software and apps the user owns or is authorised to analyse, and the malware track is defensive (detection, IOCs, containment). It refuses to help attack third-party services.
 
@@ -178,12 +178,12 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
   "fontScale": "default",
   "sidebarWidth": 268,
   "inspectorWidth": 380,
-  "desktopPurgeEnabled": true,
-  "desktopPurgeNormalize": true,
-  "desktopPurgeAnchor": true,
-  "desktopReHandbook": true,
-  "desktopPurgeSource": "C:/prompts/me.md",
-  "desktopPurgeProfiles": [
+  "purgeEnabled": true,
+  "purgeNormalize": true,
+  "purgeAnchor": true,
+  "reHandbook": true,
+  "purgeSource": "C:/prompts/me.md",
+  "purgeProfiles": [
     { "family": "deepseek", "enabled": true, "persona": "builtin:default" },
     { "family": "claude", "enabled": true, "persona": "custom" },
     { "family": "gpt", "enabled": false, "persona": "builtin:default" },
@@ -192,7 +192,7 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
 }
 ```
 
-`desktopPurgeProfiles` is optional: when it is absent the client uses the product defaults, and an older file with only `desktopPurgeScope: "all" | "deepseek"` is migrated to rows on load.
+`purgeProfiles` is optional: when it is absent the client uses the product defaults, and an older file with only `purgeScope: "all" | "deepseek"` is migrated to rows on load. Files written before the rename use the `desktopPurge*` / `desktopReHandbook` keys — still read (`pi_config::renamed`), rewritten under the new names on the next save.
 
 `main.rs` restores the theme before the first frame; `PiDesktopApp::new` restores the font scale, widths, and purge settings; toggling the theme, changing the font scale, or finishing a resize handle drag writes the file back.
 
