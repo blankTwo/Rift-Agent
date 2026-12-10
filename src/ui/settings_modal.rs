@@ -3356,19 +3356,24 @@ fn render_runtime_proxy_tab<V: 'static>(
                             }),
                         )),
                 )
-                .when(props.proxy_enabled, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(props.proxy_url_input).small()),
-                            )
-                            .child(
+                // The address field is always on screen. It used to appear only
+                // once the switch was on, but the switch refuses to turn on
+                // without an address — so a profile with no `httpProxy` had no way
+                // to enter one at all, and the "请先填写代理地址" toast focused an
+                // input that was not rendered.
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(props.proxy_url_input).small()),
+                        )
+                        .when(props.proxy_enabled, |this| {
+                            this.child(
                                 glass_emphasis("settings-proxy-save-btn", palette, cx)
                                     .small()
                                     .label("保存代理")
@@ -3380,9 +3385,9 @@ fn render_runtime_proxy_tab<V: 'static>(
                                             cx,
                                         );
                                     })),
-                            ),
-                    )
-                }),
+                            )
+                        }),
+                ),
         )
         // Agent Runtime & ~/.pi/agent path
         .child(
