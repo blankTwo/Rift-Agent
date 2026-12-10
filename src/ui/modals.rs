@@ -333,10 +333,11 @@ fn palette_rows<'a>(
         .map(PaletteRow::from)
         .collect();
 
+    // No `.take(n)` here: the list scrolls, and a silent cap reads as "this is
+    // all that matched" — a workspace you have but cannot see is unreachable.
     let workspaces: Vec<PaletteRow> = workspaces
         .iter()
         .filter(|w| workspace_matches(w, q))
-        .take(8)
         .map(|w| PaletteRow {
             title: format!("切换到工作区：{}", w.name),
             desc: w.subtitle.clone(),
@@ -348,7 +349,6 @@ fn palette_rows<'a>(
     let forks: Vec<PaletteRow> = fork_points
         .iter()
         .filter(|f| fork_point_matches(f, q))
-        .take(8)
         .map(|f| PaletteRow {
             title: format!("从这里分叉：{}", f.title),
             desc: f.subtitle.clone(),
@@ -364,7 +364,6 @@ fn palette_rows<'a>(
                 || s.title.to_ascii_lowercase().contains(q)
                 || s.subtitle.to_ascii_lowercase().contains(q)
         })
-        .take(8)
         .collect();
 
     (commands, settings, workspaces, forks, sessions)

@@ -6142,10 +6142,14 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
         depth: usize,
         leaf_id: Option<&str>,
         out: &mut Vec<TreeRow>,
+        hidden: &mut usize,
     ) {
         for node in nodes {
-            if out.len() >= MAX_ROWS {
-                return;
+            // Keep walking past the cap so the count of what is not on screen is
+            // real; a tree that just stops looks like a complete tree.
+            let visible = out.len() < MAX_ROWS;
+            if !visible {
+                *hidden += 1;
             }
             let entry_id = node
                 .get("id")
@@ -6183,31 +6187,65 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
                 .and_then(|m| m.get("role"))
                 .and_then(|r| r.as_str())
                 == Some("user");
-            out.push(TreeRow {
-                is_current: leaf_id == Some(entry_id.as_str()),
-                entry_id,
-                forkable,
-                depth,
-                label: kind,
-                detail: preview_text(&detail, 70),
-                is_leaf: children.is_empty(),
-            });
+            if visible {
+                out.push(TreeRow {
+                    is_current: leaf_id == Some(entry_id.as_str()),
+                    entry_id,
+                    forkable,
+                    depth,
+                    label: kind,
+                    detail: preview_text(&detail, 70),
+                    is_leaf: children.is_empty(),
+                });
+            }
 
             if !children.is_empty() {
-                walk(&children, depth + 1, leaf_id, out);
+                walk(&children, depth + 1, leaf_id, out, hidden);
             }
         }
     }
 
     let mut out = Vec::new();
-    walk(tree, 0, leaf_id, &mut out);
+    let mut hidden = 0usize;
+    walk(tree, 0, leaf_id, &mut out, &mut hidden);
+    if hidden > 0 {
+        out.push(TreeRow {
+            entry_id: String::new(),
+            forkable: false,
+            depth: 0,
+            label: "截断".to_string(),
+            detail: format!("… 还有 {} 个条目未显示（只列出前 {MAX_ROWS} 个）", hidden),
+            is_leaf: true,
+            is_current: false,
+        });
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_items_from_rpc_messages, parse_rift_status};
+    use super::{chat_items_from_rpc_messages, flatten_session_tree, parse_rift_status};
     use crate::ui::chat_view::{ChatItem, ToolStatus};
+
+    #[test]
+    fn a_tree_longer_than_the_cap_says_how_much_is_missing() {
+        let nodes: Vec<serde_json::Value> = (0..412)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("entry-{i}"),
+                    "type": "message",
+                    "message": { "role": "assistant", "content": "x" },
+                })
+            })
+            .collect();
+        let rows = flatten_session_tree(&nodes, None);
+        // 400 real rows plus the note about the rest.
+        assert_eq!(rows.len(), 401);
+        let last = rows.last().unwrap();
+        assert!(last.entry_id.is_empty(), "the note is not a forkable entry");
+        assert!(!last.forkable);
+        assert!(last.detail.contains("12"), "{}", last.detail);
+    }
 
     #[test]
     fn reloading_the_transcript_keeps_tool_cards_and_thinking() {
