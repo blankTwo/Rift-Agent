@@ -29,6 +29,9 @@ pub enum CommandSettingsTab {
 #[derive(Clone, Debug)]
 pub struct CommandPaletteSession {
     pub id: String,
+    /// The session's own workspace, carried from the scan that found the file so
+    /// opening it does not have to re-read and re-parse the file first.
+    pub cwd: String,
     pub title: String,
     pub subtitle: String,
 }
@@ -53,7 +56,10 @@ pub struct CommandPaletteForkPoint {
 pub enum CommandPaletteAction {
     Close,
     NewSession,
-    OpenSession(String),
+    OpenSession {
+        path: String,
+        cwd: String,
+    },
     ToggleTheme,
     ToggleInspector,
     ToggleSidebar,
@@ -399,7 +405,10 @@ pub fn command_palette_filtered_items(
     actions.extend(
         sessions
             .into_iter()
-            .map(|s| CommandPaletteAction::OpenSession(s.id.clone())),
+            .map(|s| CommandPaletteAction::OpenSession {
+                path: s.id.clone(),
+                cwd: s.cwd.clone(),
+            }),
     );
     actions
 }
@@ -628,6 +637,7 @@ pub fn render_command_palette<V: 'static>(
                                         let is_selected =
                                             total_items > 0 && (session_offset + idx) == active_idx;
                                         let sess_id = sess.id.clone();
+                                        let sess_cwd = sess.cwd.clone();
                                         let on_pick = on_action.clone();
                                         div()
                                             .id(("palette-sess", idx))
@@ -652,9 +662,10 @@ pub fn render_command_palette<V: 'static>(
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 on_pick(
                                                     this,
-                                                    CommandPaletteAction::OpenSession(
-                                                        sess_id.clone(),
-                                                    ),
+                                                    CommandPaletteAction::OpenSession {
+                                                        path: sess_id.clone(),
+                                                        cwd: sess_cwd.clone(),
+                                                    },
                                                     window,
                                                     cx,
                                                 );

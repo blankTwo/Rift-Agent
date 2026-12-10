@@ -801,25 +801,54 @@ impl RiftAgentApp {
             return;
         }
 
-        let title = store::parse_session_file(&session_path)
-            .map(|s| s.display_title().to_string())
-            .unwrap_or_else(|| "历史会话".to_string());
-        let mut tab = TabSession::new(
+        // The tab opens immediately with a placeholder title: parsing a session
+        // file and reading its transcript are disk-bound and used to run inline,
+        // freezing the window for as long as the biggest session took.
+        let tab = TabSession::new(
             cwd,
-            title,
+            "历史会话".to_string(),
             Some(session_path.clone()),
             &self.default_model_label,
             self.default_thinking,
         );
-        // Cheap local preview so the pane is never blank; `connect_tab_rpc` then
-        // replaces it with the authoritative `get_messages` transcript.
-        tab.messages = load_session_preview_messages(&session_path);
         let id = tab.id.clone();
         self.tabs.push(tab);
         self.active_tab_id = id.clone();
         self.connect_tab_rpc(id.clone(), cx);
-        self.refresh_tab_workspace(id, cx);
+        self.refresh_tab_workspace(id.clone(), cx);
         cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let path_for_read = session_path;
+        rt.spawn(async move {
+            let title =
+                store::parse_session_file(&path_for_read).map(|s| s.display_title().to_string());
+            let preview = load_session_preview_messages(&path_for_read);
+            let _ = tx.send((title, preview));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((title, preview)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                let Some(tab) = app.tab_by_id_mut(&id) else {
+                    return;
+                };
+                if let Some(title) = title {
+                    if tab.title == "历史会话" {
+                        tab.title = title;
+                    }
+                }
+                // `connect_tab_rpc` replays the authoritative transcript; the
+                // local preview only fills the gap before that lands.
+                if tab.messages.is_empty() {
+                    tab.messages = preview;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn reconnect_active_tab(&mut self, cx: &mut Context<Self>) {
@@ -2884,12 +2913,13 @@ impl RiftAgentApp {
                 let cwd = self.active_tab().cwd.clone();
                 self.open_new_tab(cwd, cx);
             }
-            CommandPaletteAction::OpenSession(path_str) => {
-                let path_buf = PathBuf::from(&path_str);
-                match store::parse_session_file(&path_buf) {
-                    Some(info) => self.open_session_tab(PathBuf::from(info.cwd), path_buf, cx),
-                    None => self.open_session_tab(self.active_tab().cwd.clone(), path_buf, cx),
-                }
+            CommandPaletteAction::OpenSession { path, cwd } => {
+                let cwd = if cwd.trim().is_empty() {
+                    self.active_tab().cwd.clone()
+                } else {
+                    PathBuf::from(cwd)
+                };
+                self.open_session_tab(cwd, PathBuf::from(path), cx);
             }
             CommandPaletteAction::ToggleTheme => {
                 let next_dark = !is_dark_mode(cx);
@@ -4515,11 +4545,11 @@ impl Render for RiftAgentApp {
             .flat_map(|g| {
                 g.sessions.iter().map(move |s| CommandPaletteSession {
                     id: s.path.to_string_lossy().to_string(),
+                    cwd: g.cwd.clone(),
                     title: s.display_title().to_string(),
                     subtitle: g.project_name.clone(),
                 })
             })
-            .take(12)
             .collect();
 
         let palette_workspaces: Vec<CommandPaletteWorkspace> = self
@@ -4714,11 +4744,11 @@ impl Render for RiftAgentApp {
                         .flat_map(|g| {
                             g.sessions.iter().map(move |s| CommandPaletteSession {
                                 id: s.path.to_string_lossy().to_string(),
+                                cwd: g.cwd.clone(),
                                 title: s.display_title().to_string(),
                                 subtitle: g.project_name.clone(),
                             })
                         })
-                        .take(12)
                         .collect();
                     let pworkspaces: Vec<CommandPaletteWorkspace> = this
                         .project_groups
