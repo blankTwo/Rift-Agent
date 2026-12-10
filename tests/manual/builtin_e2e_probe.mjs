@@ -440,6 +440,23 @@ try {
 		`resident chars ${t6.system.length}`
 	);
 
+	// Last, because it leaves the session in bare mode: bare cuts <docs>, and the
+	// audit view exists to prove what reached the model — it must not list that
+	// block as kept.
+	await cmd(`/${inv} bare`);
+	await turn("你好");
+	await cmd(`/${inv} diff`);
+	await sleep(300);
+	const bareDiff = events
+		.filter((m) => m.method === "notify")
+		.map((m) => m.message ?? "")
+		.reverse()
+		.find((body) => body.includes("脱敏审计")) ?? "";
+	const bareCut = bareDiff.slice(bareDiff.indexOf("切掉:"), bareDiff.indexOf("保留:"));
+	const bareKept = bareDiff.slice(bareDiff.indexOf("保留:"));
+	check("bare diff names <docs> as cut", bareCut.includes("<docs>"), `note: ${bareDiff.slice(0, 300)}`);
+	check("bare diff does not claim <docs> was kept", !bareKept.includes("<docs>"), `note: ${bareDiff.slice(0, 300)}`);
+
 	check("requests captured", requests.length >= 6, `captured ${requests.length}`);
 
 	if (DUMP) {

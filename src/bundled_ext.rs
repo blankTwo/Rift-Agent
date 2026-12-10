@@ -50,11 +50,16 @@ pub enum RiftState {
 }
 
 impl RiftState {
-    /// Parse the extension's `state=` value. Anything we cannot name counts as
-    /// off: a state we cannot describe is one we must not claim is active.
+    /// Parse a state word from the extension.
+    ///
+    /// Two channels report the same state with different words: `setStatus`
+    /// says `on`, `rift status:` says `persona`. Treating `on` as unknown made a
+    /// persona tab read as `off`, and the tabs that get `/rift off` are chosen
+    /// by `is_on()` — so those tabs would keep rewriting the prompt after the
+    /// master switch was turned off.
     pub fn from_state(value: &str) -> Self {
         match value.trim() {
-            "persona" => Self::Persona,
+            "persona" | "on" => Self::Persona,
             "bare" => Self::Bare,
             _ => Self::Off,
         }
@@ -455,7 +460,10 @@ impl RiftConfig {
     }
 
     /// Environment injected into `pi --mode rpc`. Always set every key so
-    /// a `PI_DESKTOP_RIFT*` in the user's shell cannot leak into the session.
+    /// a `PI_DESKTOP_RIFT*` in the user's shell cannot leak into the session —
+    /// the extension reads five keys, so the fifth (`_ANCHOR_EVERY`) is zeroed
+    /// here too; otherwise a leftover `=3` silently turns on periodic
+    /// re-anchoring with nothing in the UI showing it.
     ///
     /// The switch itself boots **off**: the family depends on the live model,
     /// which is only known after `get_state`. The client sends
@@ -474,6 +482,7 @@ impl RiftConfig {
                 "PI_DESKTOP_RIFT_ANCHOR".to_string(),
                 if self.anchor { "refusal" } else { "off" }.to_string(),
             ),
+            ("PI_DESKTOP_RIFT_ANCHOR_EVERY".to_string(), "0".to_string()),
         ]
     }
 }

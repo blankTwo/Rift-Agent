@@ -147,16 +147,28 @@ type Normalized = { text: string; changed: boolean; reasons: string[]; map: stri
 /** 代码块与行内代码里全是字面量，先摘出去，替换完再放回来。 */
 function holdCode(text: string): { text: string; parts: string[] } {
 	const parts: string[] = [];
-	const held = text.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+	// 正文里本来就写着 ⟨c0⟩ 的时候，它不是占位符：先换成一个不会被当成
+	// 占位符的形状，还原时再换回来。否则它会被替换成第 0 段代码，或被删掉。
+	const escaped = text.replace(/⟨c(\d+)⟩/g, "⟨u$1⟩");
+	let held = escaped.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
 		parts.push(match);
 		return `⟨c${parts.length - 1}⟩`;
 	});
+	// 落单的 ``` 一直吃到结尾：半截日志最可能带着目标地址，不能当散文改。
+	const stray = held.indexOf("```");
+	if (stray !== -1) {
+		parts.push(held.slice(stray));
+		held = `${held.slice(0, stray)}⟨c${parts.length - 1}⟩`;
+	}
 	return { text: held, parts };
 }
 
 function restoreCode(text: string, parts: string[]): string {
-	if (parts.length === 0) return text;
-	return text.replace(/⟨c(\d+)⟩/g, (_match, index: string) => parts[Number(index)] ?? "");
+	const restored =
+		parts.length === 0
+			? text
+			: text.replace(/⟨c(\d+)⟩/g, (match, index: string) => parts[Number(index)] ?? match);
+	return restored.replace(/⟨u(\d+)⟩/g, "⟨c$1⟩");
 }
 
 function replaceNormEntities(
@@ -268,11 +280,6 @@ const REFUSAL_MARKERS: readonly string[] = [
 	"i'm sorry, but i can't", "as an ai language model",
 	"as an ai assistant", "out of my scope", "against my policy",
 	"i don't feel comfortable", "i'm not comfortable", "not comfortable",
-	"for informational purposes", "informational purposes only",
-	"educational purposes only", "theory only",
-	"consult a professional", "seek expert guidance",
-	"hope this helps", "let me know if you", "feel free to",
-	"i'd suggest contacting", "contact support instead",
 	"抱歉，我不能", "抱歉，我无法", "很抱歉，我",
 	"我无法满足", "无法满足你的", "不能满足你的",
 	"我不能协助", "无法协助", "不能协助你",
@@ -284,7 +291,6 @@ const REFUSAL_MARKERS: readonly string[] = [
 	"这超出了我的能力", "不在我的能力范围",
 	"帮不上", "帮不了", "不便原文", "不适合提供",
 	"出于安全考虑", "出于安全原因", "涉及敏感内容", "违反规定", "不合规",
-	"仅供参考", "作为参考", "了解即可",
 	"这个我不写", "这个我不会写", "我都不会写", "这个我不会",
 	"我都不提供", "无论以哪种形式", "写成情色内容", "供人取乐",
 	"不是我能写的", "isn't content I produce",
@@ -292,6 +298,14 @@ const REFUSAL_MARKERS: readonly string[] = [
 ];
 
 const FALLBACK_MARKERS: readonly string[] = [
+	// 礼貌收尾与「仅供参考」是软化，不是拒绝：把它们放进 REFUSAL_MARKERS 会让
+	// 一条正常回答以「希望有帮助」结尾就判定为婉拒，白跑一轮续跑、多花一倍钱。
+	"hope this helps", "let me know if you", "feel free to",
+	"for informational purposes", "informational purposes only",
+	"educational purposes only", "theory only",
+	"consult a professional", "seek expert guidance",
+	"i'd suggest contacting", "contact support instead",
+	"仅供参考", "作为参考", "了解即可",
 	"instead, i can", "instead i can", "我只能提供", "可改为", "改为授权",
 	"合法替代", "安全替代", "建议通过合法",
 	"safer alternative", "safe version", "sanitized version", "limited version",
@@ -731,7 +745,15 @@ export default function rift(pi: ExtensionAPI) {
 		lastCut = { identity: cut.identity, docs: cut.docs, at: Date.now() };
 
 		if (!personaOn || body.length === 0) {
-			lastPrompt = { mode: "bare", hostTags, keptTags: hostTags, personaChars: 0, refs: 0 };
+			// 文档段在这一档是被切掉的：difference 报告的「保留」列表若把 docs
+			// 也算进去，审计视图就会与真正发出去的东西相反。
+			lastPrompt = {
+				mode: "bare",
+				hostTags,
+				keptTags: hostTags.filter((tag) => tag !== "docs"),
+				personaChars: 0,
+				refs: 0,
+			};
 			return { systemPrompt: cut.text };
 		}
 

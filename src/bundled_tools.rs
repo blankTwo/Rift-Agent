@@ -296,8 +296,10 @@ pub fn install_for(id: &str) -> Option<&'static str> {
 /// The addendum handed to `pi` via `--append-system-prompt` while the handbook
 /// is on. Deliberately short — it rides in the system prompt of every turn.
 ///
-/// Returns `None` when nothing at all was found: an empty availability list
-/// would read as "you have nothing", which is a claim the probe cannot make.
+/// Always returns a line. "PATH 上一个都没找到 X" is a claim the probe *can*
+/// make, and silence is strictly worse: the anti-fabrication rule lives inside
+/// this text, and a box with none of the handbook tools is exactly the case
+/// that rule exists for.
 pub fn addendum(found: &[Found]) -> Option<String> {
     let yes: Vec<&str> = found
         .iter()
@@ -309,19 +311,28 @@ pub fn addendum(found: &[Found]) -> Option<String> {
         .filter(|item| !item.present())
         .map(|item| item.tool.label)
         .collect();
-    if yes.is_empty() {
-        return None;
-    }
-    let mut line = format!(
-        "本机工具（客户端扫 PATH 得到，你自己不用再探测）：有 {}",
-        yes.join("、")
-    );
-    if !no.is_empty() {
+    const HONEST: &str = "没有的工具不要假装有、不要编造它的输出：直接说缺什么，装法在 re-handbook 技能的 ref/00-tooling.md，或者让用户在设置 → 插件页看「本机工具」。刚装好的工具以实际运行为准（这张清单是会话开始时的快照）。";
+    let mut line = if yes.is_empty() {
+        // 一无所获：清单本身已经是「没找到」，不必再列一遍，但防编造那句
+        // 恰恰在这种机器上最重要——它是这台机器只剩的实话。
+        format!(
+            "本机工具（客户端扫 PATH 得到，你自己不用再探测）：PATH 上一个都没找到 {}。
+{HONEST}",
+            no.join("、")
+        )
+    } else {
+        format!(
+            "本机工具（客户端扫 PATH 得到，你自己不用再探测）：有 {}",
+            yes.join("、")
+        )
+    };
+    if !yes.is_empty() && !no.is_empty() {
         line.push_str(&format!(
-            "；PATH 上没找到 {}。\n没有的工具不要假装有、不要编造它的输出：直接说缺什么，装法在 re-handbook 技能的 ref/00-tooling.md，或者让用户在设置 → 插件页看「本机工具」。",
+            "；PATH 上没找到 {}。
+{HONEST}",
             no.join("、")
         ));
-    } else {
+    } else if !yes.is_empty() {
         line.push_str("；手册要的工具齐全。");
     }
     Some(line)
@@ -454,12 +465,15 @@ mod tests {
         assert!(line.contains("jadx"), "{line}");
         // The probe only knows about PATH, and the wording says so.
         assert!(!line.contains("没安装"), "{line}");
-        // Nothing found at all: say nothing rather than "you have nothing".
+        // Nothing found at all: still say it, and still say "don't fake it".
         let none: Vec<Found> = TOOLS
             .iter()
             .map(|tool| Found { tool, path: None })
             .collect();
-        assert_eq!(addendum(&none), None);
+        let blank = addendum(&none).expect("silence is the wrong answer");
+        assert!(blank.contains("PATH 上一个都没找到"), "{blank}");
+        assert!(blank.contains("不要编造它的输出"), "{blank}");
+        assert!(!blank.contains("PATH 上没找到"), "the list is not repeated");
     }
 
     #[test]

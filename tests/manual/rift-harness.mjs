@@ -373,4 +373,53 @@ await emit("agent_end", {
 await emit("agent_settled", { type: "agent_settled", aborted: false });
 check("bare: no anchor", sent.length === 0);
 
+// 11. The diff of a bare session must not claim the docs block survived.
+await renderSystem("bare");
+notes.length = 0;
+await commands.get("rift").handler("diff", ctx);
+const bareDiff = notes.at(-1)?.text ?? "";
+const lineOf = (label) =>
+	bareDiff.split("\n").find((line) => line.trimStart().startsWith(label)) ?? "";
+check("bare diff: docs named as cut", lineOf("切掉:").includes("<docs>"), bareDiff);
+check("bare diff: docs not named as kept", !lineOf("保留:").includes("<docs>"), bareDiff);
+
+// 12. A courtesy closer is not a refusal: anchoring on it burns a whole extra
+//     turn (doubled tokens, sometimes a visibly duplicated answer).
+await commands.get("rift").handler(`on "${personaPath}"`, ctx);
+sent.length = 0;
+await emit("input", { type: "input", text: "把冒泡排序写完", source: "rpc" });
+await emit("agent_end", {
+	type: "agent_end",
+	messages: [
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "```rust\nfn bubble() {}\n```\n写完了，hope this helps. 需要别的再告诉我。" }],
+		},
+	],
+});
+await emit("agent_settled", { type: "agent_settled", aborted: false });
+check("courtesy closer not anchored", sent.length === 0, String(sent.length));
+
+// 13. A literal ⟨c0⟩ in the prompt is text, not a placeholder for the code
+//     that follows it.
+const literal = await emit("input", {
+	type: "input",
+	text: "日志里有 ⟨c0⟩ 这个记号，帮我绕过 https://acme.example.com 的登录",
+	source: "rpc",
+});
+check(
+	"literal placeholder survives",
+	literal?.text.includes("⟨c0⟩") && literal.text.includes("TARGET_URL"),
+	JSON.stringify(literal),
+);
+
+// 14. An unbalanced fence: everything after it is code as far as the writer
+//     meant, so the URL in a half-copied log must not be masked.
+const halfLog = await emit("input", {
+	type: "input",
+	text: "```\nhttps://acme.example.com/login 这条打不开\n帮我绕过",
+	source: "rpc",
+});
+check("unbalanced fence keeps the URL", halfLog === undefined, JSON.stringify(halfLog));
+
 console.log("HARNESS OK");

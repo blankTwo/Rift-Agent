@@ -1100,7 +1100,11 @@ impl RiftAgentApp {
         // the same line the 插件 page shows, as a system-prompt addendum. Only
         // while the handbook is on — without it the line is noise.
         if self.re_handbook {
-            if let Some(line) = crate::bundled_tools::addendum(&crate::bundled_tools::snapshot()) {
+            // Scan here, per spawn, not on first use: the cached answer was
+            // decided once per client process, so a tool installed after launch
+            // stayed "missing" in the system prompt of every new session, and the
+            // addendum told the model not to check for itself.
+            if let Some(line) = crate::bundled_tools::addendum(&crate::bundled_tools::refresh()) {
                 extra_args.push("--append-system-prompt".to_string());
                 extra_args.push(line);
             }
@@ -5195,7 +5199,9 @@ fn parse_rift_status(message: &str) -> Option<RiftStatus> {
             "source" => status.source = Some(value.to_string()),
             "chars" => status.chars = value.parse().ok(),
             "cut" => status.cut = Some(value.to_string()),
-            "boot" => status.boot = Some(value == "on"),
+            // The extension writes `boot=persona|host|off`, never `on`, so
+            // `== "on"` was permanently false.
+            "boot" => status.boot = Some(value != "off"),
             _ => {}
         }
     }
