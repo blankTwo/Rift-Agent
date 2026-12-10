@@ -5933,14 +5933,19 @@ fn uniform_context_window(models: &[DiscoveredModel]) -> Option<u64> {
 /// Copy a [`SessionStats`] payload into the tab's header labels.
 fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
     if let Some(cu) = stats.context_usage.as_ref() {
-        match cu.percent {
-            Some(pct) => tab.context_usage_label = format!("{:.0}% ctx", pct),
-            None => {
-                if let Some(tokens) = cu.tokens {
-                    if cu.context_window > 0 {
-                        let pct = (tokens as f64 / cu.context_window as f64) * 100.0;
-                        tab.context_usage_label = format!("{:.0}% ctx", pct);
-                    }
+        // `used/total` when both numbers are known: the composer derives the
+        // meter's fill from this label by parsing it, and a bare percentage
+        // cannot be parsed back into a ratio — which is how the meter became
+        // dead code that never lit up.
+        match (cu.tokens, cu.context_window) {
+            (Some(tokens), window) if window > 0 => {
+                tab.context_usage_label = format!("{}/{}", commafy(tokens), commafy(window));
+            }
+            _ => {
+                if let Some(pct) = cu.percent {
+                    tab.context_usage_label = format!("{:.0}% ctx", pct);
+                } else if let Some(tokens) = cu.tokens {
+                    tab.context_usage_label = format!("{} tokens", commafy(tokens));
                 }
             }
         }
@@ -5950,6 +5955,20 @@ fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
             tab.session_path = Some(PathBuf::from(path));
         }
     }
+}
+
+/// Thousands separators. `parse_token_count` strips commas before parsing, so
+/// this stays readable without breaking the ratio the composer recomputes.
+fn commafy(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Apply the persisted UI font scale to the window rem size and theme font size.

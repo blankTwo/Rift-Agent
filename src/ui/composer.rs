@@ -567,7 +567,11 @@ pub fn render_composer<V: 'static>(
                                                         .into_any_element(),
                                                 );
                                             }
-                                            if props.is_streaming && !has_text {
+                                            // Always while streaming: requiring an
+                                            // empty composer to stop a run meant the
+                                            // only way to abort was to first delete
+                                            // whatever you were typing.
+                                            if props.is_streaming {
                                                 let on_abort = on_primary.clone();
                                                 buttons.push(
                                                     render_danger_cta_button(
@@ -582,19 +586,7 @@ pub fn render_composer<V: 'static>(
                                                 );
                                             } else {
                                                 let (btn_id, label, action) =
-                                                    if props.is_streaming && has_text {
-                                                        (
-                                                            "composer-steer",
-                                                            "转向",
-                                                            ComposerAction::Steer,
-                                                        )
-                                                    } else {
-                                                        (
-                                                            "composer-send",
-                                                            "发送",
-                                                            ComposerAction::Send,
-                                                        )
-                                                    };
+                                                    ("composer-send", "发送", ComposerAction::Send);
                                                 buttons.push(
                                                     glass_emphasis(btn_id, &palette, cx)
                                                         .small()

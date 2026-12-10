@@ -517,10 +517,25 @@ fn render_changes_tab<V: 'static>(
                     let on_toggle = on_action.clone();
                     let (badge_bg, badge_fg) = status_badge_colors(file.status, palette);
 
-                    let diff_source = if file.diff.is_empty() {
+                    // An empty per-file diff used to fall back to the whole
+                    // repo diff, so an untracked (or binary) file showed other
+                    // files' hunks under its own header. The global diff is only
+                    // this file's diff when it is the only file.
+                    let diff_source = if !file.diff.is_empty() {
+                        file.diff.as_str()
+                    } else if git.files.len() == 1 {
                         git.unified_diff.as_str()
                     } else {
-                        file.diff.as_str()
+                        ""
+                    };
+                    // "No diff" has a reason; name it, or the user concludes the
+                    // file simply has no changes.
+                    let empty_reason = if file.status == FileChangeStatus::Untracked {
+                        "未跟踪文件：git 还没记录它，`git add -N` 后才会出现 diff".to_string()
+                    } else if file.diff.is_empty() {
+                        "没有可显示的文本 diff（二进制文件，或只有文件模式变化）".to_string()
+                    } else {
+                        "暂无 Diff 预览".to_string()
                     };
                     let parsed_lines = if is_collapsed {
                         Vec::new()
@@ -667,10 +682,10 @@ fn render_changes_tab<V: 'static>(
                                                 .p_2()
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
-                                                .child("暂无 Diff 预览"),
+                                                .child(empty_reason.clone()),
                                         )
                                     })
-                                    .children(parsed_lines.into_iter().take(250).map(|row| {
+                                    .children(parsed_lines.iter().take(250).map(|row| {
                                         let (bg, fg) = match row.kind {
                                             DiffLineKind::Add => {
                                                 (palette.diff_add_bg, palette.diff_add_fg)
@@ -723,10 +738,25 @@ fn render_changes_tab<V: 'static>(
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_color(fg)
-                                                    .child(row.text),
+                                                    .child(row.text.clone()),
                                             )
                                     })),
                             )
+                            // A silent cut reads as a complete diff. Name the tail
+                            // that is not on screen so a review knows to look.
+                            .when(parsed_lines.len() > 250, |this| {
+                                this.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "… 还有 {} 行未显示（只渲染前 250 行）",
+                                            parsed_lines.len() - 250
+                                        )),
+                                )
+                            })
                         })
                 })),
         )
