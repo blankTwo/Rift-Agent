@@ -38,7 +38,10 @@ pub enum SidebarAction {
     NewSession,
     ToggleProject(String),
     ToggleAllProjects,
-    OpenSession { path: String, cwd: String },
+    OpenSession {
+        path: String,
+        cwd: String,
+    },
     OpenSettings,
     RefreshSessions,
     ClearSearch,
@@ -125,7 +128,12 @@ pub fn render_sidebar<V: 'static>(
                                 .small()
                                 .icon(IconName::ChevronsUpDown)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_toggle_all(this, SidebarAction::ToggleAllProjects, window, cx);
+                                    on_toggle_all(
+                                        this,
+                                        SidebarAction::ToggleAllProjects,
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(
@@ -179,196 +187,217 @@ pub fn render_sidebar<V: 'static>(
                             .child("~/.pi/agent/sessions 中暂无历史会话"),
                     )
                 })
-                .when(!props.groups.is_empty() && is_searching && matching_count == 0, |this| {
-                    this.child(
-                        div()
-                            .px_3()
-                            .py_6()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(format!("没有匹配的会话 \"{}\"", query_trimmed)),
-                    )
-                })
-                .children(props.groups.iter().enumerate().filter_map(|(g_idx, group)| {
-                    let filtered: Vec<&SidebarSessionItem> = group
-                        .sessions
+                .when(
+                    !props.groups.is_empty() && is_searching && matching_count == 0,
+                    |this| {
+                        this.child(
+                            div()
+                                .px_3()
+                                .py_6()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(format!("没有匹配的会话 \"{}\"", query_trimmed)),
+                        )
+                    },
+                )
+                .children(
+                    props
+                        .groups
                         .iter()
-                        .filter(|s| {
-                            !is_searching
-                                || s.title.to_lowercase().contains(&query_lower)
-                                || group.name.to_lowercase().contains(&query_lower)
-                        })
-                        .collect();
+                        .enumerate()
+                        .filter_map(|(g_idx, group)| {
+                            let filtered: Vec<&SidebarSessionItem> = group
+                                .sessions
+                                .iter()
+                                .filter(|s| {
+                                    !is_searching
+                                        || s.title.to_lowercase().contains(&query_lower)
+                                        || group.name.to_lowercase().contains(&query_lower)
+                                })
+                                .collect();
 
-                    if filtered.is_empty() && is_searching {
-                        return None;
-                    }
+                            if filtered.is_empty() && is_searching {
+                                return None;
+                            }
 
-                    let is_collapsed =
-                        props.collapsed_projects.contains(&group.key) && !is_searching;
-                    let key_toggle = group.key.clone();
-                    let on_toggle = on_action.clone();
+                            let is_collapsed =
+                                props.collapsed_projects.contains(&group.key) && !is_searching;
+                            let key_toggle = group.key.clone();
+                            let on_toggle = on_action.clone();
 
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
+                            Some(
                                 div()
-                                    .id(("proj-group", g_idx))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(radius_sm())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.hover_bg))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_toggle(
-                                            this,
-                                            SidebarAction::ToggleProject(key_toggle.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
                                         div()
+                                            .id(("proj-group", g_idx))
                                             .flex()
                                             .items_center()
-                                            .gap_1p5()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_color(palette.text_muted)
-                                                    .child(Icon::new(if is_collapsed {
-                                                        IconName::ChevronRight
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    }).size(px(12.0))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(palette.text_muted)
-                                                    .child(Icon::new(if is_collapsed {
-                                                        IconName::FolderClosed
-                                                    } else {
-                                                        IconName::FolderOpen
-                                                    }).size(px(13.0))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text_secondary)
-                                                    .truncate()
-                                                    .child(group.name.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
+                                            .justify_between()
+                                            .px_2()
+                                            .py_1()
                                             .rounded(radius_sm())
-                                            .bg(palette.pill_bg)
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(format!("{}", filtered.len())),
-                                    ),
-                            )
-                            .when(!is_collapsed, |this| {
-                                this.children(filtered.into_iter().enumerate().map(
-                                    |(s_idx, session)| {
-                                        let path = session.path.clone();
-                                        let cwd = group.cwd.clone();
-                                        let on_open = on_action.clone();
-
-                                        let bg = if session.is_active {
-                                            palette.selected_bg
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        };
-                                        let title_color = if session.is_active {
-                                            palette.text_primary
-                                        } else {
-                                            palette.text_secondary
-                                        };
-
-                                        div()
-                                            .id(("session-item", g_idx * 1000 + s_idx))
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .ml_2()
-                                            .px_2p5()
-                                            .py_1p5()
-                                            .rounded(radius_sm())
-                                            .bg(bg)
                                             .cursor_pointer()
-                                            .hover(|s| {
-                                                if session.is_active {
-                                                    s.bg(palette.selected_bg)
-                                                } else {
-                                                    s.bg(palette.hover_bg)
-                                                }
-                                            })
+                                            .hover(|s| s.bg(palette.hover_bg))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                on_open(
+                                                on_toggle(
                                                     this,
-                                                    SidebarAction::OpenSession {
-                                                        path: path.clone(),
-                                                        cwd: cwd.clone(),
-                                                    },
+                                                    SidebarAction::ToggleProject(
+                                                        key_toggle.clone(),
+                                                    ),
                                                     window,
                                                     cx,
                                                 );
                                             }))
                                             .child(
                                                 div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .flex_shrink_0()
-                                                    .bg(if session.is_streaming {
-                                                        palette.streaming_green
-                                                    } else if session.is_active {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.border_strong
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(if session.is_active {
-                                                                FontWeight::MEDIUM
+                                                        div().text_color(palette.text_muted).child(
+                                                            Icon::new(if is_collapsed {
+                                                                IconName::ChevronRight
                                                             } else {
-                                                                FontWeight::NORMAL
+                                                                IconName::ChevronDown
                                                             })
-                                                            .text_color(title_color)
-                                                            .truncate()
-                                                            .child(session.title.clone()),
+                                                            .size(px(12.0)),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().text_color(palette.text_muted).child(
+                                                            Icon::new(if is_collapsed {
+                                                                IconName::FolderClosed
+                                                            } else {
+                                                                IconName::FolderOpen
+                                                            })
+                                                            .size(px(13.0)),
+                                                        ),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(palette.text_muted)
-                                                            .child(session.updated_label.clone()),
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text_secondary)
+                                                            .truncate()
+                                                            .child(group.name.clone()),
                                                     ),
                                             )
-                                    },
-                                ))
-                            }),
-                    )
-                })),
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(radius_sm())
+                                                    .bg(palette.pill_bg)
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!("{}", filtered.len())),
+                                            ),
+                                    )
+                                    .when(!is_collapsed, |this| {
+                                        this.children(filtered.into_iter().enumerate().map(
+                                            |(s_idx, session)| {
+                                                let path = session.path.clone();
+                                                let cwd = group.cwd.clone();
+                                                let on_open = on_action.clone();
+
+                                                let bg = if session.is_active {
+                                                    palette.selected_bg
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                };
+                                                let title_color = if session.is_active {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_secondary
+                                                };
+
+                                                div()
+                                                    .id(("session-item", g_idx * 1000 + s_idx))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .ml_2()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded(radius_sm())
+                                                    .bg(bg)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        if session.is_active {
+                                                            s.bg(palette.selected_bg)
+                                                        } else {
+                                                            s.bg(palette.hover_bg)
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_open(
+                                                                this,
+                                                                SidebarAction::OpenSession {
+                                                                    path: path.clone(),
+                                                                    cwd: cwd.clone(),
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(if session.is_streaming {
+                                                                palette.streaming_green
+                                                            } else if session.is_active {
+                                                                palette.accent
+                                                            } else {
+                                                                palette.border_strong
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        if session.is_active {
+                                                                            FontWeight::MEDIUM
+                                                                        } else {
+                                                                            FontWeight::NORMAL
+                                                                        },
+                                                                    )
+                                                                    .text_color(title_color)
+                                                                    .truncate()
+                                                                    .child(session.title.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(
+                                                                        session
+                                                                            .updated_label
+                                                                            .clone(),
+                                                                    ),
+                                                            ),
+                                                    )
+                                            },
+                                        ))
+                                    }),
+                            )
+                        }),
+                ),
         )
         // Bottom docked footer: ~/.pi/agent RPC status + Settings trigger
         .child(
@@ -442,10 +471,7 @@ pub fn render_sidebar<V: 'static>(
                         .rounded(radius_sm())
                         .text_color(palette.text_secondary)
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(palette.hover_bg)
-                                .text_color(palette.text_primary)
-                        })
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             on_settings(this, SidebarAction::OpenSettings, window, cx);
                         }))

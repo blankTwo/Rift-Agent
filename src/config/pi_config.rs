@@ -119,10 +119,7 @@ impl fmt::Debug for CustomProviderConfig {
             .field("name", &self.name)
             .field("base_url", &self.base_url)
             .field("has_api_key", &self.has_api_key)
-            .field(
-                "api_key",
-                &self.api_key.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("api", &self.api)
             .field("models", &self.models)
             .finish()
@@ -335,7 +332,10 @@ impl UiPreferences {
                     }
                     Some(RiftProfilePref {
                         family: family.to_ascii_lowercase(),
-                        enabled: entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                        enabled: entry
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                         persona: entry
                             .get("persona")
                             .and_then(|v| v.as_str())
@@ -362,10 +362,7 @@ impl UiPreferences {
         if let Some(width) = self.inspector_width {
             obj.insert("inspectorWidth".to_string(), json_f32(width));
         }
-        obj.insert(
-            "riftEnabled".to_string(),
-            Value::Bool(self.rift_enabled),
-        );
+        obj.insert("riftEnabled".to_string(), Value::Bool(self.rift_enabled));
         obj.insert(
             "riftScope".to_string(),
             Value::String(self.rift_scope.clone()),
@@ -374,14 +371,8 @@ impl UiPreferences {
             "riftNormalize".to_string(),
             Value::Bool(self.rift_normalize),
         );
-        obj.insert(
-            "riftAnchor".to_string(),
-            Value::Bool(self.rift_anchor),
-        );
-        obj.insert(
-            "reHandbook".to_string(),
-            Value::Bool(self.re_handbook),
-        );
+        obj.insert("riftAnchor".to_string(), Value::Bool(self.rift_anchor));
+        obj.insert("reHandbook".to_string(), Value::Bool(self.re_handbook));
         if !self.rift_source.is_empty() {
             obj.insert(
                 "riftSource".to_string(),
@@ -396,7 +387,10 @@ impl UiPreferences {
                     let mut row = Map::new();
                     row.insert("family".to_string(), Value::String(profile.family.clone()));
                     row.insert("enabled".to_string(), Value::Bool(profile.enabled));
-                    row.insert("persona".to_string(), Value::String(profile.persona.clone()));
+                    row.insert(
+                        "persona".to_string(),
+                        Value::String(profile.persona.clone()),
+                    );
                     Value::Object(row)
                 })
                 .collect();
@@ -492,7 +486,11 @@ pub fn save_pi_settings_patch_in(agent_dir: &Path, patch: &PiSettingsPatch) -> R
 
     apply_optional_string_patch(&mut obj, "defaultProvider", &patch.default_provider);
     apply_optional_string_patch(&mut obj, "defaultModel", &patch.default_model);
-    apply_optional_string_patch(&mut obj, "defaultThinkingLevel", &patch.default_thinking_level);
+    apply_optional_string_patch(
+        &mut obj,
+        "defaultThinkingLevel",
+        &patch.default_thinking_level,
+    );
     apply_optional_string_patch(&mut obj, "httpProxy", &patch.http_proxy);
 
     write_json_object_atomic(&path, &obj, false)?;
@@ -676,7 +674,8 @@ pub fn load_custom_providers_in(agent_dir: &Path) -> Result<Vec<CustomProviderCo
                             return None;
                         }
                         let name = read_non_empty_str(m, "name");
-                        let reasoning = m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
+                        let reasoning =
+                            m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
                         let context_window = m.get("contextWindow").and_then(Value::as_u64);
                         Some(CustomModelConfig {
                             id,
@@ -1111,10 +1110,7 @@ pub fn discover_extensions_and_skills(cwd: &Path) -> Vec<DiscoveredResource> {
 }
 
 /// Discover extensions, skills, agents, and npm packages using an explicit `agent_dir` and `cwd`.
-pub fn discover_extensions_and_skills_in(
-    agent_dir: &Path,
-    cwd: &Path,
-) -> Vec<DiscoveredResource> {
+pub fn discover_extensions_and_skills_in(agent_dir: &Path, cwd: &Path) -> Vec<DiscoveredResource> {
     let mut results = Vec::new();
 
     // Global resources under <agentDir>
@@ -1603,15 +1599,12 @@ pub fn plugin_detail(resource: &DiscoveredResource) -> PluginDetail {
                                 continue;
                             };
                             for entry in entries {
-                                let rel = entry
-                                    .as_str()
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        entry
-                                            .get("path")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                    });
+                                let rel = entry.as_str().map(str::to_string).or_else(|| {
+                                    entry
+                                        .get("path")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                });
                                 if let Some(rel) = rel {
                                     push_manifest_entry(&mut detail, &pkg_root, label, &rel);
                                 }
@@ -1646,7 +1639,9 @@ pub fn plugin_detail(resource: &DiscoveredResource) -> PluginDetail {
                 .collect();
             names.sort();
             for name in names {
-                detail.resolved.push((label.to_string(), format!("{dir_name}/{name}")));
+                detail
+                    .resolved
+                    .push((label.to_string(), format!("{dir_name}/{name}")));
             }
             if !detail.resolved.is_empty() {
                 detail.from_manifest = true;
@@ -1725,7 +1720,9 @@ pub async fn test_endpoint_reachability(base_url: &str) -> Result<u128, String> 
 
     match tokio::time::timeout(timeout_dur, join_fut).await {
         Ok(Ok(res)) => res,
-        Ok(Err(join_err)) => Err(format!("Reachability task failed ({addr_for_err}): {join_err}")),
+        Ok(Err(join_err)) => Err(format!(
+            "Reachability task failed ({addr_for_err}): {join_err}"
+        )),
         Err(_) => Err(format!("Connection timed out after 3s ({addr_for_err})")),
     }
 }
@@ -1747,11 +1744,7 @@ fn parse_host_port(base_url: &str) -> Result<String, String> {
     };
 
     // Strip path, query, fragment
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
 
     // Strip optional userinfo (`user:pass@host`)
     let host_port = authority
@@ -1817,8 +1810,8 @@ fn read_json_object_or_empty(path: &Path, allow_jsonc: bool) -> Result<Map<Strin
     if !path.exists() {
         return Ok(Map::new());
     }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let stripped = strip_bom(&raw);
     if stripped.trim().is_empty() {
         return Ok(Map::new());
@@ -1851,9 +1844,12 @@ fn write_json_object_atomic(path: &Path, obj: &Map<String, Value>, private: bool
         path.to_path_buf()
     };
 
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| anyhow!("Target path has no parent directory: {}", target_path.display()))?;
+    let parent = target_path.parent().ok_or_else(|| {
+        anyhow!(
+            "Target path has no parent directory: {}",
+            target_path.display()
+        )
+    })?;
     if !parent.exists() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
@@ -2014,8 +2010,10 @@ mod tests {
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("rift-agent-config-test-{prefix}-{}", uuid::Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!(
+                "rift-agent-config-test-{prefix}-{}",
+                uuid::Uuid::new_v4()
+            ));
             fs::create_dir_all(&path).expect("create temp test dir");
             Self { path }
         }
@@ -2195,8 +2193,14 @@ mod tests {
         assert_eq!(raw["providers"]["deepseek"]["apiKey"], "ds-secret-test");
         assert_eq!(raw["providers"]["deepseek"]["authHeader"], true);
         assert_eq!(raw["providers"]["deepseek"]["headers"]["X-Custom"], "1");
-        assert_eq!(raw["providers"]["deepseek"]["models"][0]["maxTokens"], 16384);
-        assert_eq!(raw["providers"]["deepseek"]["models"][1]["id"], "deepseek-chat");
+        assert_eq!(
+            raw["providers"]["deepseek"]["models"][0]["maxTokens"],
+            16384
+        );
+        assert_eq!(
+            raw["providers"]["deepseek"]["models"][1]["id"],
+            "deepseek-chat"
+        );
 
         // Debug output must never leak api_key
         let with_secret = CustomProviderConfig {
@@ -2392,7 +2396,8 @@ mod tests {
             load_installed_packages_at(&settings_path),
             vec!["npm:pi-subagents".to_string()]
         );
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(raw["defaultModel"], "deepseek-v4.1-flash");
         assert!(pkg_dir.join("package.json").is_file());
         // Already absent -> no write needed.
@@ -2546,7 +2551,11 @@ mod tests {
         // An unrelated writer keeps our keys intact.
         let mut obj = read_json_object_or_empty(&path, true).unwrap();
         obj.insert("theme".to_string(), Value::String("dark".to_string()));
-        fs::write(&path, serde_json::to_string_pretty(&Value::Object(obj)).unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&Value::Object(obj)).unwrap(),
+        )
+        .unwrap();
         let merged = load_ui_prefs_from(&path);
         assert!(!merged.rift_enabled);
         assert_eq!(merged.rift_source, "C:/prompts/me.md");

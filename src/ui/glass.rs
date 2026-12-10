@@ -50,7 +50,14 @@ fn spring_for(omega: f32, zeta: f32) -> Spring {
 /// Analytic damped spring step from the reference solver.
 /// `ω` is the natural frequency and `ζ` is the damping ratio (`1` = critical).
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn step_spring(position: &mut f32, velocity: &mut f32, target: f32, omega: f32, zeta: f32, dt: f32) {
+pub fn step_spring(
+    position: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    omega: f32,
+    zeta: f32,
+    dt: f32,
+) {
     let d = *position - target;
     if zeta > 0.9995 {
         let b = *velocity + omega * d;
@@ -66,7 +73,8 @@ pub fn step_spring(position: &mut f32, velocity: &mut f32, target: f32, omega: f
         *position = target + x;
         *velocity = e * wd * (b * cos - d * sin) - zeta * omega * x;
     }
-    let settled = (*position - target).abs() < 5e-4 * target.abs().max(1.0) && velocity.abs() < 0.005;
+    let settled =
+        (*position - target).abs() < 5e-4 * target.abs().max(1.0) && velocity.abs() < 0.005;
     if settled {
         *position = target;
         *velocity = 0.0;
@@ -222,7 +230,10 @@ impl GlassButton {
         self
     }
 
-    pub fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_click = Some(Rc::new(handler));
         self
     }
@@ -423,38 +434,36 @@ impl RenderOnce for GlassSegmented {
                             .border_color(palette.border_subtle)
                             .shadow_xs(),
                     )
-                    .child(
-                        div().flex().size_full().children(self.segments.into_iter().enumerate().map(
-                            |(idx, segment)| {
-                                let selected = idx == active;
-                                let handler = segment.on_click.clone();
-                                div()
-                                    .id(segment.id)
-                                    .flex_1()
-                                    .h_full()
-                                    .min_w(px(56.0))
-                                    .px(px(10.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(radius_sm())
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected {
-                                        palette.text_primary
-                                    } else {
-                                        palette.text_secondary
-                                    })
-                                    .on_click(move |event, window, cx| handler(event, window, cx))
-                                    .child(segment.label)
-                            },
-                        )),
-                    ),
+                    .child(div().flex().size_full().children(
+                        self.segments.into_iter().enumerate().map(|(idx, segment)| {
+                            let selected = idx == active;
+                            let handler = segment.on_click.clone();
+                            div()
+                                .id(segment.id)
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(56.0))
+                                .px(px(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(radius_sm())
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .on_click(move |event, window, cx| handler(event, window, cx))
+                                .child(segment.label)
+                        }),
+                    )),
             )
     }
 }
@@ -571,7 +580,10 @@ impl GlassSearch {
     }
 
     /// The whole field is the click target (e.g. titlebar opens the command palette).
-    pub fn on_activate(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+    pub fn on_activate(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_activate = Some(Rc::new(handler));
         self
     }
@@ -608,7 +620,8 @@ impl RenderOnce for GlassSearch {
             .text_xs()
             .text_color(muted)
             .when(on_activate.is_some(), |this| {
-                this.cursor_pointer().hover(move |s| s.border_color(border_hover))
+                this.cursor_pointer()
+                    .hover(move |s| s.border_color(border_hover))
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -699,7 +712,10 @@ mod tests {
 
     #[test]
     fn switch_is_a_small_settings_control() {
-        assert_eq!([SWITCH_W, SWITCH_H, KNOB, SWITCH_PAD], [40.0, 24.0, 20.0, 2.0]);
+        assert_eq!(
+            [SWITCH_W, SWITCH_H, KNOB, SWITCH_PAD],
+            [40.0, 24.0, 20.0, 2.0]
+        );
         assert!(SWITCH_H < GLASS_H_SM);
         assert!(((SWITCH_H - KNOB) / 2.0 - SWITCH_PAD).abs() < 1e-4);
         assert!(SWITCH_W - KNOB - SWITCH_PAD * 2.0 > 0.0);

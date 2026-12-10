@@ -301,12 +301,7 @@ fn render_empty_state<V: 'static>(
                                 .text_color(palette.text_primary)
                                 .child(workspace_name.to_string()),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("·"),
-                        )
+                        .child(div().text_xs().text_color(palette.text_muted).child("·"))
                         .child(
                             div()
                                 .text_xs()
@@ -332,9 +327,7 @@ fn render_empty_state<V: 'static>(
                             div()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child(
-                                    "在下方输入任务，使用 / 唤起命令，使用 @ 引用工作区文件",
-                                ),
+                                .child("在下方输入任务，使用 / 唤起命令，使用 @ 引用工作区文件"),
                         ),
                 )
                 // 2x2 Quick-start prompt cards
@@ -645,21 +638,15 @@ fn render_chat_item<V: 'static>(
                                             .gap_2()
                                             .text_xs()
                                             .text_color(palette.text_secondary)
+                                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                                                if tb.is_streaming {
+                                                    palette.streaming_green
+                                                } else {
+                                                    palette.text_muted
+                                                },
+                                            ))
                                             .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(if tb.is_streaming {
-                                                        palette.streaming_green
-                                                    } else {
-                                                        palette.text_muted
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(label),
+                                                div().font_weight(FontWeight::MEDIUM).child(label),
                                             ),
                                     )
                                     .child(
@@ -806,8 +793,7 @@ fn render_chat_item<V: 'static>(
                                         cx.stop_propagation();
                                     })
                                     .hover(|s| {
-                                        s.bg(palette.hover_bg)
-                                            .text_color(palette.text_primary)
+                                        s.bg(palette.hover_bg).text_color(palette.text_primary)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -842,8 +828,7 @@ fn render_chat_item<V: 'static>(
                                         cx.stop_propagation();
                                     })
                                     .hover(|s| {
-                                        s.bg(palette.hover_bg)
-                                            .text_color(palette.text_primary)
+                                        s.bg(palette.hover_bg).text_color(palette.text_primary)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         on_fork_msg(
@@ -868,35 +853,31 @@ fn render_chat_item<V: 'static>(
 
 /// Calm, restrained streaming indicator.
 fn render_streaming_indicator(palette: &PiPalette) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .pt_0p5()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2p5()
-                .py_1()
-                .rounded(radius_pill())
-                .bg(palette.surface_subtle)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(palette.streaming_green),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_secondary)
-                        .child("正在生成回复..."),
-                ),
-        )
+    div().flex().items_center().pt_0p5().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .rounded(radius_pill())
+            .bg(palette.surface_subtle)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(palette.streaming_green),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_secondary)
+                    .child("正在生成回复..."),
+            ),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1017,13 +998,7 @@ fn render_tool_call_card<V: 'static>(
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(status_color),
-                                )
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(status_color))
                                 .child(
                                     div()
                                         .text_xs()
@@ -1379,8 +1354,7 @@ fn render_markdown_blocks<V: 'static>(
                                             cx.stop_propagation();
                                         })
                                         .hover(|s| {
-                                            s.bg(palette.hover_bg)
-                                                .text_color(palette.text_primary)
+                                            s.bg(palette.hover_bg).text_color(palette.text_primary)
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1629,7 +1603,10 @@ fn parse_heading_line(trimmed: &str) -> Option<(usize, &str)> {
 }
 
 fn parse_bullet_line(line: &str) -> Option<BulletItem> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let leading_spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let trimmed = &line[leading_spaces..];
     let rest = trimmed
         .strip_prefix("- ")
@@ -1643,7 +1620,10 @@ fn parse_bullet_line(line: &str) -> Option<BulletItem> {
 }
 
 fn parse_numbered_line(line: &str) -> Option<NumberedItem> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let leading_spaces = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let trimmed = &line[leading_spaces..];
     let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_len == 0 || digit_len > 4 {
@@ -1832,7 +1812,9 @@ fn parse_inline_spans(input: &str, is_streaming: bool) -> ParsedInline {
         }
 
         // 7. Italic (*...*) — require non-whitespace after opening *
-        if bytes[i] == b'*' && (i + 1 < len && bytes[i + 1] != b'*' && !bytes[i + 1].is_ascii_whitespace()) {
+        if bytes[i] == b'*'
+            && (i + 1 < len && bytes[i + 1] != b'*' && !bytes[i + 1].is_ascii_whitespace())
+        {
             let content_start = i + 1;
             if let Some(rel_end) = find_single_delim(&input[content_start..], b'*') {
                 if rel_end > 0 {
@@ -1857,8 +1839,10 @@ fn parse_inline_spans(input: &str, is_streaming: bool) -> ParsedInline {
 
         // 8. Underscore italic (_..._) — avoid matching snake_case identifiers
         if bytes[i] == b'_' {
-            let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let next_ok = i + 1 < len && bytes[i + 1] != b'_' && !bytes[i + 1].is_ascii_whitespace();
+            let prev_is_word =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_ok =
+                i + 1 < len && bytes[i + 1] != b'_' && !bytes[i + 1].is_ascii_whitespace();
             if !prev_is_word && next_ok {
                 let content_start = i + 1;
                 if let Some(rel_end) = find_closing_underscore(&input[content_start..]) {
@@ -1924,7 +1908,8 @@ fn render_inline_markdown(
     mono_font: &SharedString,
 ) -> StyledText {
     let parsed = parse_inline_spans(input, is_streaming);
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(parsed.spans.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
+        Vec::with_capacity(parsed.spans.len());
     let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
 
     let code_fg = palette.text_primary;
@@ -2017,11 +2002,19 @@ fn main() {}
 ```";
         let blocks = parse_markdown_blocks(md);
         assert_eq!(blocks.len(), 8);
-        assert!(matches!(&blocks[0], MarkdownBlock::Heading { level: 1, text } if text == "主标题"));
-        assert!(matches!(&blocks[1], MarkdownBlock::Heading { level: 2, text } if text == "次标题"));
+        assert!(
+            matches!(&blocks[0], MarkdownBlock::Heading { level: 1, text } if text == "主标题")
+        );
+        assert!(
+            matches!(&blocks[1], MarkdownBlock::Heading { level: 2, text } if text == "次标题")
+        );
         assert!(matches!(&blocks[2], MarkdownBlock::Paragraph(_)));
-        assert!(matches!(&blocks[3], MarkdownBlock::BulletList(items) if items.len() == 3 && items[1].indent == 1));
-        assert!(matches!(&blocks[4], MarkdownBlock::NumberedList(items) if items.len() == 2 && items[0].number == "1"));
+        assert!(
+            matches!(&blocks[3], MarkdownBlock::BulletList(items) if items.len() == 3 && items[1].indent == 1)
+        );
+        assert!(
+            matches!(&blocks[4], MarkdownBlock::NumberedList(items) if items.len() == 2 && items[0].number == "1")
+        );
         assert!(matches!(&blocks[5], MarkdownBlock::Blockquote(lines) if lines.len() == 2));
         assert!(matches!(&blocks[6], MarkdownBlock::HorizontalRule));
         assert!(matches!(

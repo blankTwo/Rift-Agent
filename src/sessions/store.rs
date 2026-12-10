@@ -262,10 +262,12 @@ pub fn parse_session_file(path: &Path) -> Option<SessionInfo> {
                     continue;
                 }
 
-                if let Some(ts_ms) = msg
-                    .timestamp
-                    .or_else(|| entry.timestamp.as_deref().and_then(parse_iso8601_to_epoch_ms))
-                {
+                if let Some(ts_ms) = msg.timestamp.or_else(|| {
+                    entry
+                        .timestamp
+                        .as_deref()
+                        .and_then(parse_iso8601_to_epoch_ms)
+                }) {
                     last_activity_ms = Some(last_activity_ms.map_or(ts_ms, |prev| prev.max(ts_ms)));
                 }
 
@@ -328,13 +330,7 @@ fn extract_text_content(content: RawContent) -> String {
         RawContent::Text(s) => s,
         RawContent::Blocks(blocks) => blocks
             .into_iter()
-            .filter_map(|b| {
-                if b.block_type == "text" {
-                    b.text
-                } else {
-                    None
-                }
-            })
+            .filter_map(|b| if b.block_type == "text" { b.text } else { None })
             .collect::<Vec<_>>()
             .join(" "),
     }
@@ -363,12 +359,7 @@ fn parse_iso8601_to_epoch_ms(s: &str) -> Option<u64> {
     let min: u32 = s.get(14..16)?.parse().ok()?;
     let sec: u32 = s.get(17..19)?.parse().ok()?;
 
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 60
-    {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
 
@@ -422,8 +413,8 @@ fn parse_iso8601_to_epoch_ms(s: &str) -> Option<u64> {
     }
 
     let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64)
-        - tz_offset_secs;
+    let secs =
+        days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64) - tz_offset_secs;
     if secs < 0 {
         return None;
     }

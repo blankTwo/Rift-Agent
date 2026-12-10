@@ -325,15 +325,26 @@ mod tests {
     /// Everything `materialize` would put on disk, without a temp dir.
     fn bundled_files(persona: &BundledPersona) -> Vec<String> {
         let mut files = vec![persona.source.to_string()];
-        files.extend(persona.refs.iter().map(|reference| reference.source.to_string()));
+        files.extend(
+            persona
+                .refs
+                .iter()
+                .map(|reference| reference.source.to_string()),
+        );
         files
     }
 
     #[test]
     fn bundled_persona_is_non_empty_markdown() {
         let persona = default_persona();
-        assert!(persona.source.len() > 2_000, "persona should be a real prompt");
-        assert!(persona.source.contains("## "), "persona should have sections");
+        assert!(
+            persona.source.len() > 2_000,
+            "persona should be a real prompt"
+        );
+        assert!(
+            persona.source.contains("## "),
+            "persona should have sections"
+        );
         assert!(persona.source.starts_with("<!--"));
         // 短版不需要 ref：它本来就只有几千字符。
         assert!(persona.refs.is_empty());

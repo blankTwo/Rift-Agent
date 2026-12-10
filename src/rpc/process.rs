@@ -13,7 +13,9 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
-    #[error("could not locate pi runtime (checked PI_CLI_ENTRY, PI_BIN, bundled resources, and PATH)")]
+    #[error(
+        "could not locate pi runtime (checked PI_CLI_ENTRY, PI_BIN, bundled resources, and PATH)"
+    )]
     RuntimeNotFound,
     #[error("failed to spawn pi process: {0}")]
     Spawn(#[from] std::io::Error),
@@ -55,7 +57,11 @@ impl PiRuntime {
 
         // 2. Bundled resources/node + resources/pi/cli.js next to executable
         if let (Some(node_bin), Some(cli_js)) = (find_bundled_node(), find_bundled_cli_js()) {
-            debug!(?node_bin, ?cli_js, "resolved pi runtime via bundled resources");
+            debug!(
+                ?node_bin,
+                ?cli_js,
+                "resolved pi runtime via bundled resources"
+            );
             return Ok(Self::NodeScript { node_bin, cli_js });
         }
 

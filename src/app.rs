@@ -15,15 +15,15 @@ use uuid::Uuid;
 use crate::config::model_discovery::{self, DiscoveredModel};
 use crate::config::pi_config::{
     self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
-    PiSettingsPatch, RiftProfilePref, ResourceScope, UiPreferences,
+    PiSettingsPatch, ResourceScope, RiftProfilePref, UiPreferences,
 };
 use crate::platform::clipboard;
+use crate::rpc::process::PiRuntime;
 use crate::rpc::{
     AgentEvent, AssistantMessageEvent, BashResult, ExtensionUiRequest, ExtensionUiResponse,
     ForkMessagesData, ModelInfo, RpcClient, RpcClientConfig, RpcCommand, RpcNotification,
     RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel, TreeData,
 };
-use crate::rpc::process::PiRuntime;
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
 use crate::ui::chat_view::{
@@ -45,17 +45,17 @@ use crate::ui::modals::{
     ModelPickerAction, ModelPickerItem, ModelPickerProps, ThinkingPickerAction,
     ThinkingPickerProps,
 };
+use crate::ui::rift_drawer::{render_rift_drawer, RiftDrawerAction, RiftDrawerProps};
 use crate::ui::settings_modal::{
-    render_settings_modal, CustomProviderFormProps, CustomProviderItem,
-    ExtensionMcpItem, ExtensionMcpKind, McpProbe, McpScope, McpServerFormProps, McpServerItem,
-    PluginItem, ProviderProtocol, RiftSessionCommand, SettingsModalAction, SettingsModalProps,
-    SettingsTab, UiFontScale,
+    render_settings_modal, CustomProviderFormProps, CustomProviderItem, ExtensionMcpItem,
+    ExtensionMcpKind, McpProbe, McpScope, McpServerFormProps, McpServerItem, PluginItem,
+    ProviderProtocol, RiftSessionCommand, SettingsModalAction, SettingsModalProps, SettingsTab,
+    UiFontScale,
 };
 use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
 };
 use crate::ui::theme::{apply_theme_mode, is_dark_mode, PiPalette};
-use crate::ui::rift_drawer::{render_rift_drawer, RiftDrawerAction, RiftDrawerProps};
 use crate::ui::titlebar::{render_titlebar, SessionTabItem, TitlebarAction, TitlebarViewProps};
 
 struct TabSession {
@@ -268,9 +268,8 @@ impl RiftAgentApp {
                 .submit_on_enter(true)
         });
         let extension_input = cx.new(|cx| InputState::new(window, cx));
-        let command_palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索命令、设置或会话...")
-        });
+        let command_palette_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索命令、设置或会话..."));
         let model_picker_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型或服务商..."));
 
@@ -280,9 +279,8 @@ impl RiftAgentApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1"));
         let custom_api_key_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("sk-...（编辑时留空保留原 Key）"));
-        let custom_model_ids_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("model-1, model-2")
-        });
+        let custom_model_ids_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("model-1, model-2"));
         let custom_context_window_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("128000");
             s.set_value("128000", window, cx);
@@ -291,10 +289,11 @@ impl RiftAgentApp {
         let mcp_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 github-mcp"));
         let mcp_endpoint_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("命令或 URL，例如 npx -y @modelcontextprotocol/server-github")
+            InputState::new(window, cx)
+                .placeholder("命令或 URL，例如 npx -y @modelcontextprotocol/server-github")
         });
-        let plugin_install_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("npm:pkg 或 npm:@scope/pkg"));
+        let plugin_install_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("npm:pkg 或 npm:@scope/pkg"));
         let proxy_url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("http://127.0.0.1:7890");
             if !initial_proxy.is_empty() {
@@ -354,9 +353,7 @@ impl RiftAgentApp {
 
         let custom_providers = load_custom_provider_items();
         let extensions_mcp = load_extensions_and_mcp_items(&cwd);
-        let agent_dir_label = pi_config::resolve_agent_dir()
-            .to_string_lossy()
-            .to_string();
+        let agent_dir_label = pi_config::resolve_agent_dir().to_string_lossy().to_string();
 
         // Restore the persisted appearance before the first frame so the window
         // never flashes the wrong theme. The window chrome is already themed in
@@ -387,11 +384,15 @@ impl RiftAgentApp {
             active_tab_id: live_tab_id.clone(),
             sidebar_open: true,
             sidebar_width: clamp_sidebar_width(
-                ui_prefs.sidebar_width.unwrap_or(crate::ui::theme::SIDEBAR_WIDTH),
+                ui_prefs
+                    .sidebar_width
+                    .unwrap_or(crate::ui::theme::SIDEBAR_WIDTH),
             ),
             inspector_open: false,
             inspector_width: clamp_inspector_width(
-                ui_prefs.inspector_width.unwrap_or(crate::ui::theme::INSPECTOR_WIDTH),
+                ui_prefs
+                    .inspector_width
+                    .unwrap_or(crate::ui::theme::INSPECTOR_WIDTH),
             ),
             dragging_resize: None,
             inspector_tab: InspectorTab::Changes,
@@ -500,9 +501,7 @@ impl RiftAgentApp {
     }
 
     fn reload_pi_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.agent_dir_label = pi_config::resolve_agent_dir()
-            .to_string_lossy()
-            .to_string();
+        self.agent_dir_label = pi_config::resolve_agent_dir().to_string_lossy().to_string();
 
         if let Ok(settings) = pi_config::load_pi_settings() {
             let model_label = format_settings_default_model(&settings);
@@ -537,7 +536,8 @@ impl RiftAgentApp {
         }
         // Drop probes for servers that are gone so the detail pane stays honest.
         let names: HashSet<&str> = self.mcp_entries.iter().map(|e| e.name.as_str()).collect();
-        self.mcp_probes.retain(|name, _| names.contains(name.as_str()));
+        self.mcp_probes
+            .retain(|name, _| names.contains(name.as_str()));
     }
 
     /// Config entries -> the master-detail items the settings modal renders.
@@ -567,8 +567,7 @@ impl RiftAgentApp {
     /// 重扫插件列表（盘 + `settings.json` 的 `packages`），保留选中项。
     fn reload_plugins(&mut self, cwd: &Path) {
         let previous = self.plugin_selected.clone();
-        self.plugin_entries =
-            build_plugin_items(cwd, self.re_handbook);
+        self.plugin_entries = build_plugin_items(cwd, self.re_handbook);
         let still_there = previous
             .as_deref()
             .map(|id| self.plugin_entries.iter().any(|item| item.id == id))
@@ -596,11 +595,7 @@ impl RiftAgentApp {
 
     fn active_tab_mut(&mut self) -> &mut TabSession {
         let id = self.active_tab_id.clone();
-        let idx = self
-            .tabs
-            .iter()
-            .position(|t| t.id == id)
-            .unwrap_or(0);
+        let idx = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
         &mut self.tabs[idx]
     }
 
@@ -677,12 +672,7 @@ impl RiftAgentApp {
     }
 
     /// Focus the tab already showing `session_path`, or open it as a new tab.
-    fn open_session_tab(
-        &mut self,
-        cwd: PathBuf,
-        session_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_session_tab(&mut self, cwd: PathBuf, session_path: PathBuf, cx: &mut Context<Self>) {
         if let Some(existing) = self
             .tabs
             .iter()
@@ -1346,8 +1336,8 @@ impl RiftAgentApp {
                         self.status_toast = Some((format!("{}: {}", status_key, txt), false));
                     }
                 }
-                ExtensionUiRequest::SetWidget { .. }
-                | ExtensionUiRequest::SetEditorText { .. } => {}
+                ExtensionUiRequest::SetWidget { .. } | ExtensionUiRequest::SetEditorText { .. } => {
+                }
             },
             RpcNotification::Event(event) => match event {
                 AgentEvent::AgentStart { .. } => {
@@ -1514,10 +1504,7 @@ impl RiftAgentApp {
 
                             let idx = tool_calls.iter().position(|tc| {
                                 tc.id == slot_id
-                                    || real_id
-                                        .as_deref()
-                                        .map(|rid| tc.id == rid)
-                                        .unwrap_or(false)
+                                    || real_id.as_deref().map(|rid| tc.id == rid).unwrap_or(false)
                             });
 
                             if let Some(i) = idx {
@@ -1542,10 +1529,8 @@ impl RiftAgentApp {
                                     .as_ref()
                                     .and_then(|a| serde_json::to_string_pretty(a).ok())
                                     .unwrap_or_default();
-                                let args_summary = args_val
-                                    .as_ref()
-                                    .map(summarize_args)
-                                    .unwrap_or_default();
+                                let args_summary =
+                                    args_val.as_ref().map(summarize_args).unwrap_or_default();
                                 let final_id = real_id.clone().unwrap_or(slot_id);
                                 tool_calls.push(ToolCallItem {
                                     id: final_id.clone(),
@@ -1698,11 +1683,7 @@ impl RiftAgentApp {
                 let want = matches!(action, RiftDrawerAction::On);
                 let tab_id = self.active_tab_id.clone();
                 let Some(invocation) = rift_invocation(self.active_tab()) else {
-                    self.show_toast(
-                        "当前会话没有 /rift：可能已在「设置 → 人设」停用",
-                        true,
-                        cx,
-                    );
+                    self.show_toast("当前会话没有 /rift：可能已在「设置 → 人设」停用", true, cx);
                     return;
                 };
                 let command = match action {
@@ -1793,11 +1774,8 @@ impl RiftAgentApp {
                 cx.notify();
             }
             SidebarAction::ToggleAllProjects => {
-                let all_keys: Vec<String> = self
-                    .project_groups
-                    .iter()
-                    .map(project_group_key)
-                    .collect();
+                let all_keys: Vec<String> =
+                    self.project_groups.iter().map(project_group_key).collect();
                 if self.collapsed_projects.len() < all_keys.len() {
                     self.collapsed_projects.extend(all_keys);
                 } else {
@@ -1839,9 +1817,11 @@ impl RiftAgentApp {
             ChatAction::ToggleThinking(msg_id) => {
                 let tab = self.active_tab_mut();
                 if let Some(ChatItem::Assistant {
-                    thinking: Some(tb),
-                    ..
-                }) = tab.messages.iter_mut().find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
+                    thinking: Some(tb), ..
+                }) = tab
+                    .messages
+                    .iter_mut()
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
                 {
                     tb.expanded = !tb.expanded;
                 }
@@ -1897,9 +1877,7 @@ impl RiftAgentApp {
                     if let Some(client) = tab.client.clone() {
                         let fork_id = msg_id.clone();
                         rt.spawn(async move {
-                            let _ = client
-                                .request(RpcCommand::Fork { entry_id: fork_id })
-                                .await;
+                            let _ = client.request(RpcCommand::Fork { entry_id: fork_id }).await;
                         });
                     }
                     let cutoff = tab
@@ -2239,9 +2217,7 @@ impl RiftAgentApp {
                 let res = match mode {
                     PromptDispatch::Prompt => client.prompt(trimmed, None, None).await.map(|_| ()),
                     PromptDispatch::Steer => client.steer(trimmed, None).await.map(|_| ()),
-                    PromptDispatch::FollowUp => {
-                        client.follow_up(trimmed, None).await.map(|_| ())
-                    }
+                    PromptDispatch::FollowUp => client.follow_up(trimmed, None).await.map(|_| ()),
                 };
                 if let Err(e) = res {
                     warn!(error = %e, "failed to dispatch prompt");
@@ -2289,9 +2265,7 @@ impl RiftAgentApp {
 
         // Never leave the button spinning if the extension goes quiet.
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(8))
-                .await;
+            cx.background_executor().timer(Duration::from_secs(8)).await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(tab) = app.tab_by_id_mut(&tab_id) {
                     if tab.rift_status_pending {
@@ -2551,7 +2525,10 @@ impl RiftAgentApp {
     fn handle_composer_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let composer_text = self.composer_input.read(cx).value().to_string();
         if composer_text.starts_with('/') {
-            let prefix = composer_text.strip_prefix('/').unwrap_or_default().to_lowercase();
+            let prefix = composer_text
+                .strip_prefix('/')
+                .unwrap_or_default()
+                .to_lowercase();
             let matches: Vec<String> = self
                 .active_tab()
                 .slash_commands
@@ -2626,11 +2603,7 @@ impl RiftAgentApp {
                 let path_buf = PathBuf::from(&path_str);
                 match store::parse_session_file(&path_buf) {
                     Some(info) => self.open_session_tab(PathBuf::from(info.cwd), path_buf, cx),
-                    None => self.open_session_tab(
-                        self.active_tab().cwd.clone(),
-                        path_buf,
-                        cx,
-                    ),
+                    None => self.open_session_tab(self.active_tab().cwd.clone(), path_buf, cx),
                 }
             }
             CommandPaletteAction::ToggleTheme => {
@@ -2991,7 +2964,11 @@ impl RiftAgentApp {
                     }
                 }
                 if candidates.is_empty() {
-                    self.show_toast("暂无已配置模型（请先在 models.json 添加自定义服务商）", true, cx);
+                    self.show_toast(
+                        "暂无已配置模型（请先在 models.json 添加自定义服务商）",
+                        true,
+                        cx,
+                    );
                     return;
                 }
                 let next_idx = candidates
@@ -3196,10 +3173,8 @@ impl RiftAgentApp {
                                         .trim()
                                         .to_string();
                                     if typed.is_empty() && models.len() <= 12 {
-                                        let ids: Vec<String> = models
-                                            .iter()
-                                            .map(|model| model.id.clone())
-                                            .collect();
+                                        let ids: Vec<String> =
+                                            models.iter().map(|model| model.id.clone()).collect();
                                         app.custom_model_ids_input.update(cx, |state, cx| {
                                             state.set_value(
                                                 model_discovery::join_model_ids(&ids),
@@ -3224,11 +3199,7 @@ impl RiftAgentApp {
                 return;
             }
             SettingsModalAction::ToggleCustomModelId(id) => {
-                let current = self
-                    .custom_model_ids_input
-                    .read(cx)
-                    .value()
-                    .to_string();
+                let current = self.custom_model_ids_input.read(cx).value().to_string();
                 let next = model_discovery::toggle_model_id(&current, &id);
                 self.custom_model_ids_input
                     .update(cx, |s, cx| s.set_value(next, window, cx));
@@ -3313,10 +3284,8 @@ impl RiftAgentApp {
                     .to_string();
 
                 if name.is_empty() || base_url.is_empty() || model_ids.is_empty() {
-                    self.custom_test_status = Some((
-                        "服务商名称、Base URL 与模型 ID 不能为空".to_string(),
-                        false,
-                    ));
+                    self.custom_test_status =
+                        Some(("服务商名称、Base URL 与模型 ID 不能为空".to_string(), false));
                     cx.notify();
                     return;
                 }
@@ -3366,8 +3335,7 @@ impl RiftAgentApp {
                         self.custom_providers = load_custom_provider_items();
                         self.custom_discovered_models.clear();
                         self.custom_models_error = None;
-                        self.custom_test_status =
-                            Some(("已保存到 models.json".to_string(), true));
+                        self.custom_test_status = Some(("已保存到 models.json".to_string(), true));
                         self.custom_name_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         self.custom_base_url_input
@@ -3433,12 +3401,7 @@ impl RiftAgentApp {
             }
             SettingsModalAction::AddMcpServer => {
                 let name = self.mcp_name_input.read(cx).value().trim().to_string();
-                let endpoint = self
-                    .mcp_endpoint_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
+                let endpoint = self.mcp_endpoint_input.read(cx).value().trim().to_string();
                 if name.is_empty() || endpoint.is_empty() {
                     self.show_toast("请填写 MCP 名称与命令/URL", true, cx);
                     return;
@@ -3586,7 +3549,11 @@ impl RiftAgentApp {
                         );
                     }
                     Ok(false) => {
-                        self.show_toast(format!("{} 里没有 {name}", entry.source_path.to_string_lossy()), true, cx);
+                        self.show_toast(
+                            format!("{} 里没有 {name}", entry.source_path.to_string_lossy()),
+                            true,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         self.show_toast(format!("删除 MCP 服务失败：{err}"), true, cx);
@@ -3649,7 +3616,11 @@ impl RiftAgentApp {
                     format!(
                         "{}：{}人设",
                         family.label(),
-                        if enabled { "已开启，" } else { "已关闭，" }
+                        if enabled {
+                            "已开启，"
+                        } else {
+                            "已关闭，"
+                        }
                     ),
                     false,
                     cx,
@@ -3744,12 +3715,7 @@ impl RiftAgentApp {
                 cx.notify();
             }
             SettingsModalAction::SaveRiftCustomSource => {
-                let raw = self
-                    .rift_source_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
+                let raw = self.rift_source_input.read(cx).value().trim().to_string();
                 self.rift.custom_source = raw.clone();
                 self.persist_ui_prefs(cx);
                 let tab_id = self.active_tab_id.clone();
@@ -3809,7 +3775,11 @@ impl RiftAgentApp {
                     return;
                 }
                 let Some(spec) = item.uninstall_spec.clone() else {
-                    self.show_toast("本地文件形式的扩展/Agent 没有开关，删掉文件即停用", true, cx);
+                    self.show_toast(
+                        "本地文件形式的扩展/Agent 没有开关，删掉文件即停用",
+                        true,
+                        cx,
+                    );
                     return;
                 };
                 let path = self.settings_path_for(item.scope);
@@ -3827,7 +3797,9 @@ impl RiftAgentApp {
                         );
                         cx.notify();
                     }
-                    Err(err) => self.show_toast(format!("写入 settings.json 失败：{err}"), true, cx),
+                    Err(err) => {
+                        self.show_toast(format!("写入 settings.json 失败：{err}"), true, cx)
+                    }
                 }
             }
             SettingsModalAction::SetPluginScopeEnabled { scope, enabled } => {
@@ -3857,7 +3829,9 @@ impl RiftAgentApp {
                 let targets: Vec<String> = self
                     .plugin_entries
                     .iter()
-                    .filter(|item| item.scope == scope && item.can_toggle && item.enabled != enabled)
+                    .filter(|item| {
+                        item.scope == scope && item.can_toggle && item.enabled != enabled
+                    })
                     .filter_map(|item| item.uninstall_spec.clone())
                     .collect();
                 let path = self.settings_path_for(scope);
@@ -3927,15 +3901,19 @@ impl RiftAgentApp {
                 self.plugin_add_open = !self.plugin_add_open;
                 cx.notify();
             }
-            SettingsModalAction::InstallPlugin
-            | SettingsModalAction::RemovePlugin(_) => {
+            SettingsModalAction::InstallPlugin | SettingsModalAction::RemovePlugin(_) => {
                 let is_install = matches!(action, SettingsModalAction::InstallPlugin);
                 if self.plugin_busy {
                     return;
                 }
                 let cwd = self.active_tab().cwd.clone();
                 let args: Vec<String> = if is_install {
-                    let spec = self.plugin_install_input.read(cx).value().trim().to_string();
+                    let spec = self
+                        .plugin_install_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_string();
                     if spec.is_empty() {
                         self.show_toast("请填写要安装的 spec", true, cx);
                         return;
@@ -3954,7 +3932,11 @@ impl RiftAgentApp {
                         return;
                     }
                     let Some(spec) = item.uninstall_spec.clone() else {
-                        self.show_toast("本地文件形式的扩展/Agent 不由 pi 管理，请手动删除", true, cx);
+                        self.show_toast(
+                            "本地文件形式的扩展/Agent 不由 pi 管理，请手动删除",
+                            true,
+                            cx,
+                        );
                         return;
                     };
                     let mut args = vec!["remove".to_string(), spec];
@@ -4026,7 +4008,11 @@ impl RiftAgentApp {
             SettingsModalAction::SaveProxySettings => {
                 let url = self.proxy_url_input.read(cx).value().trim().to_string();
                 let patch = PiSettingsPatch {
-                    http_proxy: Some(if url.is_empty() { None } else { Some(url.clone()) }),
+                    http_proxy: Some(if url.is_empty() {
+                        None
+                    } else {
+                        Some(url.clone())
+                    }),
                     ..Default::default()
                 };
                 match pi_config::save_pi_settings_patch(&patch) {
@@ -4131,7 +4117,10 @@ impl Render for RiftAgentApp {
         let composer_text = self.composer_input.read(cx).value().to_string();
 
         let slash_suggestions: Vec<SlashCommandSuggestion> = if composer_text.starts_with('/') {
-            let prefix = composer_text.strip_prefix('/').unwrap_or_default().to_lowercase();
+            let prefix = composer_text
+                .strip_prefix('/')
+                .unwrap_or_default()
+                .to_lowercase();
             active_tab
                 .slash_commands
                 .iter()
@@ -4146,19 +4135,19 @@ impl Render for RiftAgentApp {
             Vec::new()
         };
 
-        let file_suggestions: Vec<FileRefSuggestion> = if let Some(at_idx) = composer_text.rfind('@')
-        {
-            let needle = composer_text[at_idx + 1..].to_lowercase();
-            active_tab
-                .workspace_files
-                .iter()
-                .filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle))
-                .take(8)
-                .map(|f| FileRefSuggestion { path: f.clone() })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let file_suggestions: Vec<FileRefSuggestion> =
+            if let Some(at_idx) = composer_text.rfind('@') {
+                let needle = composer_text[at_idx + 1..].to_lowercase();
+                active_tab
+                    .workspace_files
+                    .iter()
+                    .filter(|f| needle.is_empty() || f.to_lowercase().contains(&needle))
+                    .take(8)
+                    .map(|f| FileRefSuggestion { path: f.clone() })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let workspace_name = active_tab.workspace_name();
         let git_branch = active_tab.git_changes.branch.clone();
@@ -4191,8 +4180,10 @@ impl Render for RiftAgentApp {
             "未连接（请检查 pi CLI）"
         };
 
-        let is_resizing_sidebar = matches!(self.dragging_resize, Some(ResizeTarget::Sidebar { .. }));
-        let is_resizing_inspector = matches!(self.dragging_resize, Some(ResizeTarget::Inspector { .. }));
+        let is_resizing_sidebar =
+            matches!(self.dragging_resize, Some(ResizeTarget::Sidebar { .. }));
+        let is_resizing_inspector =
+            matches!(self.dragging_resize, Some(ResizeTarget::Inspector { .. }));
 
         div()
             .relative()
@@ -4534,7 +4525,12 @@ impl Render for RiftAgentApp {
                 let mut picker_models: Vec<ModelPickerItem> = Vec::new();
                 for cp in &self.custom_providers {
                     let ctx_win = cp.context_window.trim().parse::<u64>().ok();
-                    for mid in cp.model_ids.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    for mid in cp
+                        .model_ids
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
                         picker_models.push(ModelPickerItem {
                             id: mid.to_string(),
                             name: mid.to_string(),
@@ -4649,8 +4645,7 @@ impl Render for RiftAgentApp {
                         rift_status_busy: self.active_tab().rift_status_busy,
                         re_handbook: self.re_handbook,
                         rift_enabled: self.rift.enabled,
-                        rift_scope_all: self.rift.scope
-                            == crate::bundled_ext::RiftScope::All,
+                        rift_scope_all: self.rift.scope == crate::bundled_ext::RiftScope::All,
                         rift_bindings: &self.rift.bindings,
                         rift_normalize: self.rift.normalize,
                         rift_anchor: self.rift.anchor,
@@ -4834,8 +4829,10 @@ async fn probe_mcp_servers(cwd: &Path) -> Result<HashMap<String, McpProbe>, Stri
 fn build_plugin_items(cwd: &Path, re_handbook: bool) -> Vec<PluginItem> {
     let agent_dir = pi_config::resolve_agent_dir();
     let resources = pi_config::discover_extensions_and_skills_in(&agent_dir, cwd);
-    let global_packages = pi_config::load_installed_packages_at(&pi_config::settings_file_in(&agent_dir));
-    let project_packages = pi_config::load_installed_packages_at(&pi_config::project_settings_file(cwd));
+    let global_packages =
+        pi_config::load_installed_packages_at(&pi_config::settings_file_in(&agent_dir));
+    let project_packages =
+        pi_config::load_installed_packages_at(&pi_config::project_settings_file(cwd));
 
     let package_dirs: Vec<PathBuf> = resources
         .iter()
@@ -4852,10 +4849,7 @@ fn build_plugin_items(cwd: &Path, re_handbook: bool) -> Vec<PluginItem> {
         match res.kind {
             DiscoveredResourceKind::NpmPackage => {
                 let detail = pi_config::plugin_detail(res);
-                let pkg_name = detail
-                    .package
-                    .clone()
-                    .unwrap_or_else(|| res.name.clone());
+                let pkg_name = detail.package.clone().unwrap_or_else(|| res.name.clone());
                 let spec = format!("npm:{pkg_name}");
                 let listed = match scope {
                     McpScope::Global | McpScope::Bundled => &global_packages,
@@ -4983,7 +4977,11 @@ async fn run_pi_subcommand(cwd: &Path, args: Vec<String>) -> Result<String, Stri
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("pi {} 失败（退出码 {:?}）", args.join(" "), output.status.code())
+            format!(
+                "pi {} 失败（退出码 {:?}）",
+                args.join(" "),
+                output.status.code()
+            )
         } else {
             stderr
         });
@@ -5313,7 +5311,9 @@ fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
                 .iter()
                 .filter_map(|part| {
                     if part.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        part.get("text").and_then(|t| t.as_str()).map(|s| s.to_string())
+                        part.get("text")
+                            .and_then(|t| t.as_str())
+                            .map(|s| s.to_string())
                     } else {
                         None
                     }
@@ -5395,11 +5395,7 @@ fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
 }
 
 /// Apply the persisted UI font scale to the window rem size and theme font size.
-fn apply_font_scale(
-    scale: UiFontScale,
-    window: &mut Window,
-    cx: &mut Context<RiftAgentApp>,
-) {
+fn apply_font_scale(scale: UiFontScale, window: &mut Window, cx: &mut Context<RiftAgentApp>) {
     let rem_px = scale.rem_px();
     window.set_rem_size(px(rem_px));
     Theme::global_mut(cx).font_size = px(rem_px);
@@ -5588,8 +5584,8 @@ mod tests {
             .expect("reordered report");
         assert_eq!(status.state, "persona");
         // The pre-0.4 spelling still parses.
-        let legacy = parse_rift_status("rift status: enabled=on mode=strict")
-            .expect("legacy report");
+        let legacy =
+            parse_rift_status("rift status: enabled=on mode=strict").expect("legacy report");
         assert!(legacy.enabled);
     }
 }

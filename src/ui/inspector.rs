@@ -155,10 +155,7 @@ pub fn render_inspector<V: 'static>(
                         .rounded(radius_sm())
                         .text_color(palette.text_secondary)
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(palette.hover_bg)
-                                .text_color(palette.text_primary)
-                        })
+                        .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             on_refresh(this, InspectorAction::Refresh, window, cx);
                         }))
@@ -186,8 +183,9 @@ pub fn render_inspector<V: 'static>(
                 on_action,
             )
             .into_any_element(),
-            InspectorTab::Tree => render_tree_tab(props.tree_rows, &palette, cx, on_action)
-                .into_any_element(),
+            InspectorTab::Tree => {
+                render_tree_tab(props.tree_rows, &palette, cx, on_action).into_any_element()
+            }
         })
 }
 
@@ -389,7 +387,8 @@ fn render_tree_tab<V: 'static>(
         .into_any_element()
 }
 
-fn status_badge_colors(status: FileChangeStatus, palette: &PiPalette) -> (Hsla, Hsla) {    match status {
+fn status_badge_colors(status: FileChangeStatus, palette: &PiPalette) -> (Hsla, Hsla) {
+    match status {
         FileChangeStatus::Added | FileChangeStatus::Untracked => {
             (palette.diff_add_bg, palette.diff_add_fg)
         }
@@ -585,13 +584,14 @@ fn render_changes_tab<V: 'static>(
                                         .min_w_0()
                                         .flex_1()
                                         .child(
-                                            div()
-                                                .text_color(palette.text_muted)
-                                                .child(Icon::new(if is_collapsed {
+                                            div().text_color(palette.text_muted).child(
+                                                Icon::new(if is_collapsed {
                                                     IconName::ChevronRight
                                                 } else {
                                                     IconName::ChevronDown
-                                                }).size(px(12.0))),
+                                                })
+                                                .size(px(12.0)),
+                                            ),
                                         )
                                         .child(
                                             div()
@@ -906,111 +906,47 @@ fn render_files_tab<V: 'static>(
                             .child("暂无已索引的工作区文件"),
                     )
                 })
-                .when(!files.is_empty() && is_searching && match_count == 0, |this| {
-                    this.child(
-                        div()
-                            .p_3()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(format!("没有匹配的文件 \"{}\"", query_trimmed)),
-                    )
-                })
-                .children(grouped.into_iter().enumerate().map(|(d_idx, (dir, entries))| {
-                    let is_collapsed = collapsed_dirs.contains(&dir) && !is_searching;
-                    let dir_toggle = dir.clone();
-                    let on_toggle_dir = on_action.clone();
-                    let dir_label = if dir == "." { "root" } else { dir.as_str() };
-
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
+                .when(
+                    !files.is_empty() && is_searching && match_count == 0,
+                    |this| {
+                        this.child(
                             div()
-                                .id(("ws-dir", d_idx))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_2()
-                                .py_1()
-                                .rounded(radius_sm())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.hover_bg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_toggle_dir(
-                                        this,
-                                        InspectorAction::ToggleFileDir(dir_toggle.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_color(palette.text_muted)
-                                                .child(Icon::new(if is_collapsed {
-                                                    IconName::ChevronRight
-                                                } else {
-                                                    IconName::ChevronDown
-                                                }).size(px(12.0))),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.text_muted)
-                                                .child(Icon::new(if is_collapsed {
-                                                    IconName::FolderClosed
-                                                } else {
-                                                    IconName::FolderOpen
-                                                }).size(px(12.0))),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_secondary)
-                                                .truncate()
-                                                .child(dir_label.to_string()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(radius_sm())
-                                        .bg(palette.pill_bg)
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(format!("{}", entries.len())),
-                                ),
+                                .p_3()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(format!("没有匹配的文件 \"{}\"", query_trimmed)),
                         )
-                        .when(!is_collapsed, |this| {
-                            this.children(entries.into_iter().enumerate().map(
-                                |(f_idx, (full_path, name))| {
-                                    let on_insert = on_action.clone();
+                    },
+                )
+                .children(
+                    grouped
+                        .into_iter()
+                        .enumerate()
+                        .map(|(d_idx, (dir, entries))| {
+                            let is_collapsed = collapsed_dirs.contains(&dir) && !is_searching;
+                            let dir_toggle = dir.clone();
+                            let on_toggle_dir = on_action.clone();
+                            let dir_label = if dir == "." { "root" } else { dir.as_str() };
+
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
                                     div()
-                                        .id(("ws-file", d_idx * 1000 + f_idx))
+                                        .id(("ws-dir", d_idx))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .ml_3()
                                         .px_2()
                                         .py_1()
                                         .rounded(radius_sm())
-                                        .text_xs()
-                                        .text_color(palette.text_secondary)
                                         .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(palette.hover_bg).text_color(palette.text_primary)
-                                        })
+                                        .hover(|s| s.bg(palette.hover_bg))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_insert(
+                                            on_toggle_dir(
                                                 this,
-                                                InspectorAction::InsertFileRef(full_path.clone()),
+                                                InspectorAction::ToggleFileDir(dir_toggle.clone()),
                                                 window,
                                                 cx,
                                             );
@@ -1022,11 +958,33 @@ fn render_files_tab<V: 'static>(
                                                 .gap_1p5()
                                                 .min_w_0()
                                                 .child(
-                                                    div()
-                                                        .text_color(palette.text_muted)
-                                                        .child(Icon::new(IconName::FileText).size(px(12.0))),
+                                                    div().text_color(palette.text_muted).child(
+                                                        Icon::new(if is_collapsed {
+                                                            IconName::ChevronRight
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        })
+                                                        .size(px(12.0)),
+                                                    ),
                                                 )
-                                                .child(div().truncate().child(name)),
+                                                .child(
+                                                    div().text_color(palette.text_muted).child(
+                                                        Icon::new(if is_collapsed {
+                                                            IconName::FolderClosed
+                                                        } else {
+                                                            IconName::FolderOpen
+                                                        })
+                                                        .size(px(12.0)),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_secondary)
+                                                        .truncate()
+                                                        .child(dir_label.to_string()),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -1036,11 +994,71 @@ fn render_files_tab<V: 'static>(
                                                 .bg(palette.pill_bg)
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
-                                                .child("@"),
-                                        )
-                                },
-                            ))
-                        })
-                })),
+                                                .child(format!("{}", entries.len())),
+                                        ),
+                                )
+                                .when(!is_collapsed, |this| {
+                                    this.children(entries.into_iter().enumerate().map(
+                                        |(f_idx, (full_path, name))| {
+                                            let on_insert = on_action.clone();
+                                            div()
+                                                .id(("ws-file", d_idx * 1000 + f_idx))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .ml_3()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(radius_sm())
+                                                .text_xs()
+                                                .text_color(palette.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(palette.hover_bg)
+                                                        .text_color(palette.text_primary)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        on_insert(
+                                                            this,
+                                                            InspectorAction::InsertFileRef(
+                                                                full_path.clone(),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_color(palette.text_muted)
+                                                                .child(
+                                                                    Icon::new(IconName::FileText)
+                                                                        .size(px(12.0)),
+                                                                ),
+                                                        )
+                                                        .child(div().truncate().child(name)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(radius_sm())
+                                                        .bg(palette.pill_bg)
+                                                        .text_xs()
+                                                        .text_color(palette.text_muted)
+                                                        .child("@"),
+                                                )
+                                        },
+                                    ))
+                                })
+                        }),
+                ),
         )
 }

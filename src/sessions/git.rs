@@ -220,9 +220,15 @@ fn parse_numstat(output: &str) -> HashMap<String, (usize, usize)> {
     let mut map = HashMap::new();
     for line in output.lines() {
         let mut parts = line.splitn(3, '\t');
-        let Some(add_str) = parts.next() else { continue };
-        let Some(rem_str) = parts.next() else { continue };
-        let Some(raw_path) = parts.next() else { continue };
+        let Some(add_str) = parts.next() else {
+            continue;
+        };
+        let Some(rem_str) = parts.next() else {
+            continue;
+        };
+        let Some(raw_path) = parts.next() else {
+            continue;
+        };
 
         let added = add_str.parse::<usize>().unwrap_or(0);
         let removed = rem_str.parse::<usize>().unwrap_or(0);

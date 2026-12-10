@@ -166,7 +166,10 @@ mod tests {
     #[test]
     fn frontmatter_matches_the_name_pi_validates() {
         let head = RE_HANDBOOK_FILES[0].source;
-        assert!(head.starts_with("---\n"), "skill file must open with frontmatter");
+        assert!(
+            head.starts_with("---\n"),
+            "skill file must open with frontmatter"
+        );
         assert!(head.contains(&format!("name: {RE_HANDBOOK_ID}")));
         let description = head
             .lines()

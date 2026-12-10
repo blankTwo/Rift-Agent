@@ -6,7 +6,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::glass::{glass_button, glass_emphasis, glass_segmented, glass_switch, GlassSegment, GLASS_GAP};
+use super::glass::{
+    glass_button, glass_emphasis, glass_segmented, glass_switch, GlassSegment, GLASS_GAP,
+};
 use super::theme::{radius_lg, radius_md, radius_sm, radius_xl, PiPalette};
 use crate::config::model_discovery::DiscoveredModel;
 
@@ -384,9 +386,15 @@ pub enum SettingsModalAction {
     // Tab 3: Plugins (master-detail)
     SelectPlugin(String),
     /// 只有 npm 包能开关：在 `settings.json` 的 `packages` 里增删。
-    SetPluginEnabled { id: String, enabled: bool },
+    SetPluginEnabled {
+        id: String,
+        enabled: bool,
+    },
     /// 整组开关（只作用于 npm 包：增删 `packages` 里的 spec）。
-    SetPluginScopeEnabled { scope: McpScope, enabled: bool },
+    SetPluginScopeEnabled {
+        scope: McpScope,
+        enabled: bool,
+    },
     /// 跑 `pi remove <spec>`（删文件 + 清 packages）。
     RemovePlugin(String),
     /// 重扫盘 + settings.json。
@@ -414,8 +422,14 @@ pub enum SettingsModalAction {
     RunRift(RiftSessionCommand),
     // Tab 5: MCP (master-detail)
     SelectMcpServer(String),
-    SetMcpEnabled { name: String, enabled: bool },
-    SetMcpScopeEnabled { scope: McpScope, enabled: bool },
+    SetMcpEnabled {
+        name: String,
+        enabled: bool,
+    },
+    SetMcpScopeEnabled {
+        scope: McpScope,
+        enabled: bool,
+    },
     RemoveMcpServer(String),
     /// 重新扫一遍 PATH，刷新插件页那张「本机工具」卡。
     ReprobeTools,
@@ -592,61 +606,55 @@ pub fn render_settings_modal<V: 'static>(
                                                 .child("Pi 客户端偏好设置"),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
-                                            let is_active = tab == props.active_tab;
-                                            let on_tab = on_action.clone();
-                                            div()
-                                                .id(("settings-nav-tab", idx))
-                                                .flex()
-                                                .items_center()
-                                                .gap_2p5()
-                                                .px_2p5()
-                                                .py_2()
-                                                .rounded(radius_md())
-                                                .cursor_pointer()
-                                                .when(is_active, |s| s.bg(palette.selected_bg))
-                                                .when(!is_active, |s| {
-                                                    s.hover(|h| h.bg(palette.hover_bg))
-                                                })
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    on_tab(
-                                                        this,
-                                                        SettingsModalAction::SelectTab(tab),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    Icon::new(tab.icon()).xsmall().text_color(
-                                                        if is_active {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.text_muted
-                                                        },
-                                                    ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(if is_active {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(if is_active {
-                                                            palette.text_primary
-                                                        } else {
-                                                            palette.text_secondary
-                                                        })
-                                                        .child(tab.label().to_string()),
-                                                )
-                                        })),
-                                ),
+                                .child(div().flex().flex_col().gap_0p5().children(
+                                    tabs.into_iter().enumerate().map(|(idx, tab)| {
+                                        let is_active = tab == props.active_tab;
+                                        let on_tab = on_action.clone();
+                                        div()
+                                            .id(("settings-nav-tab", idx))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded(radius_md())
+                                            .cursor_pointer()
+                                            .when(is_active, |s| s.bg(palette.selected_bg))
+                                            .when(!is_active, |s| {
+                                                s.hover(|h| h.bg(palette.hover_bg))
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_tab(
+                                                    this,
+                                                    SettingsModalAction::SelectTab(tab),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Icon::new(tab.icon()).xsmall().text_color(
+                                                if is_active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if is_active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_active {
+                                                        palette.text_primary
+                                                    } else {
+                                                        palette.text_secondary
+                                                    })
+                                                    .child(tab.label().to_string()),
+                                            )
+                                    }),
+                                )),
                         ),
                 )
                 // Right Content Column
@@ -695,8 +703,7 @@ pub fn render_settings_modal<V: 'static>(
                                         .text_color(palette.text_muted)
                                         .cursor_pointer()
                                         .hover(|s| {
-                                            s.bg(palette.hover_bg)
-                                                .text_color(palette.text_primary)
+                                            s.bg(palette.hover_bg).text_color(palette.text_primary)
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_close_x(
@@ -710,12 +717,7 @@ pub fn render_settings_modal<V: 'static>(
                                 ),
                         )
                         // Tab Body: MCP / Plugins / Models 页自己管滚动（主从两栏），其余页面统一 padding + 滚动
-                        .child(render_tab_body(
-                            &props,
-                            &palette,
-                            cx,
-                            on_action.clone(),
-                        ))
+                        .child(render_tab_body(&props, &palette, cx, on_action.clone()))
                         // Footer
                         .child(
                             div()
@@ -941,20 +943,12 @@ fn render_models_providers_tab<V: 'static>(
                     palette,
                     cx,
                     move |this, window, cx| {
-                        on_thinking(
-                            this,
-                            SettingsModalAction::CycleDefaultThinking,
-                            window,
-                            cx,
-                        );
+                        on_thinking(this, SettingsModalAction::CycleDefaultThinking, window, cx);
                     },
                 )),
         )
         .child(render_custom_providers_section(
-            props,
-            palette,
-            cx,
-            on_action,
+            props, palette, cx, on_action,
         ))
 }
 
@@ -985,12 +979,7 @@ fn default_setting_chip<V: 'static>(
                 .flex_col()
                 .gap_0p5()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(label),
-                )
+                .child(div().text_xs().text_color(palette.text_muted).child(label))
                 .child(
                     div()
                         .text_xs()
@@ -1504,28 +1493,23 @@ fn render_discovered_models<V: 'static>(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child({
-                            let vision = models.iter().filter(|model| model.supports_vision).count();
-                            if vision > 0 {
-                                format!(
-                                    "发现 {} 个模型 · {} 个支持识图 · 点击加入或移除（已选 {}）",
-                                    models.len(),
-                                    vision,
-                                    selected.len()
-                                )
-                            } else {
-                                format!(
-                                    "发现 {} 个模型 · 列表未标明识图 · 点击加入或移除（已选 {}）",
-                                    models.len(),
-                                    selected.len()
-                                )
-                            }
-                        }),
-                )
+                .child(div().text_xs().text_color(palette.text_muted).child({
+                    let vision = models.iter().filter(|model| model.supports_vision).count();
+                    if vision > 0 {
+                        format!(
+                            "发现 {} 个模型 · {} 个支持识图 · 点击加入或移除（已选 {}）",
+                            models.len(),
+                            vision,
+                            selected.len()
+                        )
+                    } else {
+                        format!(
+                            "发现 {} 个模型 · 列表未标明识图 · 点击加入或移除（已选 {}）",
+                            models.len(),
+                            selected.len()
+                        )
+                    }
+                }))
                 .child(
                     glass_button("custom-prov-fill-all-btn", palette, cx)
                         .small()
@@ -1668,13 +1652,15 @@ fn render_plugins_tab<V: 'static>(
     // ---- 左侧：作用域分组 + 插件行 ----
     let mut rows: Vec<AnyElement> = Vec::new();
     for scope in [McpScope::Bundled, McpScope::Project, McpScope::Global] {
-        let mut scoped: Vec<&PluginItem> = items.iter().filter(|item| item.scope == scope).collect();
+        let mut scoped: Vec<&PluginItem> =
+            items.iter().filter(|item| item.scope == scope).collect();
         scoped.sort_by_key(|item| item.name.to_lowercase());
         // 没有内置项时不占一组「没有插件」。
         if scope == McpScope::Bundled && scoped.is_empty() {
             continue;
         }
-        let toggleable: Vec<&PluginItem> = scoped.iter().copied().filter(|i| i.can_toggle).collect();
+        let toggleable: Vec<&PluginItem> =
+            scoped.iter().copied().filter(|i| i.can_toggle).collect();
         // Count only what has a switch: a permanently loaded built-in would
         // otherwise read as "1/2" and look like something is off.
         let on_count = toggleable.iter().filter(|item| item.enabled).count();
@@ -2140,10 +2126,22 @@ fn render_plugins_tab<V: 'static>(
 
     let on_refresh = on_action.clone();
     let busy = props.plugin_busy;
-    let ext_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "扩展").count()).sum();
-    let skill_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "技能").count()).sum();
-    let prompt_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "提示词").count()).sum();
-    let theme_count: usize = items.iter().map(|i| i.resolved.iter().filter(|(k, _)| k == "主题").count()).sum();
+    let ext_count: usize = items
+        .iter()
+        .map(|i| i.resolved.iter().filter(|(k, _)| k == "扩展").count())
+        .sum();
+    let skill_count: usize = items
+        .iter()
+        .map(|i| i.resolved.iter().filter(|(k, _)| k == "技能").count())
+        .sum();
+    let prompt_count: usize = items
+        .iter()
+        .map(|i| i.resolved.iter().filter(|(k, _)| k == "提示词").count())
+        .sum();
+    let theme_count: usize = items
+        .iter()
+        .map(|i| i.resolved.iter().filter(|(k, _)| k == "主题").count())
+        .sum();
 
     div()
         .flex()
@@ -2700,19 +2698,23 @@ fn render_mcp_tab<V: 'static>(
                 .children(rows),
         )
         .child(
-            div().border_t_1().border_color(palette.border_subtle).p_2().child(
-                glass_button("mcp-add-toggle", palette, cx)
-                    .small()
-                    .w_full()
-                    .label(if props.mcp_add_open {
-                        "收起添加"
-                    } else {
-                        "+ 添加 MCP"
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_add_toggle(this, SettingsModalAction::ToggleMcpAddForm, window, cx);
-                    })),
-            ),
+            div()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .p_2()
+                .child(
+                    glass_button("mcp-add-toggle", palette, cx)
+                        .small()
+                        .w_full()
+                        .label(if props.mcp_add_open {
+                            "收起添加"
+                        } else {
+                            "+ 添加 MCP"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_add_toggle(this, SettingsModalAction::ToggleMcpAddForm, window, cx);
+                        })),
+                ),
         );
 
     // ---- 右侧：选中服务详情 ----
@@ -2984,7 +2986,15 @@ fn render_mcp_tab<V: 'static>(
         .h_full()
         .min_h_0()
         .w_full()
-        .child(div().flex().flex_row().flex_1().min_h_0().child(left).child(right))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .child(left)
+                .child(right),
+        )
         .child(
             div()
                 .flex()
@@ -3014,11 +3024,7 @@ fn render_mcp_tab<V: 'static>(
 }
 
 /// MCP 详情里的一行：左侧固定宽度标签，右侧可换行的值。
-fn detail_row(
-    label: &str,
-    palette: &PiPalette,
-    value: impl IntoElement,
-) -> AnyElement {
+fn detail_row(label: &str, palette: &PiPalette, value: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .items_start()
@@ -3063,87 +3069,91 @@ fn extension_item_row<V: 'static>(
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(item.name.clone()),
-                                )
-                                .child(badge_pill(item.kind.label(), palette))
-                                .when_some(item.scope_label.as_deref(), |row, scope| {
-                                    row.child(badge_pill(scope, palette))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(item.description.clone()),
-                        ),
-                )
+                .flex_col()
+                .gap_0p5()
+                .min_w_0()
+                .flex_1()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .flex_shrink_0()
-                        .when(item.can_delete, |row| {
-                            let del_name = item_name.clone();
-                            row.child(
-                                glass_button((slot, 20_000 + idx), palette, cx)
-                                    .small()
-                                    .label("删除")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_delete(
-                                            this,
-                                            SettingsModalAction::DeleteMcpServer(del_name.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(item.can_toggle, |row| {
-                            row.child(toggle_switch(
-                                (slot, 10_000 + idx),
-                                item.enabled,
-                                palette,
-                                cx.listener(move |this, _, window, cx| {
-                                    on_toggle(
-                                        this,
-                                        SettingsModalAction::ToggleExtensionMcp(item_id.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                        })
-                        .when(!item.can_toggle, |row| {
-                            row.child(status_pill(
-                                if item.enabled { "已发现" } else { "已禁用" },
-                                item.enabled,
-                                palette,
-                            ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(item.name.clone()),
+                        )
+                        .child(badge_pill(item.kind.label(), palette))
+                        .when_some(item.scope_label.as_deref(), |row, scope| {
+                            row.child(badge_pill(scope, palette))
                         }),
                 )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(item.description.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .when(item.can_delete, |row| {
+                    let del_name = item_name.clone();
+                    row.child(
+                        glass_button((slot, 20_000 + idx), palette, cx)
+                            .small()
+                            .label("删除")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_delete(
+                                    this,
+                                    SettingsModalAction::DeleteMcpServer(del_name.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .when(item.can_toggle, |row| {
+                    row.child(toggle_switch(
+                        (slot, 10_000 + idx),
+                        item.enabled,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            on_toggle(
+                                this,
+                                SettingsModalAction::ToggleExtensionMcp(item_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                })
+                .when(!item.can_toggle, |row| {
+                    row.child(status_pill(
+                        if item.enabled {
+                            "已发现"
+                        } else {
+                            "已禁用"
+                        },
+                        item.enabled,
+                        palette,
+                    ))
+                }),
+        )
         .into_any_element()
 }
 
@@ -3184,7 +3194,11 @@ fn mcp_add_form<V: 'static>(
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
-                .child(Icon::new(IconName::Plus).xsmall().text_color(palette.accent))
+                .child(
+                    Icon::new(IconName::Plus)
+                        .xsmall()
+                        .text_color(palette.accent),
+                )
                 .child("添加 MCP 服务 (mcp.json)"),
         )
         .child(
@@ -3360,23 +3374,14 @@ fn render_runtime_proxy_tab<V: 'static>(
                         ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(
-                            glass_button("settings-reload-config-btn", palette, cx)
-                                .small()
-                                .label("重新加载磁盘配置")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_reload(
-                                        this,
-                                        SettingsModalAction::ReloadConfig,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
+                    div().flex().items_center().justify_end().child(
+                        glass_button("settings-reload-config-btn", palette, cx)
+                            .small()
+                            .label("重新加载磁盘配置")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_reload(this, SettingsModalAction::ReloadConfig, window, cx);
+                            })),
+                    ),
                 ),
         )
 }
@@ -3500,12 +3505,7 @@ fn render_rift_tab<V: 'static>(
                 RiftSessionCommand::Reload => "重读人设",
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                on_action(
-                    this,
-                    SettingsModalAction::RunRift(command),
-                    window,
-                    cx,
-                );
+                on_action(this, SettingsModalAction::RunRift(command), window, cx);
             }))
     };
 
@@ -3521,10 +3521,7 @@ fn render_rift_tab<V: 'static>(
         .find(|row| row.family == current_family)
         .map(|row| row.enabled)
         .unwrap_or(false);
-    let any_row_on = props
-        .rift_bindings
-        .iter()
-        .any(|row| row.enabled);
+    let any_row_on = props.rift_bindings.iter().any(|row| row.enabled);
     let needs_notice = enabled && model_known && !current_row_on && any_row_on;
 
     let mut family_rows: Vec<AnyElement> = Vec::with_capacity(props.rift_bindings.len());
@@ -3593,10 +3590,7 @@ fn render_rift_tab<V: 'static>(
                     cx.listener(move |this, _, window, cx| {
                         on_row_toggle(
                             this,
-                            SettingsModalAction::SetRiftFamilyEnabled(
-                                family,
-                                !row_enabled,
-                            ),
+                            SettingsModalAction::SetRiftFamilyEnabled(family, !row_enabled),
                             window,
                             cx,
                         );
@@ -4008,13 +4002,11 @@ fn status_pill(label: &str, ok: bool, palette: &PiPalette) -> impl IntoElement {
         .bg(palette.pill_bg)
         .border_1()
         .border_color(palette.border_subtle)
-        .child(
-            div()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .bg(if ok { palette.success } else { palette.warning }),
-        )
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if ok {
+            palette.success
+        } else {
+            palette.warning
+        }))
         .child(
             div()
                 .text_xs()

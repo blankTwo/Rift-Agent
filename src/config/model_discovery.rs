@@ -121,8 +121,8 @@ pub async fn fetch_models(
         ));
     }
 
-    let payload: Value = serde_json::from_str(&body)
-        .map_err(|err| anyhow!("响应不是合法 JSON：{err}"))?;
+    let payload: Value =
+        serde_json::from_str(&body).map_err(|err| anyhow!("响应不是合法 JSON：{err}"))?;
     let models = parse_models_payload(&payload);
     if models.is_empty() {
         return Err(anyhow!(
@@ -144,10 +144,7 @@ pub fn parse_models_payload(payload: &Value) -> Vec<DiscoveredModel> {
             .unwrap_or_default()
     };
 
-    let mut models: Vec<DiscoveredModel> = entries
-        .into_iter()
-        .filter_map(parse_entry)
-        .collect();
+    let mut models: Vec<DiscoveredModel> = entries.into_iter().filter_map(parse_entry).collect();
 
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
@@ -269,9 +266,9 @@ fn modality_string_has_image(value: Option<&Value>) -> bool {
         .and_then(Value::as_str)
         .map(|text| {
             let lower = text.to_ascii_lowercase();
-            lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
-                matches!(word, "image" | "vision" | "visual")
-            })
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| matches!(word, "image" | "vision" | "visual"))
         })
         .unwrap_or(false)
 }
@@ -352,8 +349,14 @@ mod tests {
 
     #[test]
     fn models_url_handles_v1_and_existing_models_suffix() {
-        assert_eq!(models_url("https://api.x.com/v1"), "https://api.x.com/v1/models");
-        assert_eq!(models_url("https://api.x.com/v1/"), "https://api.x.com/v1/models");
+        assert_eq!(
+            models_url("https://api.x.com/v1"),
+            "https://api.x.com/v1/models"
+        );
+        assert_eq!(
+            models_url("https://api.x.com/v1/"),
+            "https://api.x.com/v1/models"
+        );
         assert_eq!(
             models_url("http://127.0.0.1:18800/v1/models"),
             "http://127.0.0.1:18800/v1/models"
@@ -413,10 +416,7 @@ mod tests {
             .filter(|model| model.supports_vision)
             .map(|model| model.id.as_str())
             .collect();
-        assert_eq!(
-            vision,
-            vec!["claude", "gemini-flash", "openai/gpt-4o"]
-        );
+        assert_eq!(vision, vec!["claude", "gemini-flash", "openai/gpt-4o"]);
     }
 
     #[test]
@@ -445,7 +445,10 @@ mod tests {
     fn parse_models_payload_dedupes_and_sorts() {
         let payload = json!({"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}]});
         let models = parse_models_payload(&payload);
-        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
     }
 
     #[test]

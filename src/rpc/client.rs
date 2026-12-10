@@ -174,9 +174,7 @@ impl RpcClient {
 
             // Fail any in-flight requests so callers don't hang until timeout.
             {
-                let mut map = pending_reader
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut map = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
                 map.clear();
             }
             let _ = events_reader.send(RpcNotification::Disconnected);

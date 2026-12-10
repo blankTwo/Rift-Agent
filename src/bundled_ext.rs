@@ -156,10 +156,7 @@ impl ModelFamily {
 
     pub fn from_key(raw: &str) -> Option<Self> {
         let raw = raw.trim().to_ascii_lowercase();
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|family| family.key() == raw)
+        Self::ALL.iter().copied().find(|family| family.key() == raw)
     }
 
     pub fn label(self) -> &'static str {
@@ -426,10 +423,7 @@ impl RiftConfig {
     pub fn child_env(&self) -> Vec<(String, String)> {
         vec![
             ("PI_DESKTOP_RIFT".to_string(), "off".to_string()),
-            (
-                "PI_DESKTOP_RIFT_SOURCE".to_string(),
-                "embedded".to_string(),
-            ),
+            ("PI_DESKTOP_RIFT_SOURCE".to_string(), "embedded".to_string()),
             (
                 "PI_DESKTOP_RIFT_NORMALIZE".to_string(),
                 if self.normalize { "on" } else { "off" }.to_string(),
@@ -636,11 +630,10 @@ mod tests {
             "every row starts off"
         );
         cfg.binding_mut(ModelFamily::Deepseek).unwrap().enabled = true;
-        assert!(
-            cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash")
-                .unwrap()
-                .ends_with("core.md")
-        );
+        assert!(cfg
+            .persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash")
+            .unwrap()
+            .ends_with("core.md"));
 
         cfg.binding_mut(ModelFamily::Claude).unwrap().enabled = true;
         let spec = cfg
@@ -722,9 +715,7 @@ mod tests {
         );
         // No mode env any more: there are only two states, and which one a
         // session gets is decided by whether a row covers its model.
-        assert!(env
-            .iter()
-            .all(|(key, _)| !key.contains("MODE")));
+        assert!(env.iter().all(|(key, _)| !key.contains("MODE")));
 
         // Both engine switches travel as explicit values, never as "unset".
         let prefs = pi_config::UiPreferences {
