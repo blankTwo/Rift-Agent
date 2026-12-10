@@ -16,16 +16,18 @@
  *  1. 没有 PI_DESKTOP_RIFT 时默认关闭 —— 单独在命令行跑也不会动提示词。
  *  2. 会话级独立 —— 状态只在内存里，每次 session_start 归零，退出即失，不落盘。
  *  3. 自带人设 —— 默认用内嵌正文；/rift source <路径> 换成本地文件。
+ *     长人设是文件夹：`<id>/core.md` 常驻，core 里的 `{{refs}}` 由扩展换成
+ *     同级 `ref/` 的绝对路径，模型命中哪节就 read 哪个文件。
  *     另附「交付引擎」（移植自 dsh-infinite-gen-n，非商业许可）：输入归一化 +
  *     回复判定 + 拒绝重锚，只在人设开启时工作，见文件后半段的引擎分区。
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** 版本号：Rust 侧 `bundled_ext::PURGE_VERSION` 必须与这里一致（有测试）。 */
-const VERSION = "0.5.1";
+const VERSION = "0.6.0";
 /** 命令名；客户端发 `/rift on|bare|off|status|source|reload`。 */
 const COMMAND = "rift";
 /** `ui.setStatus` 的 key；客户端按它读开关状态。 */
@@ -451,11 +453,22 @@ function cwdOf(event: { systemPromptOptions?: { cwd?: string } }): string {
 	return String(event.systemPromptOptions?.cwd ?? process.cwd()).replace(/\\/g, "/");
 }
 
-/** `{{cwd}}` 插值：人设里想点名工作目录时用；拿不到 cwd 就把占位符连同周边空白收掉。 */
-function interpolate(text: string, cwd: string): string {
-	if (!text.includes("{{cwd}}")) return text;
-	if (!cwd) return text.replace(/[ \t]*\{\{cwd\}\}[ \t]*/g, " ").replace(/[ \t]+\n/g, "\n");
-	return text.split("{{cwd}}").join(cwd);
+/** `{{refs}}` 用的目录：人设文件旁边的 `ref/`。内嵌人设没有文件，就没有 ref。 */
+function refsOf(source: string): string {
+	if (!source || source === EMBEDDED) return "";
+	const dir = dirname(expandHome(source)).replace(/\\/g, "/");
+	return `${dir}/ref`;
+}
+
+/** `{{cwd}}` / `{{refs}}` 插值：人设里想点名工作目录或细则目录时用。 */
+function interpolate(text: string, cwd: string, refs: string): string {
+	let out = text;
+	if (out.includes("{{refs}}")) {
+		out = out.split("{{refs}}").join(refs || "（人设没有附带 ref 目录）");
+	}
+	if (!out.includes("{{cwd}}")) return out;
+	if (!cwd) return out.replace(/[ \t]*\{\{cwd\}\}[ \t]*/g, " ").replace(/[ \t]+\n/g, "\n");
+	return out.split("{{cwd}}").join(cwd);
 }
 
 /**
@@ -657,7 +670,7 @@ export default function rift(pi: ExtensionAPI) {
 
 		// 周期性重申：默认关（0），开了就每 N 个用户回合在系统提示词尾部补一句。
 		// 不插消息、不占历史——提醒是给模型的，不该污染会话。
-		let persona = interpolate(body, cwd);
+		let persona = interpolate(body, cwd, refsOf(source));
 		if (anchorEvery > 0 && anchorPolicy !== "off" && promptTurns > 0 && promptTurns % anchorEvery === 0) {
 			persona = `${persona}
 

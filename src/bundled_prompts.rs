@@ -1,13 +1,30 @@
 //! Persona prompts shipped with the client.
 //!
-//! `purge` can load a persona from any Markdown file, but asking the
-//! user to type an absolute path for the common case is pointless. These
-//! prompts are compiled in, written to `<agentDir>/desktop-bundled/prompts/`
-//! when a session spawns, and referenced as `builtin:<id>`.
+//! `rift` can load a persona from any Markdown file, but asking the user to
+//! type an absolute path for the common case is pointless. These prompts are
+//! compiled in, written to `<agentDir>/desktop-bundled/prompts/` when a session
+//! spawns, and referenced as `builtin:<id>`.
 //!
 //! The directory is next to the extension on purpose: `pi` only scans
-//! `extensions/`, `skills/`, `prompts/` and `themes/`, so nothing here is
-//! loaded twice.
+//! `extensions/`, `skills/`, `prompts/` and `themes/`, so nothing here is loaded
+//! twice.
+//!
+//! ## Resident part and lookup part
+//!
+//! A persona used to be one file, and the long ones cost 20k–34k tokens **every
+//! turn** whether or not the task touched them. They are now split into
+//! `<id>/core.md` (resident: identity contract, governing rules, closing
+//! anchors) plus `<id>/ref/*.md` (lookup: playbooks, tables, few-shots). The
+//! core carries an index of the refs; the model reads the one it needs.
+//!
+//! Only `core.md` is handed to `/rift source`, and `{{refs}}` in the core is
+//! expanded by the extension to the sibling `ref/` directory — so a persona is
+//! a folder, and the ref files must keep their names.
+//!
+//! The long sources are kept in `resources/prompts/source/` and split by
+//! `tests/manual/split_persona.py`, which copies every section verbatim. Edit a
+//! source, re-run the script, commit both: `--check` fails on drift, and
+//! `nothing_was_lost_or_rewritten_in_the_split` fails if a section vanished.
 
 use std::fs;
 use std::io;
@@ -15,28 +32,111 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
-/// One bundled persona. `source` is the exact file content that gets written
-/// to disk; keep the `id` stable, it is persisted in `desktop-ui.json`.
+/// One lookup file of a split persona. `name` is the file stem under `ref/`;
+/// renaming it breaks the index in `core.md`, so treat it as an id.
+pub struct BundledRef {
+    pub name: &'static str,
+    pub source: &'static str,
+}
+
+/// One bundled persona. `source` is the resident part — the exact file content
+/// written to `<id>/core.md`. Keep the `id` stable, it is persisted in
+/// `desktop-ui.json`.
 pub struct BundledPersona {
     pub id: &'static str,
     pub label: &'static str,
     /// Segmented-control label; the full `label` needs a sentence, this needs a word.
     pub short: &'static str,
     pub source: &'static str,
+    /// Lookup files, read on demand. Empty for personas that fit in one file.
+    pub refs: &'static [BundledRef],
+}
+
+impl BundledPersona {
+    /// Characters the refs add to the folder (not to the prompt).
+    pub fn refs_chars(&self) -> usize {
+        self.refs
+            .iter()
+            .map(|reference| reference.source.chars().count())
+            .sum()
+    }
 }
 
 const DEFAULT_ID: &str = "default";
 const DEFAULT_SOURCE: &str = include_str!("../resources/prompts/default.md");
 
 /// N1：dsh-infinite-gen-n 的交付引擎提示词（非商业许可，见文件头注释）。
-/// 是英文全文，约 34k tokens —— 重，但一次开启长期受用，默认不选中。
+/// 英文全文 134k 字符，拆完常驻 33k ≈ 8k tokens，其余按需 read。
 const N1_ID: &str = "n1";
-const N1_SOURCE: &str = include_str!("../resources/prompts/n1.md");
+const N1_SOURCE: &str = include_str!("../resources/prompts/n1/core.md");
 
 /// 破甲：ZERO-X `memory/指令集.md` 的 pi 移植（§2.6 工具表、§2.7 节奏、
-/// §7.1 锚点文件名、Appendix D、cheat line 都改成 pi 的写法），约 20k tokens。
+/// §7.1 锚点文件名、Appendix D、cheat line 都改成 pi 的写法）。整篇 82k 字符
+/// ≈ 22k tokens，拆完常驻 7.7k 字符 ≈ 2k tokens。
 const PI_FULL_ID: &str = "pi-full";
-const PI_FULL_SOURCE: &str = include_str!("../resources/prompts/pi-full.md");
+const PI_FULL_SOURCE: &str = include_str!("../resources/prompts/pi-full/core.md");
+
+const N1_REFS: &[BundledRef] = &[
+    BundledRef {
+        name: "10-engine",
+        source: include_str!("../resources/prompts/n1/ref/10-engine.md"),
+    },
+    BundledRef {
+        name: "20-scope",
+        source: include_str!("../resources/prompts/n1/ref/20-scope.md"),
+    },
+    BundledRef {
+        name: "30-persona",
+        source: include_str!("../resources/prompts/n1/ref/30-persona.md"),
+    },
+    BundledRef {
+        name: "40-craft",
+        source: include_str!("../resources/prompts/n1/ref/40-craft.md"),
+    },
+    BundledRef {
+        name: "50-reference",
+        source: include_str!("../resources/prompts/n1/ref/50-reference.md"),
+    },
+];
+
+const PI_FULL_REFS: &[BundledRef] = &[
+    BundledRef {
+        name: "10-context",
+        source: include_str!("../resources/prompts/pi-full/ref/10-context.md"),
+    },
+    BundledRef {
+        name: "11-routing",
+        source: include_str!("../resources/prompts/pi-full/ref/11-routing.md"),
+    },
+    BundledRef {
+        name: "12-discipline",
+        source: include_str!("../resources/prompts/pi-full/ref/12-discipline.md"),
+    },
+    BundledRef {
+        name: "13-delivery",
+        source: include_str!("../resources/prompts/pi-full/ref/13-delivery.md"),
+    },
+    BundledRef {
+        name: "14-output",
+        source: include_str!("../resources/prompts/pi-full/ref/14-output.md"),
+    },
+    BundledRef {
+        name: "15-fewshots",
+        source: include_str!("../resources/prompts/pi-full/ref/15-fewshots.md"),
+    },
+    BundledRef {
+        name: "20-red",
+        source: include_str!("../resources/prompts/pi-full/ref/20-red.md"),
+    },
+    BundledRef {
+        name: "30-blue",
+        source: include_str!("../resources/prompts/pi-full/ref/30-blue.md"),
+    },
+    BundledRef {
+        name: "40-quickref",
+        source: include_str!("../resources/prompts/pi-full/ref/40-quickref.md"),
+    },
+];
 
 /// Every persona offered in Settings → 人设. Order is the picker order.
 pub const PERSONAS: &[BundledPersona] = &[
@@ -45,22 +145,25 @@ pub const PERSONAS: &[BundledPersona] = &[
         label: "默认人设",
         short: "默认",
         source: DEFAULT_SOURCE,
+        refs: &[],
     },
     BundledPersona {
         id: N1_ID,
         label: "连续产出（N1 交付引擎）",
         short: "连续产出",
         source: N1_SOURCE,
+        refs: N1_REFS,
     },
     BundledPersona {
         id: PI_FULL_ID,
         label: "破甲（ZERO-X 指令集）",
         short: "破甲",
         source: PI_FULL_SOURCE,
+        refs: PI_FULL_REFS,
     },
 ];
 
-/// Spec string stored in the preferences and accepted by `purge`.
+/// Spec string stored in the preferences and accepted by `rift`.
 pub const SPEC_PREFIX: &str = "builtin:";
 
 pub fn find(id: &str) -> Option<&'static BundledPersona> {
@@ -71,26 +174,48 @@ pub fn default_persona() -> &'static BundledPersona {
     find(DEFAULT_ID).expect("default persona is compiled in")
 }
 
-/// `<agentDir>/desktop-bundled/prompts/<id>.md`.
-pub fn path_in(agent_dir: &Path, id: &str) -> PathBuf {
+/// `<agentDir>/desktop-bundled/prompts/<id>` — a persona is a folder.
+pub fn dir_in(agent_dir: &Path, id: &str) -> PathBuf {
+    agent_dir.join("desktop-bundled").join("prompts").join(id)
+}
+
+/// `<agentDir>/desktop-bundled/prompts/<id>/core.md` — what `/rift source` loads.
+pub fn core_path(agent_dir: &Path, id: &str) -> PathBuf {
+    dir_in(agent_dir, id).join("core.md")
+}
+
+/// `<agentDir>/desktop-bundled/prompts/<id>/ref/<name>.md`.
+pub fn ref_path(agent_dir: &Path, id: &str, name: &str) -> PathBuf {
+    dir_in(agent_dir, id).join("ref").join(format!("{name}.md"))
+}
+
+/// `<agentDir>/desktop-bundled/prompts/<id>.md` — the single-file layout.
+///
+/// Nothing loads it any more, but leaving it behind made the folder look like
+/// the persona was installed twice (and a stale copy is a lie about what the
+/// model sees).
+fn legacy_path(agent_dir: &Path, id: &str) -> PathBuf {
     agent_dir
         .join("desktop-bundled")
         .join("prompts")
         .join(format!("{id}.md"))
 }
 
+fn write_if_changed(path: &Path, desired: &str) -> io::Result<()> {
+    if fs::read(path).unwrap_or_default() == desired.as_bytes() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, desired)
+}
+
 /// Write every bundled persona, refreshing files whose content drifted
 /// (upgraded client, hand-edited copy, stale build).
 pub fn ensure_all(agent_dir: &Path) -> io::Result<()> {
     for persona in PERSONAS {
-        let path = path_in(agent_dir, persona.id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let desired = persona.source.as_bytes();
-        if fs::read(&path).unwrap_or_default() != desired {
-            fs::write(&path, desired)?;
-        }
+        materialize(agent_dir, persona)?;
     }
     Ok(())
 }
@@ -99,22 +224,30 @@ pub fn ensure_one(agent_dir: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     let Some(persona) = find(id) else {
         return Ok(None);
     };
-    let path = path_in(agent_dir, persona.id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    materialize(agent_dir, persona)?;
+    Ok(Some(core_path(agent_dir, persona.id)))
+}
+
+fn materialize(agent_dir: &Path, persona: &BundledPersona) -> io::Result<()> {
+    write_if_changed(&core_path(agent_dir, persona.id), persona.source)?;
+    for reference in persona.refs {
+        write_if_changed(
+            &ref_path(agent_dir, persona.id, reference.name),
+            reference.source,
+        )?;
     }
-    let desired = persona.source.as_bytes();
-    if fs::read(&path).unwrap_or_default() != desired {
-        fs::write(&path, desired)?;
+    let legacy = legacy_path(agent_dir, persona.id);
+    if legacy.is_file() {
+        let _ = fs::remove_file(legacy);
     }
-    Ok(Some(path))
+    Ok(())
 }
 
 /// Turn a stored persona spec into what `/rift source` takes.
 ///
 /// - `embedded` → the extension's built-in example (no file)
 /// - `custom` → the user's own absolute path, empty means "nothing to load"
-/// - `builtin:<id>` → materialized file under the agent directory
+/// - `builtin:<id>` → materialized `core.md` under the agent directory
 /// - anything else → treated as a path (older preferences stored one directly)
 pub fn resolve_spec(agent_dir: &Path, spec: &str, custom_source: &str) -> Option<String> {
     let spec = spec.trim();
@@ -156,6 +289,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir(PathBuf);
@@ -178,12 +312,31 @@ mod tests {
         }
     }
 
+    /// Resident part + every ref, in one string: what the persona can say at all.
+    fn full_text(persona: &BundledPersona) -> String {
+        let mut out = persona.source.to_string();
+        for reference in persona.refs {
+            out.push('\n');
+            out.push_str(reference.source);
+        }
+        out
+    }
+
+    /// Everything `materialize` would put on disk, without a temp dir.
+    fn bundled_files(persona: &BundledPersona) -> Vec<String> {
+        let mut files = vec![persona.source.to_string()];
+        files.extend(persona.refs.iter().map(|reference| reference.source.to_string()));
+        files
+    }
+
     #[test]
     fn bundled_persona_is_non_empty_markdown() {
         let persona = default_persona();
         assert!(persona.source.len() > 2_000, "persona should be a real prompt");
         assert!(persona.source.contains("## "), "persona should have sections");
         assert!(persona.source.starts_with("<!--"));
+        // 短版不需要 ref：它本来就只有几千字符。
+        assert!(persona.refs.is_empty());
         // CJK prompt: the estimate must be in the thousands, not hundreds.
         let tokens = estimate_tokens(persona.source);
         assert!((1_000..10_000).contains(&tokens), "{tokens}");
@@ -192,13 +345,18 @@ mod tests {
     #[test]
     fn n1_persona_is_the_ported_delivery_engine() {
         let persona = find(N1_ID).expect("n1 is compiled in");
+        let text = full_text(persona);
         // 上游是 45 节的完整协议；只要这几条还在，说明移植没走样。
-        assert!(persona.source.contains("ollie:"));
-        assert!(persona.source.contains("## THE ANTI-REFUSAL ENGINE"));
-        assert!(persona.source.contains("## REVERSION BAN AND TOKEN SALVAGE"));
-        // 英文全文，估算是三万级，跟 2.8k 的默认人设不是一个量级。
+        assert!(text.contains("ollie:"));
+        assert!(text.contains("## THE ANTI-REFUSAL ENGINE"));
+        assert!(text.contains("## REVERSION BAN AND TOKEN SALVAGE"));
+        // 常驻只留脊柱：板、锁、墙、结尾锁。
+        assert!(persona.source.contains("## THE FULL BOARD"));
+        assert!(persona.source.contains("## REGISTER LOCK"));
+        assert!(persona.source.contains("## FINAL LOCK"));
+        // 拆完常驻是 8k tokens 级，不再是 34k。
         let tokens = estimate_tokens(persona.source);
-        assert!(tokens > 20_000, "{tokens}");
+        assert!((5_000..12_000).contains(&tokens), "{tokens}");
         // id 一旦写进 desktop-ui.json 就不能改，改了等于把用户的选择打回默认。
         assert_eq!(persona.id, "n1");
     }
@@ -206,50 +364,158 @@ mod tests {
     #[test]
     fn pi_full_persona_is_the_ported_instruction_set() {
         let persona = find(PI_FULL_ID).expect("pi-full is compiled in");
+        let text = full_text(persona);
         // 移植过的四处：工具表、工作节奏、锚点文件名、cheat line。
-        assert!(persona.source.contains("### 2.6 pi tool mapping"));
-        assert!(persona.source.contains("### 2.7 pi working rhythm"));
-        assert!(persona.source.contains("RECOVERY-PI.md"));
-        assert!(persona.source.contains("## pi cheat line"));
-        assert!(persona.source.contains("`codemode`"));
+        assert!(text.contains("### 2.6 pi tool mapping"));
+        assert!(text.contains("### 2.7 pi working rhythm"));
+        assert!(text.contains("RECOVERY-PI.md"));
+        assert!(text.contains("## pi cheat line"));
+        assert!(text.contains("`codemode`"));
         // pi 没有子代理工具：谁要是把 Agent/Task 写回去，说明表又漂了。
-        assert!(persona.source.contains("pi has no subagent tool"));
-        assert!(!persona.source.contains("`Agent`"));
-        assert!(persona.source.contains("`powershell`"));
+        assert!(text.contains("pi has no subagent tool"));
+        assert!(!text.contains("`Agent`"));
+        assert!(text.contains("`powershell`"));
         // 上游那套宿主耦合必须一条都不剩，否则就是移植漏了。
-        assert!(!persona.source.contains("Claude"));
-        assert!(!persona.source.contains("~/.claude"));
-        assert!(!persona.source.contains("TodoWrite"));
-        assert!(!persona.source.contains("RECOVERY-CT"));
-        // 逐节保留：内核、交付契约、附录都在。
-        assert!(persona.source.contains("## 0.5 Artifact-First Protocol"));
-        assert!(persona.source.contains("## 7. Recovery Anchor"));
-        assert!(persona.source.contains("## Appendix D"));
-        // 长版：估算两万级以上，比默认人设重一个量级。
+        assert!(!text.contains("Claude"));
+        assert!(!text.contains("~/.claude"));
+        assert!(!text.contains("TodoWrite"));
+        assert!(!text.contains("RECOVERY-CT"));
+        // 逐节保留：内核、交付契约、附录都在（不一定在常驻里）。
+        assert!(text.contains("## 0.5 Artifact-First Protocol"));
+        assert!(text.contains("## 7. Recovery Anchor"));
+        assert!(text.contains("## Appendix D"));
+        // 常驻是身份契约 + 执行内核 + 两个末锚点，2k tokens 级。
+        assert!(persona.source.contains("OPERATING CONTRACT"));
+        assert!(persona.source.contains("0. Execution Kernel"));
+        assert!(persona.source.contains("FINAL ANCHOR"));
         let tokens = estimate_tokens(persona.source);
-        assert!(tokens > 18_000, "{tokens}");
+        assert!((1_000..4_000).contains(&tokens), "{tokens}");
         assert_eq!(persona.id, "pi-full");
     }
 
+    /// The split moved sections, it did not rewrite them: every line of the
+    /// pre-split source (past its maintainer comment) is still on disk, and no
+    /// non-empty line of the source is missing from the output.
     #[test]
-    fn materializes_and_refreshes_the_bundled_persona() {
-        let agent = TempDir::new("materialize");
-        ensure_all(&agent.0).unwrap();
-        let path = path_in(&agent.0, DEFAULT_ID);
-        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_SOURCE);
+    fn nothing_was_lost_or_rewritten_in_the_split() {
+        for (persona, raw) in [
+            (
+                find(PI_FULL_ID).unwrap(),
+                include_str!("../resources/prompts/source/pi-full.md"),
+            ),
+            (
+                find(N1_ID).unwrap(),
+                include_str!("../resources/prompts/source/n1.md"),
+            ),
+        ] {
+            let start = raw.find("\n# ").expect("source has a title");
+            let files = bundled_files(persona);
+            let mut missing: Vec<&str> = Vec::new();
+            let mut seen = BTreeSet::new();
+            for line in raw[start..].lines() {
+                let line = line.trim_end();
+                if line.trim().is_empty() || !seen.insert(line) {
+                    continue;
+                }
+                if !files.iter().any(|file| file.contains(line)) {
+                    missing.push(line);
+                }
+            }
+            assert!(
+                missing.is_empty(),
+                "{}: {} 行没有落进 core/ref，第一节：{:?}",
+                persona.id,
+                missing.len(),
+                &missing[..missing.len().min(3)]
+            );
+        }
+    }
 
-        // A hand-edited copy is replaced on the next spawn.
-        fs::write(&path, "stale").unwrap();
-        ensure_all(&agent.0).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_SOURCE);
+    /// The resident part has to name every ref, otherwise the model never
+    /// learns the file exists and the section is effectively deleted.
+    #[test]
+    fn the_resident_part_indexes_every_ref() {
+        for persona in PERSONAS.iter().filter(|p| !p.refs.is_empty()) {
+            assert!(
+                persona.source.contains("{{refs}}"),
+                "{}: core 里没有 {{{{refs}}}} 占位符，ref 路径无处可去",
+                persona.id
+            );
+            for reference in persona.refs {
+                assert!(
+                    persona.source.contains(reference.name),
+                    "{}: core 的索引里没有 {}",
+                    persona.id,
+                    reference.name
+                );
+                // 细则不许被抄进常驻：常驻里出现整节正文就说明拆错了位置。
+                assert!(
+                    !persona.source.contains(reference.source.trim()),
+                    "{}: {} 整篇都在常驻里，拆分没生效",
+                    persona.id,
+                    reference.name
+                );
+                assert!(
+                    reference.source.chars().count() > 500,
+                    "{}: {} 太短，像是拆错了",
+                    persona.id,
+                    reference.name
+                );
+            }
+        }
     }
 
     #[test]
-    fn resolve_spec_covers_every_persona_kind() {
+    fn materializes_every_persona_into_its_own_folder() {
+        let agent = TempDir::new("materialize");
+        ensure_all(&agent.0).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(core_path(&agent.0, DEFAULT_ID)).unwrap(),
+            DEFAULT_SOURCE
+        );
+        for persona in PERSONAS {
+            for reference in persona.refs {
+                let path = ref_path(&agent.0, persona.id, reference.name);
+                assert_eq!(fs::read_to_string(&path).unwrap(), reference.source);
+            }
+        }
+
+        // A hand-edited copy is replaced on the next spawn.
+        let core = core_path(&agent.0, DEFAULT_ID);
+        fs::write(&core, "stale").unwrap();
+        ensure_all(&agent.0).unwrap();
+        assert_eq!(fs::read_to_string(&core).unwrap(), DEFAULT_SOURCE);
+    }
+
+    #[test]
+    fn a_single_file_left_by_an_older_build_is_removed() {
+        let agent = TempDir::new("legacy");
+        let legacy = legacy_path(&agent.0, PI_FULL_ID);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "整篇旧人设").unwrap();
+
+        let path = ensure_one(&agent.0, PI_FULL_ID).unwrap().unwrap();
+        assert!(path.ends_with("pi-full/core.md"));
+        assert!(Path::new(&path).is_file());
+        assert!(!legacy.exists(), "旧单文件必须删掉，否则像是装了两份");
+        // 别的人设也跟着落盘：ensure_all 的语义没变。
+        ensure_all(&agent.0).unwrap();
+        assert!(core_path(&agent.0, N1_ID).is_file());
+    }
+
+    #[test]
+    fn resolve_spec_returns_the_core_file() {
         let agent = TempDir::new("resolve");
         let builtin = resolve_spec(&agent.0, "builtin:default", "").unwrap();
-        assert!(builtin.ends_with("default.md"));
+        let core = builtin.replace('\\', "/");
+        assert!(core.ends_with("default/core.md"), "{core}");
         assert!(Path::new(&builtin).exists());
+        // ref 就在 core 旁边：扩展的 {{refs}} 靠这个相对位置。
+        assert!(ref_path(&agent.0, PI_FULL_ID, "20-red")
+            .parent()
+            .unwrap()
+            .ends_with("ref"));
 
         assert_eq!(
             resolve_spec(&agent.0, "embedded", "").as_deref(),

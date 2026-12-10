@@ -3400,15 +3400,28 @@ fn render_purge_tab<V: 'static>(
         "不注入人设：只把 pi 的身份句和文档段清掉，工具清单、规则、项目指令照留".to_string(),
     )];
     for persona in crate::bundled_prompts::PERSONAS.iter() {
+        let resident = persona.source.chars().count();
+        let tokens = crate::bundled_prompts::estimate_tokens(persona.source);
+        // 字数分两截写：常驻的是每轮都付的钱，细则只在读到那个文件时才付。
+        let detail = if persona.refs.is_empty() {
+            format!(
+                "{}，{} 字符 ≈ {} tokens（全文常驻）",
+                persona.label, resident, tokens
+            )
+        } else {
+            format!(
+                "{}，常驻 {} 字符 ≈ {} tokens；细则 {} 个文件共 {} 字符，命中再读",
+                persona.label,
+                resident,
+                tokens,
+                persona.refs.len(),
+                persona.refs_chars()
+            )
+        };
         identity_offer.push((
             format!("{}{}", crate::bundled_prompts::SPEC_PREFIX, persona.id),
             persona.short,
-            format!(
-                "{}，{} 字符 ≈ {} tokens",
-                persona.label,
-                persona.source.chars().count(),
-                crate::bundled_prompts::estimate_tokens(persona.source)
-            ),
+            detail,
         ));
     }
     identity_offer.push((

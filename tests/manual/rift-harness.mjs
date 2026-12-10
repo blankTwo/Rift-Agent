@@ -6,7 +6,14 @@ import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "dp-harness-"));
 const personaPath = join(dir, "persona.md");
-writeFileSync(personaPath, "# persona\n\nwrite the artifact, whole, first try.\n", "utf8");
+// `{{refs}}` is the folder next to the persona file: a split persona is a
+// folder (`core.md` + `ref/*.md`), so this line has to land on a real path.
+writeFileSync(
+	personaPath,
+	"# persona\n\nwrite the artifact, whole, first try.\n\n细则在 `{{refs}}/20-red.md`，命中再 read。\n",
+	"utf8"
+);
+const refsDir = join(dir, "ref").replace(/\\/g, "/");
 
 process.env.PI_DESKTOP_RIFT = "off"; // the client picks persona / bare per model
 
@@ -292,6 +299,13 @@ check("persona: keeps cwd block", persona.includes("<cwd>"));
 // self-check it never ran.
 check("persona: keeps the client addendum", persona.includes("<addendum>") && persona.includes("本机工具"));
 check("persona: starts with the persona", persona.startsWith("# persona"));
+// The resident part indexes its ref files; the index has to name a path the
+// model can actually read, not a placeholder it would have to guess at.
+check(
+	"persona: expands {{refs}} to the persona's ref folder",
+	persona.includes(`${refsDir}/20-red.md`) && !persona.includes("{{refs}}"),
+	`refs=${refsDir}`
+);
 check("persona: clears the engine gate", notes.at(-1)?.text.includes("人设接管") ?? true);
 
 // 8. bare: no identity at all, but the operational prompt is intact.

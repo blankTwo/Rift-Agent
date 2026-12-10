@@ -28,7 +28,7 @@ use crate::config::pi_config;
 const RIFT_SOURCE: &str = include_str!("../resources/extensions/rift.ts");
 
 /// Must match `const VERSION` inside the TypeScript source (asserted by a test).
-pub const RIFT_VERSION: &str = "0.5.1";
+pub const RIFT_VERSION: &str = "0.6.0";
 
 /// Command registered by the bundled extension: `/rift` (破甲).
 pub const RIFT_COMMAND: &str = "rift";
@@ -609,7 +609,7 @@ mod tests {
             "local/llama-3-70b",
         ] {
             let spec = cfg.persona_for(&agent.0, label).expect(label);
-            assert!(spec.ends_with("default.md"), "{label}: {spec}");
+            assert!(spec.ends_with("core.md"), "{label}: {spec}");
         }
         // ... but the master switch still governs the whole thing.
         let off = PurgeConfig {
@@ -639,14 +639,14 @@ mod tests {
         assert!(
             cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash")
                 .unwrap()
-                .ends_with("default.md")
+                .ends_with("core.md")
         );
 
         cfg.binding_mut(ModelFamily::Claude).unwrap().enabled = true;
         let spec = cfg
             .persona_for(&agent.0, "anthropic/claude-sonnet-4")
             .unwrap();
-        assert!(spec.ends_with("default.md"), "{spec}");
+        assert!(spec.ends_with("core.md"), "{spec}");
         assert!(Path::new(&spec).exists());
 
         // An empty custom path resolves to "nothing to load" instead of failing.

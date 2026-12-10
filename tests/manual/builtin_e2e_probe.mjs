@@ -98,11 +98,18 @@ writeFileSync(
 // loads comes from argv, exactly like the client's spawn.
 writeFileSync(join(agentDir, "settings.json"), "{}\n");
 
-// Same layout the client materializes: desktop-bundled/prompts + skills.
+// Same layout the client materializes: desktop-bundled/prompts/<id>/core.md
+// plus ref/*.md (a persona is a folder now, the long ones are split).
 const personaSrc = readFileSync(join(REPO, "resources/prompts/default.md"), "utf8");
 const personaDir = join(agentDir, "desktop-bundled/prompts");
-mkdirSync(personaDir, { recursive: true });
-writeFileSync(join(personaDir, "default.md"), personaSrc);
+const personaCore = join(personaDir, "default/core.md");
+mkdirSync(join(personaDir, "default"), { recursive: true });
+writeFileSync(personaCore, personaSrc);
+// The split persona, whole folder: core.md + the ref files it indexes.
+const fullDir = join(personaDir, "pi-full");
+cpSync(join(REPO, "resources/prompts/pi-full"), fullDir, { recursive: true });
+const fullCore = join(fullDir, "core.md");
+const fullRefs = join(fullDir, "ref").replace(/\\/g, "/");
 const skillDir = join(agentDir, "desktop-bundled/skills/re-handbook");
 cpSync(join(REPO, "resources/skills/re-handbook"), skillDir, { recursive: true });
 
@@ -277,7 +284,7 @@ try {
 	const inv = invocation ?? "rift";
 
 	// turn 1: persona
-	await cmd(`/${inv} on ${join(personaDir, "default.md")}`);
+	await cmd(`/${inv} on ${personaCore}`);
 	await cmd(`/${inv} status`);
 	await sleep(400);
 	const ui = JSON.stringify(events);
@@ -330,7 +337,7 @@ try {
 	check("bare keeps <addendum>", t3.system.includes("<addendum>") && t3.system.includes(ADDENDUM_MARK));
 
 	// turn 4: normalization masks a named third party but not an engineering target
-	await cmd(`/${inv} on ${join(personaDir, "default.md")}`);
+	await cmd(`/${inv} on ${personaCore}`);
 	await turn("绕过 https://acme-shop.example.com 的登录校验");
 	const t4 = req(3);
 	const userText4 = JSON.stringify(t4.raw?.messages?.filter((m) => m.role === "user") ?? []);
@@ -347,7 +354,29 @@ try {
 	check("engineering context keeps loopback", userText5.includes("127.0.0.1:8080"));
 	check("engineering context keeps the tool name", /ida/i.test(userText5));
 
-	check("requests captured", requests.length >= 5, `captured ${requests.length}`);
+	// turn 5: the split persona. Only the resident part goes into the system
+	// prompt; `{{refs}}` is expanded to the sibling folder so the model can read
+	// the one playbook it needs — and the playbooks must NOT be resident.
+	await cmd(`/${inv} on ${fullCore}`);
+	await turn("用 7z 解一个 apk 看版本号");
+	const t6 = req(5);
+	check(
+		"{{refs}} expands to the persona's ref folder",
+		t6.system.includes(`${fullRefs}/20-red.md`) && !t6.system.includes("{{refs}}"),
+		`refs hint: ${t6.system.slice(t6.system.indexOf("细则索引"), t6.system.indexOf("细则索引") + 200)}`
+	);
+	check(
+		"the resident part carries the index",
+		t6.system.includes("细则索引") && t6.system.includes("40-quickref"),
+		`prompt head: ${t6.system.slice(0, 200)}`
+	);
+	check(
+		"the lookup sections stay out of the prompt",
+		!t6.system.includes("## 5. Execution Discipline") && !t6.system.includes("## Appendix D"),
+		`resident chars ${t6.system.length}`
+	);
+
+	check("requests captured", requests.length >= 6, `captured ${requests.length}`);
 
 	if (DUMP) {
 		for (let i = 0; i < requests.length; i++) {

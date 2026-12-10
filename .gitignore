@@ -15,3 +15,6 @@ Thumbs.db
 tests/manual/_host_prompt.txt
 tests/manual/_e2e_request_*.json
 tests/manual/_e2e_events_*.json
+
+# 拆人设脚本的缓存
+__pycache__/
