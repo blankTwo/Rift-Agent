@@ -583,7 +583,11 @@ fn render_chat_item<V: 'static>(
             let on_copy_msg = on_action.clone();
             let on_fork_msg = on_action.clone();
             let asst_group: SharedString = format!("asst-msg-{}", m_idx).into();
-            let any_tool_expanded = tool_calls.iter().any(|t| t.expanded);
+            // Label and action must come from the same predicate: "any expanded"
+            // for the label against "any collapsed" for the click meant two of
+            // four open cards rendered "全部收起" and expanded the other two.
+            let all_tools_expanded =
+                !tool_calls.is_empty() && tool_calls.iter().all(|t| t.expanded);
 
             div()
                 .group(asst_group.clone())
@@ -737,7 +741,7 @@ fn render_chat_item<V: 'static>(
                                                         );
                                                     },
                                                 ))
-                                                .child(if any_tool_expanded {
+                                                .child(if all_tools_expanded {
                                                     "全部收起"
                                                 } else {
                                                     "全部展开"

@@ -2041,9 +2041,12 @@ impl RiftAgentApp {
                     .iter_mut()
                     .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
                 {
-                    let any_collapsed = tool_calls.iter().any(|t| !t.expanded);
+                    // One predicate for both directions: everything open means
+                    // collapse, anything closed means open.
+                    let all_expanded =
+                        !tool_calls.is_empty() && tool_calls.iter().all(|t| t.expanded);
                     for tc in tool_calls.iter_mut() {
-                        tc.expanded = any_collapsed;
+                        tc.expanded = !all_expanded;
                     }
                 }
             }

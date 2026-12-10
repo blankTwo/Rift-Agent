@@ -165,7 +165,14 @@ async fn run_git_ok(cwd: &Path, args: &[&str]) -> bool {
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
+    cmd.arg("-C")
+        .arg(cwd)
+        // Without this git quotes every non-ASCII or spaced path as a C string
+        // (`"ä½ ..."`), so the name shown in Changes is unreadable and
+        // never matches the path key in `--numstat` or the `diff --git` header.
+        .arg("-c")
+        .arg("core.quotePath=false")
+        .args(args);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd

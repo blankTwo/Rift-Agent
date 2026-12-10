@@ -20,6 +20,12 @@ pub struct FileRefSuggestion {
     pub path: String,
 }
 
+/// How many slash-command / file suggestions the popup shows. The renderer and
+/// the keyboard navigation must use the same number: they used to differ (6 vs
+/// the full list), so Up/Down walked off the popup and Enter ran a row that was
+/// never on screen.
+pub const COMPOSER_SUGGESTION_LIMIT: usize = 6;
+
 #[derive(Clone, Debug)]
 pub enum ComposerAction {
     Send,
@@ -220,7 +226,7 @@ pub fn render_composer<V: 'static>(
                                     .flex()
                                     .flex_col()
                                     .p_1()
-                                    .children(props.slash_suggestions.iter().take(6).enumerate().map(
+                                    .children(props.slash_suggestions.iter().take(COMPOSER_SUGGESTION_LIMIT).enumerate().map(
                                         |(idx, cmd)| {
                                             let name = cmd.name.clone();
                                             let on_pick = on_action.clone();
@@ -327,7 +333,7 @@ pub fn render_composer<V: 'static>(
                                     .flex()
                                     .flex_col()
                                     .p_1()
-                                    .children(props.file_suggestions.iter().take(6).enumerate().map(
+                                    .children(props.file_suggestions.iter().take(COMPOSER_SUGGESTION_LIMIT).enumerate().map(
                                         |(idx, file)| {
                                             let path = file.path.clone();
                                             let on_pick = on_action.clone();
