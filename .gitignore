@@ -12,3 +12,4 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+tests/manual/_host_prompt.txt

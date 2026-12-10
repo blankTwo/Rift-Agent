@@ -1,0 +1,5 @@
+# The bundled extension is compiled into the binary and written back out
+# verbatim, so it must not depend on the platform's line endings.
+resources/extensions/*.ts text eol=lf
+# Same for the bundled personas: include_str! + a byte-for-byte rewrite.
+resources/prompts/*.md text eol=lf

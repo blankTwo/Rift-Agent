@@ -2,6 +2,7 @@
 
 mod app;
 mod bundled_ext;
+mod bundled_prompts;
 mod config;
 mod platform;
 mod rpc;

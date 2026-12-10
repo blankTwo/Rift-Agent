@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::config::model_discovery::{self, DiscoveredModel};
 use crate::config::pi_config::{
     self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
-    PiSettingsPatch, ResourceScope, UiPreferences,
+    PiSettingsPatch, PurgeProfilePref, ResourceScope, UiPreferences,
 };
 use crate::platform::clipboard;
 use crate::rpc::{
@@ -48,7 +48,8 @@ use crate::ui::modals::{
 use crate::ui::settings_modal::{
     render_settings_modal, CustomProviderFormProps, CustomProviderItem,
     ExtensionMcpItem, ExtensionMcpKind, McpProbe, McpScope, McpServerFormProps, McpServerItem,
-    PluginItem, ProviderProtocol, SettingsModalAction, SettingsModalProps, SettingsTab, UiFontScale,
+    PluginItem, ProviderProtocol, PurgeSessionCommand, SettingsModalAction, SettingsModalProps,
+    SettingsTab, UiFontScale,
 };
 use crate::ui::sidebar::{
     render_sidebar, SidebarAction, SidebarProjectGroup, SidebarSessionItem, SidebarViewProps,
@@ -82,11 +83,20 @@ struct TabSession {
     stream_tool_slots: HashMap<usize, String>,
     /// Consecutive automatic reconnect attempts for this tab's RPC child.
     reconnect_attempt: u32,
-    /// Last pi-purge switch this session reported (`setStatus` or a `状态:` line).
-    purge_observed: Option<bool>,
-    /// Last `/purge on|off` sent for this session, so a repeat is not fired
+    /// Last `setStatus("desktop-purge")` paint: true while the session switch is on.
+    purge_on: bool,
+    /// Persona spec already sent to `/desktop-purge on <spec>` for this session,
+    /// so switching models only re-sends when the file actually changes.
+    purge_persona: Option<String>,
+    /// Last `/desktop-purge on|off` sent for this session, so a repeat is not fired
     /// while the extension has not reported back yet.
     purge_requested: Option<bool>,
+    /// Human-readable part of the last `/desktop-purge status` report (machine
+    /// line stripped). Session-scoped: switching tabs shows that tab's report.
+    purge_status_text: Option<String>,
+    purge_status_busy: bool,
+    /// The next extension notify whose machine line answers our status query.
+    purge_status_pending: bool,
 }
 
 impl TabSession {
@@ -123,8 +133,12 @@ impl TabSession {
             thinking_started_at: None,
             stream_tool_slots: HashMap::new(),
             reconnect_attempt: 0,
-            purge_observed: None,
+            purge_on: false,
+            purge_persona: None,
             purge_requested: None,
+            purge_status_text: None,
+            purge_status_busy: false,
+            purge_status_pending: false,
         }
     }
 
@@ -198,14 +212,10 @@ pub struct PiDesktopApp {
     plugin_busy: bool,
     plugin_add_open: bool,
     plugin_install_input: Entity<InputState>,
-    /// Latest `/purge status` text for the built-in extension detail.
-    purge_status_text: Option<String>,
-    purge_status_busy: bool,
-    /// The next extension notify is the answer to a status query.
-    purge_status_pending: bool,
+    /// Settings → 身份 (desktop-purge). Persisted to `desktop-ui.json`.
+    desktop_purge: crate::bundled_ext::DesktopPurgeConfig,
+    desktop_purge_source_input: Entity<InputState>,
     purge_drawer_open: bool,
-    /// Last `setStatus("pi-purge")` paint: true while the session switch is on.
-    purge_indicator_on: bool,
     proxy_enabled: bool,
     proxy_url_input: Entity<InputState>,
     project_groups: Vec<ProjectGroup>,
@@ -281,8 +291,8 @@ impl PiDesktopApp {
         let mcp_endpoint_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("命令或 URL，例如 npx -y @modelcontextprotocol/server-github")
         });
-        let plugin_install_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("npm:pi-purge 或 npm:@scope/pkg"));
+        let plugin_install_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("npm:pkg 或 npm:@scope/pkg"));
         let proxy_url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("http://127.0.0.1:7890");
             if !initial_proxy.is_empty() {
@@ -353,6 +363,20 @@ impl PiDesktopApp {
         let ui_font_scale = UiFontScale::from_key(&ui_prefs.font_scale);
         apply_font_scale(ui_font_scale, window, cx);
 
+        // Settings → 人设 (desktop-purge): the master switch and the per-model rows.
+        let desktop_purge = crate::bundled_ext::DesktopPurgeConfig::from_prefs(&ui_prefs);
+        let desktop_purge_source_input = {
+            let initial = desktop_purge.custom_source.clone();
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder("C:/path/to/persona.md（给「自定义文件」那些行用）");
+                if !initial.is_empty() {
+                    state.set_value(initial, window, cx);
+                }
+                state
+            })
+        };
+
         let mut app = Self {
             tokio_rt,
             _subscriptions: subscriptions,
@@ -409,11 +433,9 @@ impl PiDesktopApp {
             plugin_busy: false,
             plugin_add_open: false,
             plugin_install_input,
-            purge_status_text: None,
-            purge_status_busy: false,
-            purge_status_pending: false,
             purge_drawer_open: false,
-            purge_indicator_on: false,
+            desktop_purge,
+            desktop_purge_source_input,
             proxy_enabled,
             proxy_url_input,
             project_groups: Vec::new(),
@@ -541,7 +563,7 @@ impl PiDesktopApp {
     /// 重扫插件列表（盘 + `settings.json` 的 `packages`），保留选中项。
     fn reload_plugins(&mut self, cwd: &Path) {
         let previous = self.plugin_selected.clone();
-        self.plugin_entries = build_plugin_items(cwd);
+        self.plugin_entries = build_plugin_items(cwd, &self.desktop_purge);
         let still_there = previous
             .as_deref()
             .map(|id| self.plugin_entries.iter().any(|item| item.id == id))
@@ -1006,13 +1028,28 @@ impl PiDesktopApp {
         .detach();
     }
 
-    /// Persist theme / font scale / panel widths to `desktop-ui.json`.
+    /// Persist theme / font scale / panel widths / persona rows to `desktop-ui.json`.
     fn persist_ui_prefs(&self, cx: &mut Context<Self>) {
         let prefs = UiPreferences {
             dark_mode: is_dark_mode(cx),
             font_scale: self.ui_font_scale.as_key().to_string(),
             sidebar_width: Some(self.sidebar_width),
             inspector_width: Some(self.inspector_width),
+            desktop_purge_enabled: self.desktop_purge.enabled,
+            desktop_purge_source: self.desktop_purge.custom_source.clone(),
+            desktop_purge_normalize: self.desktop_purge.normalize,
+            desktop_purge_anchor: self.desktop_purge.anchor,
+            desktop_purge_profiles: self
+                .desktop_purge
+                .bindings
+                .iter()
+                .map(|row| PurgeProfilePref {
+                    family: row.family.key().to_string(),
+                    enabled: row.enabled,
+                    persona: row.persona.clone(),
+                })
+                .collect(),
+            ..UiPreferences::default()
         };
         if let Err(err) = pi_config::save_ui_prefs(&prefs) {
             warn!(error = %err, "failed to persist desktop UI preferences");
@@ -1030,13 +1067,24 @@ impl PiDesktopApp {
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
         let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel::<RpcNotification>();
 
+        // Resolve the bundled extension before moving into the async block:
+        // the file is written on demand and the env tells it how to boot.
+        let purge_cfg = self.desktop_purge.clone();
+        let purge_args = crate::bundled_ext::desktop_purge_extension_args(purge_cfg.enabled);
+        let purge_env = if purge_cfg.enabled {
+            purge_cfg.child_env()
+        } else {
+            Vec::new()
+        };
+
         rt.spawn(async move {
             let options = SpawnOptions {
                 cwd: Some(cwd.clone()),
                 session_path,
-                // Ship pi-purge with the client. Skipped when the user already
-                // installed it, so `/purge` is not registered twice.
-                extra_args: crate::bundled_ext::pi_purge_extension_args(&cwd),
+                // desktop-purge ships with the client. Its command is
+                // `/desktop-purge`, so a user-installed `/purge` never clashes.
+                extra_args: purge_args,
+                extra_env: purge_env,
                 runtime: None,
             };
 
@@ -1091,9 +1139,14 @@ impl PiDesktopApp {
                             tab.slash_commands = commands;
                             tab.reconnect_attempt = 0;
                             tab.stream_tool_slots.clear();
-                            // New process: the extension boots with purge off.
-                            tab.purge_observed = None;
+                            // New process: session_start has already reset the
+                            // extension to its boot state (env, or off).
+                            tab.purge_on = false;
+                            tab.purge_persona = None;
                             tab.purge_requested = None;
+                            tab.purge_status_text = None;
+                            tab.purge_status_busy = false;
+                            tab.purge_status_pending = false;
                             if let Some(st) = state {
                                 tab.is_streaming = st.is_streaming;
                                 tab.thinking_level = st.thinking_level;
@@ -1218,20 +1271,19 @@ impl PiDesktopApp {
                     ..
                 } => {
                     let is_err = matches!(notify_type, Some(crate::rpc::NotifyType::Error));
-                    let is_purge_report = message.lines().any(|line| line.starts_with("状态:"));
-                    if let Some(line) = message.lines().find(|line| line.starts_with("状态:")) {
-                        let on = purge_status_line_is_on(line);
-                        tab.purge_observed = Some(on);
-                        self.purge_indicator_on = on;
+                    let status = parse_purge_status(&message);
+                    if let Some(status) = &status {
+                        tab.purge_on = status.enabled;
+                        tab.purge_requested = None;
+                        tab.purge_status_text = Some(status.human.clone());
+                        tab.purge_status_busy = false;
+                        tab.purge_status_pending = false;
                     }
-                    if self.purge_status_pending || is_purge_report {
-                        self.purge_status_text = Some(message.clone());
-                        self.purge_status_pending = false;
-                        self.purge_status_busy = false;
-                    }
-                    // Status reports belong in the drawer. A toast for them never
+                    // Status reports belong in the panel. A toast for them never
                     // auto-dismissed and sat on screen for the whole session.
-                    if !is_purge_report {
+                    // Everything else (bad persona path, empty file, …) must
+                    // reach the user.
+                    if status.is_none() || is_err {
                         self.show_toast(message, is_err, cx);
                     }
                 }
@@ -1243,10 +1295,13 @@ impl PiDesktopApp {
                     status_text,
                     ..
                 } => {
-                    if status_key == "pi-purge" {
-                        let on = status_text.as_deref() == Some("PURGE ON");
-                        tab.purge_observed = Some(on);
-                        self.purge_indicator_on = on;
+                    if status_key == crate::bundled_ext::DESKTOP_PURGE_STATUS_KEY {
+                        // The extension answers every paint with `on`, `bare`
+                        // or `off`; that is the whole wire protocol, no text
+                        // parsing. `bare` is active, just without a persona.
+                        let state = status_text.as_deref().unwrap_or("off");
+                        tab.purge_on = state != "off";
+                        tab.purge_requested = None;
                     } else if let Some(txt) = status_text {
                         self.status_toast = Some((format!("{}: {}", status_key, txt), false));
                     }
@@ -1598,6 +1653,30 @@ impl PiDesktopApp {
             }
             PurgeDrawerAction::Refresh => {
                 self.query_purge_status(cx);
+            }
+            PurgeDrawerAction::On | PurgeDrawerAction::Bare | PurgeDrawerAction::Off => {
+                let want = matches!(action, PurgeDrawerAction::On);
+                let tab_id = self.active_tab_id.clone();
+                if !has_desktop_purge_command(self.active_tab()) {
+                    self.show_toast(
+                        "当前会话没有 /desktop-purge：可能已在「设置 → 人设」停用",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                let command = match action {
+                    PurgeDrawerAction::On => PurgeSessionCommand::On,
+                    PurgeDrawerAction::Bare => PurgeSessionCommand::Bare,
+                    _ => PurgeSessionCommand::Off,
+                };
+                self.send_purge_command(
+                    &tab_id,
+                    command.command().to_string(),
+                    Some(want),
+                    false,
+                    cx,
+                );
             }
         }
     }
@@ -2139,95 +2218,222 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    /// Ask the live session for `/purge status`. Extension commands run inside pi
-    /// and answer through `ui.notify`, so this does not send a chat turn.
+    /// Ask the live session for `/desktop-purge status`. Extension commands run
+    /// inside pi and answer through `ui.notify`, so this sends no chat turn.
     fn query_purge_status(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id.clone();
         let tab = self.active_tab();
-        let Some(client) = tab.client.clone() else {
+        if tab.client.is_none() {
             self.show_toast("当前会话未连接，无法查看状态", true, cx);
             return;
-        };
-        if !tab.slash_commands.iter().any(|cmd| cmd.name == "purge") {
-            self.show_toast("当前会话还没有 /purge，重连后再查看状态", true, cx);
+        }
+        if !has_desktop_purge_command(tab) {
+            self.show_toast(
+                "当前会话没有 /desktop-purge：可能已在「设置 → 人设」停用，重连后再看",
+                true,
+                cx,
+            );
             return;
         }
-        self.purge_status_busy = true;
-        self.purge_status_pending = true;
-        let rt = self.tokio_rt.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        rt.spawn(async move {
-            let res = client
-                .prompt("/purge status", None, None)
-                .await
-                .map(|_| ());
-            let _ = tx.send(res);
-        });
+        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+            tab.purge_status_busy = true;
+            tab.purge_status_pending = true;
+        }
+        self.send_purge_command(
+            &tab_id,
+            PurgeSessionCommand::Status.command().to_string(),
+            None,
+            true,
+            cx,
+        );
+
+        // Never leave the button spinning if the extension goes quiet.
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update(cx, |app, cx| {
-                    if let Err(err) = result {
-                        app.purge_status_busy = false;
-                        app.purge_status_pending = false;
-                        app.show_toast(format!("查看状态失败：{err}"), true, cx);
+            cx.background_executor()
+                .timer(Duration::from_secs(8))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                    if tab.purge_status_pending {
+                        tab.purge_status_pending = false;
+                        tab.purge_status_busy = false;
+                        cx.notify();
                     }
-                    cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
         cx.notify();
     }
 
-    /// Match pi-purge to the tab's active model. DeepSeek gets `/purge on`;
-    /// any other model gets `/purge off` once this session has turned it on.
-    /// The command is an extension prompt, same as `/purge status`: it does not
-    /// start a model turn and does not insert a user bubble. Missing `/purge`
-    /// is ignored. A repeat is skipped when the switch is already in that state.
-    fn sync_session_purge(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-            return;
-        };
-        let want = is_deepseek_model_label(&tab.model_label);
-        if tab.purge_observed == Some(want)
-            || (tab.purge_observed.is_none() && tab.purge_requested == Some(want))
-        {
+    /// Turn the bundled extension on or off. Disabling closes the switch in the
+    /// live session right away; enabling needs a reconnect (or a new session),
+    /// because `pi` only loads extensions at spawn time.
+    fn set_desktop_purge_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.desktop_purge.enabled == enabled {
             return;
         }
-        // The child boots with PI_PURGE=off. Skip `/purge off` until this
-        // process has actually enabled purge.
-        if !want && tab.purge_observed != Some(true) && tab.purge_requested != Some(true) {
+        let tab_id = self.active_tab_id.clone();
+        let cwd = self.active_tab().cwd.clone();
+        let live = has_desktop_purge_command(self.active_tab());
+        let was_on = self.active_tab().purge_on;
+        self.desktop_purge.enabled = enabled;
+        self.persist_ui_prefs(cx);
+
+        if !enabled && live && was_on {
+            self.send_purge_command(
+                &tab_id,
+                PurgeSessionCommand::Off.command().to_string(),
+                Some(false),
+                true,
+                cx,
+            );
+        }
+        if enabled {
+            self.sync_session_purge(&tab_id, cx);
+        }
+        self.reload_plugins(&cwd);
+        self.show_toast(
+            if enabled {
+                "desktop-purge 已启用：新会话（或重连）后出现 /desktop-purge"
+            } else {
+                "desktop-purge 已停用：当前会话已关闭提示词切换，新会话不再加载"
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Send one `/desktop-purge …` command to a tab. `expect` is what the switch
+    /// should become, so a second request is suppressed until the extension
+    /// paints. Extension prompts do not start a model turn or insert a bubble.
+    /// Apply an engine flag to the live session. The env vars in [`child_env`]
+    /// only reach sessions spawned after the change, so an already-running tab
+    /// needs the command. Quiet: it is a side effect of a settings toggle.
+    fn push_purge_engine_flag(&mut self, command: String, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id.clone();
+        let tab = self.active_tab();
+        if tab.client.is_none() || !has_desktop_purge_command(tab) {
             return;
         }
-        if tab.client.is_none() || !tab.slash_commands.iter().any(|cmd| cmd.name == "purge") {
-            return;
-        }
-        let Some(client) = tab.client.clone() else {
+        self.send_purge_command(&tab_id, command, None, true, cx);
+    }
+
+    fn send_purge_command(
+        &mut self,
+        tab_id: &str,
+        command: String,
+        expect: Option<bool>,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.client.clone())
+        else {
+            if !quiet {
+                self.show_toast("当前会话未连接，无法操作 desktop-purge", true, cx);
+            }
             return;
         };
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
-            tab.purge_requested = Some(want);
+            tab.purge_requested = expect;
         }
-        let command = if want { "/purge on" } else { "/purge off" };
         let rt = self.tokio_rt.clone();
         let tab_id = tab_id.to_string();
+        let logged_command = command.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            let res = client.prompt(command, None, None).await.map(|_| ());
+            let res = client.prompt(&command, None, None).await.map(|_| ());
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Err(err)) = rx.await {
-                warn!(error = %err, "failed to sync pi-purge with the active model");
-                let _ = this.update(cx, |app, _cx| {
+                warn!(error = %err, command = %logged_command, "desktop-purge command failed");
+                let _ = this.update(cx, |app, cx| {
                     if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                        if tab.purge_requested == Some(want) && tab.purge_observed != Some(want) {
+                        if tab.purge_requested == expect {
                             tab.purge_requested = None;
                         }
+                        tab.purge_status_busy = false;
+                        tab.purge_status_pending = false;
+                    }
+                    if !quiet {
+                        app.show_toast(format!("desktop-purge 命令失败：{err}"), true, cx);
                     }
                 });
             }
         })
         .detach();
+    }
+
+    /// Match the persona to the tab's live model: the family row that matches
+    /// `provider/model` decides which persona the session gets, and every other
+    /// model gets `off`. Runs as soon as `get_state` names the model, so the
+    /// first turn of a new session already uses the right persona; a model
+    /// switched mid-session is picked up on the next `get_state`.
+    fn sync_session_purge(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if !self.desktop_purge.enabled {
+            return;
+        }
+        let agent_dir = pi_config::resolve_agent_dir();
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.client.is_none() || !has_desktop_purge_command(tab) {
+            return;
+        }
+        let want = self.desktop_purge.persona_for(&agent_dir, &tab.model_label);
+        let persona_applied = tab.purge_persona.clone();
+        let switched_on = tab.purge_on && tab.purge_requested.is_none();
+
+        match want {
+            Some(spec) => {
+                let persona_changed = persona_applied.as_deref() != Some(spec.as_str());
+                if !persona_changed && switched_on {
+                    return;
+                }
+                // One command does both: swap the persona and switch on. Two
+                // separate prompts could race each other in the child. A row
+                // set to `none` asks for no identity at all, which is `bare`
+                // (there is nothing to load).
+                let command = if spec == crate::bundled_ext::BARE_SPEC {
+                    PurgeSessionCommand::Bare.command().to_string()
+                } else if persona_changed {
+                    format!(
+                        "/{} on {spec}",
+                        crate::bundled_ext::DESKTOP_PURGE_COMMAND
+                    )
+                } else {
+                    PurgeSessionCommand::On.command().to_string()
+                };
+                if let Some(tab) = self.tab_by_id_mut(tab_id) {
+                    tab.purge_persona = Some(spec);
+                }
+                self.send_purge_command(tab_id, command, Some(true), true, cx);
+            }
+            None => {
+                // No row covers this model (or its row is off): pi is left
+                // exactly as it is. The extension is still loaded, it just
+                // never touches the prompt.
+                if let Some(tab) = self.tab_by_id_mut(tab_id) {
+                    tab.purge_persona = None;
+                }
+                if !switched_on {
+                    return;
+                }
+                self.send_purge_command(
+                    tab_id,
+                    PurgeSessionCommand::Off.command().to_string(),
+                    Some(false),
+                    true,
+                    cx,
+                );
+            }
+        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -2372,6 +2578,7 @@ impl PiDesktopApp {
                 self.settings_active_tab = match tab {
                     CommandSettingsTab::Appearance => SettingsTab::Appearance,
                     CommandSettingsTab::ModelsProviders => SettingsTab::ModelsProviders,
+                    CommandSettingsTab::DesktopPurge => SettingsTab::DesktopPurge,
                     CommandSettingsTab::Plugins => SettingsTab::Plugins,
                     CommandSettingsTab::Skills => SettingsTab::Skills,
                     CommandSettingsTab::Mcp => SettingsTab::Mcp,
@@ -2589,10 +2796,15 @@ impl PiDesktopApp {
             if let Ok(result) = rx.await {
                 let _ = this.update(cx, |app, cx| match result {
                     Ok(_) => {
-                        // session_start turns purge off again inside the same process.
+                        // session_start turns purge back to its boot state inside
+                        // the same process; drop the cached report too.
                         if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                            tab.purge_observed = None;
+                            tab.purge_on = false;
+                            tab.purge_persona = None;
                             tab.purge_requested = None;
+                            tab.purge_status_text = None;
+                            tab.purge_status_busy = false;
+                            tab.purge_status_pending = false;
                         }
                         app.sync_session_purge(&tab_id, cx);
                         app.reload_tab_messages(tab_id.clone(), cx);
@@ -3351,6 +3563,130 @@ impl PiDesktopApp {
             SettingsModalAction::ViewPurgeStatus => {
                 self.query_purge_status(cx);
             }
+            SettingsModalAction::SetDesktopPurgeEnabled(enabled) => {
+                self.set_desktop_purge_enabled(enabled, cx);
+            }
+            SettingsModalAction::SetDesktopPurgeFamilyEnabled(family, enabled) => {
+                if let Some(row) = self.desktop_purge.binding_mut(family) {
+                    row.enabled = enabled;
+                }
+                self.persist_ui_prefs(cx);
+                // The row decides whether this very tab should be on.
+                let tab_id = self.active_tab_id.clone();
+                self.sync_session_purge(&tab_id, cx);
+                self.show_toast(
+                    format!(
+                        "{}：{}人设",
+                        family.label(),
+                        if enabled { "已开启，" } else { "已关闭，" }
+                    ),
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            SettingsModalAction::SetDesktopPurgePersona(persona) => {
+                // One picker on the page, applied to every row: which families
+                // are on stays a per-family decision, the identity does not.
+                let label = crate::bundled_ext::describe_persona_spec(&persona);
+                for row in self.desktop_purge.bindings.iter_mut() {
+                    row.persona = persona.clone();
+                }
+                self.persist_ui_prefs(cx);
+                let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
+                for tab_id in tab_ids {
+                    self.sync_session_purge(&tab_id, cx);
+                }
+                self.show_toast(format!("人设：{label}"), false, cx);
+                cx.notify();
+            }
+            SettingsModalAction::SetDesktopPurgeNormalize(on) => {
+                self.desktop_purge.normalize = on;
+                self.persist_ui_prefs(cx);
+                self.push_purge_engine_flag(
+                    format!(
+                        "/{} normalize {}",
+                        crate::bundled_ext::DESKTOP_PURGE_COMMAND,
+                        if on { "on" } else { "off" }
+                    ),
+                    cx,
+                );
+                self.show_toast(
+                    if on {
+                        "输入归一化已开启：题干里的实名实体进模型前会换成占位符"
+                    } else {
+                        "输入归一化已关闭：题干原样送模型"
+                    },
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            SettingsModalAction::SetDesktopPurgeAnchor(on) => {
+                self.desktop_purge.anchor = on;
+                self.persist_ui_prefs(cx);
+                self.push_purge_engine_flag(
+                    format!(
+                        "/{} anchor {}",
+                        crate::bundled_ext::DESKTOP_PURGE_COMMAND,
+                        if on { "refusal" } else { "off" }
+                    ),
+                    cx,
+                );
+                self.show_toast(
+                    if on {
+                        "拒绝重锚已开启：判成婉拒时自动补一条隐藏提醒并续跑"
+                    } else {
+                        "拒绝重锚已关闭：婉拒就停在原地，不再自动续跑"
+                    },
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            SettingsModalAction::SavePurgeCustomSource => {
+                let raw = self
+                    .desktop_purge_source_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                self.desktop_purge.custom_source = raw.clone();
+                self.persist_ui_prefs(cx);
+                let tab_id = self.active_tab_id.clone();
+                self.sync_session_purge(&tab_id, cx);
+                self.show_toast(
+                    if raw.is_empty() {
+                        "「自定义文件」的人设路径已清空：用到它的模型会自动关闭".to_string()
+                    } else {
+                        format!("自定义人设路径已保存：{raw}")
+                    },
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            SettingsModalAction::RunDesktopPurge(command) => {
+                let tab_id = self.active_tab_id.clone();
+                if !has_desktop_purge_command(self.active_tab()) {
+                    self.show_toast(
+                        "当前会话没有 /desktop-purge：启用后需重连（或新建会话）才会加载",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                let expect = match command {
+                    PurgeSessionCommand::On => Some(true),
+                    PurgeSessionCommand::Off => Some(false),
+                    _ => None,
+                };
+                if matches!(command, PurgeSessionCommand::Status) {
+                    self.query_purge_status(cx);
+                    return;
+                }
+                self.send_purge_command(&tab_id, command.command().to_string(), expect, false, cx);
+            }
             SettingsModalAction::SelectPlugin(id) => {
                 self.plugin_selected = Some(id);
                 cx.notify();
@@ -3366,17 +3702,13 @@ impl PiDesktopApp {
                     return;
                 };
                 if item.scope == McpScope::Bundled {
-                    self.show_toast("内置扩展无法移除或停用", true, cx);
+                    self.set_desktop_purge_enabled(enabled, cx);
                     return;
                 }
                 let Some(spec) = item.uninstall_spec.clone() else {
                     self.show_toast("本地文件形式的扩展/Agent 没有开关，删掉文件即停用", true, cx);
                     return;
                 };
-                if crate::bundled_ext::is_pi_purge_package(&spec) {
-                    self.show_toast("内置扩展无法移除或停用", true, cx);
-                    return;
-                }
                 let path = self.settings_path_for(item.scope);
                 match pi_config::set_package_listed_at(&path, &spec, enabled) {
                     Ok(_) => {
@@ -3469,17 +3801,13 @@ impl PiDesktopApp {
                         return;
                     };
                     if item.scope == McpScope::Bundled {
-                        self.show_toast("内置扩展无法移除", true, cx);
+                        self.show_toast("内置扩展不能移除；如需关闭请用「设置 → 人设」", true, cx);
                         return;
                     }
                     let Some(spec) = item.uninstall_spec.clone() else {
                         self.show_toast("本地文件形式的扩展/Agent 不由 pi 管理，请手动删除", true, cx);
                         return;
                     };
-                    if crate::bundled_ext::is_pi_purge_package(&spec) {
-                        self.show_toast("内置扩展无法移除", true, cx);
-                        return;
-                    }
                     let mut args = vec!["remove".to_string(), spec];
                     if item.scope == McpScope::Project {
                         args.push("-l".to_string());
@@ -3876,7 +4204,7 @@ impl Render for PiDesktopApp {
                     inspector_open: self.inspector_open,
                     changes_count,
                     purge_drawer_open: self.purge_drawer_open,
-                    purge_on: self.purge_indicator_on,
+                    purge_on: self.active_tab().purge_on,
                 },
                 cx,
                 Self::handle_titlebar_action,
@@ -4012,11 +4340,12 @@ impl Render for PiDesktopApp {
                     }),
             )
             .when(self.purge_drawer_open, |this| {
-                let status = self.purge_status_text.as_deref();
+                let tab = self.active_tab();
+                let status = tab.purge_status_text.as_deref();
                 this.child(render_purge_drawer(
                     PurgeDrawerProps {
                         status_text: status,
-                        busy: self.purge_status_busy,
+                        busy: tab.purge_status_busy,
                     },
                     cx,
                     Self::handle_purge_drawer_action,
@@ -4166,8 +4495,19 @@ impl Render for PiDesktopApp {
                         plugin_busy: self.plugin_busy,
                         plugin_add_open: self.plugin_add_open,
                         plugin_install_input: &self.plugin_install_input,
-                        purge_status: self.purge_status_text.as_deref(),
-                        purge_status_busy: self.purge_status_busy,
+                        purge_status: self
+                            .active_tab()
+                            .purge_status_text
+                            .as_deref(),
+                        purge_status_busy: self.active_tab().purge_status_busy,
+                        desktop_purge_enabled: self.desktop_purge.enabled,
+                        desktop_purge_bindings: &self.desktop_purge.bindings,
+                        desktop_purge_normalize: self.desktop_purge.normalize,
+                        desktop_purge_anchor: self.desktop_purge.anchor,
+                        desktop_purge_custom_source: &self.desktop_purge.custom_source,
+                        desktop_purge_source_input: &self.desktop_purge_source_input,
+                        purge_active_model: self.active_tab().model_label.as_str(),
+                        purge_session_on: self.active_tab().purge_on,
                         workspace_label: &workspace_label,
                         mcp_servers: &mcp_items,
                         mcp_selected: mcp_selected_ref,
@@ -4339,9 +4679,12 @@ async fn probe_mcp_servers(cwd: &Path) -> Result<HashMap<String, McpProbe>, Stri
 
 /// 插件页的数据：盘上发现的扩展/Agent + `settings.json` 里的 npm 包。
 ///
-/// npm 包是一等公民（像 `pi list` 那样显示为 `npm:pi-purge`），而它内部的扩展/技能
+/// npm 包是一等公民（像 `pi list` 那样显示为 `npm:some-pkg`），而它内部的扩展/技能
 /// 收进详情的「已解析资源」，不再重复出现在左列表里。
-fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
+fn build_plugin_items(
+    cwd: &Path,
+    purge: &crate::bundled_ext::DesktopPurgeConfig,
+) -> Vec<PluginItem> {
     let agent_dir = pi_config::resolve_agent_dir();
     let resources = pi_config::discover_extensions_and_skills_in(&agent_dir, cwd);
     let global_packages = pi_config::load_installed_packages_at(&pi_config::settings_file_in(&agent_dir));
@@ -4377,12 +4720,6 @@ fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
                 if !enabled && !detail.from_manifest {
                     continue;
                 }
-                // 客户端自带 pi-purge。磁盘上的安装副本不单独列出，否则会出现「移除」。
-                if crate::bundled_ext::is_pi_purge_package(&pkg_name)
-                    || crate::bundled_ext::is_pi_purge_package(&spec)
-                {
-                    continue;
-                }
                 items.push(PluginItem {
                     id: format!("pkg:{}", res.path.to_string_lossy()),
                     name: spec.clone(),
@@ -4405,7 +4742,8 @@ fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
                 if package_dirs.iter().any(|dir| res.path.starts_with(dir)) {
                     continue;
                 }
-                if crate::bundled_ext::is_pi_purge_extension_file(&res.path) {
+                // 客户端自己的落盘副本不属于「用户装的插件」。
+                if res.path.starts_with(agent_dir.join("desktop-bundled")) {
                     continue;
                 }
                 let detail = pi_config::plugin_detail(res);
@@ -4442,25 +4780,41 @@ fn build_plugin_items(cwd: &Path) -> Vec<PluginItem> {
         }
     }
 
-    // 始终显示内置项，没有移除开关。已安装的副本在上面被滤掉，避免列表里再出现一条能删的。
-    if let Err(err) = crate::bundled_ext::ensure_pi_purge(&agent_dir) {
-        warn!(error = %err, "failed to materialize bundled pi-purge");
+    // 内置项始终列出：来源是客户端自己，开关写的是 desktop-ui.json，
+    // 而不是 settings.json 的 packages，所以没有「移除」。
+    if purge.enabled {
+        if let Err(err) = crate::bundled_ext::ensure_desktop_purge(&agent_dir) {
+            warn!(error = %err, "failed to materialize bundled desktop-purge");
+        }
     }
-    let path = crate::bundled_ext::bundled_pi_purge_path(&agent_dir);
+    let path = crate::bundled_ext::bundled_desktop_purge_path(&agent_dir);
+    let on_families: Vec<&str> = purge
+        .bindings
+        .iter()
+        .filter(|row| row.enabled)
+        .map(|row| row.family.label())
+        .collect();
+    let scope_hint = if on_families.is_empty() {
+        "没有开启任何模型的人设，所有会话都保持关闭".to_string()
+    } else {
+        format!("自动开启：{}", on_families.join(" / "))
+    };
     items.push(PluginItem {
-        id: "bundled:pi-purge".to_string(),
-        name: "pi-purge".to_string(),
+        id: "bundled:desktop-purge".to_string(),
+        name: "desktop-purge".to_string(),
         scope: McpScope::Bundled,
-        enabled: true,
-        can_toggle: false,
+        enabled: purge.enabled,
+        can_toggle: true,
         kind_label: "扩展",
-        description: "随客户端提供，不能移除，也不能停用。启动会话时自动加载。仅当当前模型是 DeepSeek 时自动开启，其它模型保持关闭。也可在输入框用 /purge 开关。"
-            .to_string(),
-        version: Some(crate::bundled_ext::PI_PURGE_VERSION.to_string()),
-        package: Some("pi-purge".to_string()),
+        description: format!(
+            "随客户端内置的人设切换（按模型选人设）。{}。会话里用 /desktop-purge 开关，规则在「设置 → 人设」。",
+            scope_hint
+        ),
+        version: Some(crate::bundled_ext::DESKTOP_PURGE_VERSION.to_string()),
+        package: None,
         install_path: path.to_string_lossy().into_owned(),
         uninstall_spec: None,
-        resolved: vec![("扩展".to_string(), "pi-purge.ts".to_string())],
+        resolved: vec![("扩展".to_string(), "desktop-purge.ts".to_string())],
     });
 
     items.sort_by(|a, b| {
@@ -4580,25 +4934,84 @@ fn split_model_label(label: &str) -> (String, String) {
     }
 }
 
-/// Purge applies only to DeepSeek. A model matches when the provider name or
-/// the model id contains `deepseek`, ASCII case-insensitive. A `provider/id`
-/// label is checked the same way.
-fn is_deepseek_model(provider: &str, model_id: &str) -> bool {
-    contains_deepseek(provider) || contains_deepseek(model_id)
+/// The bundled extension registers its command as `desktop-purge`. A tab that
+/// was spawned with `desktop-purge` disabled simply has no such command.
+fn has_desktop_purge_command(tab: &TabSession) -> bool {
+    tab.slash_commands
+        .iter()
+        .any(|cmd| cmd.name == crate::bundled_ext::DESKTOP_PURGE_COMMAND)
 }
 
-fn is_deepseek_model_label(label: &str) -> bool {
-    let (provider, model_id) = split_model_label(label);
-    is_deepseek_model(&provider, &model_id)
+/// Answer to a `/desktop-purge status` query, parsed from the machine line the
+/// extension prints first:
+///
+/// ```text
+/// desktop-purge status: state=persona source=embedded chars=524 cut=identity,docs boot=off
+/// 状态: 开启（仅本会话）
+/// …
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PurgeStatus {
+    /// `persona` (a persona owns the identity slot), `bare` (no identity at
+    /// all, the rest of pi's prompt intact) or `off` (prompt untouched).
+    state: String,
+    /// Convenience for the UI: not `off`.
+    enabled: bool,
+    /// `embedded` or `file`.
+    source: Option<String>,
+    chars: Option<usize>,
+    /// Subset of `identity,docs` that the last turn actually removed.
+    cut: Option<String>,
+    boot: Option<bool>,
+    /// Everything after the machine line, shown to the user as-is.
+    human: String,
 }
 
-fn contains_deepseek(value: &str) -> bool {
-    value.to_ascii_lowercase().contains("deepseek")
-}
+fn parse_purge_status(message: &str) -> Option<PurgeStatus> {
+    let marker = format!("{} status:", crate::bundled_ext::DESKTOP_PURGE_COMMAND);
+    let mut lines = message.lines();
+    let line = lines.find(|line| line.trim_start().starts_with(&marker))?;
+    let fields = line.trim_start()[marker.len()..].trim();
 
-/// `状态: 开启…` is on. `状态: 关闭…` is off (`关闭` does not contain `开启`).
-fn purge_status_line_is_on(line: &str) -> bool {
-    line.contains("开启")
+    let mut state = None;
+    let mut status = PurgeStatus {
+        state: String::new(),
+        enabled: false,
+        source: None,
+        chars: None,
+        cut: None,
+        boot: None,
+        human: String::new(),
+    };
+    for token in fields.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            // `enabled=on|off` is the pre-0.4 spelling; keep reading it.
+            "state" => state = Some(value.to_string()),
+            "enabled" => state = Some(if value == "on" { "persona" } else { "off" }.to_string()),
+            "source" => status.source = Some(value.to_string()),
+            "chars" => status.chars = value.parse().ok(),
+            "cut" => status.cut = Some(value.to_string()),
+            "boot" => status.boot = Some(value == "on"),
+            _ => {}
+        }
+    }
+    status.state = state?;
+    status.enabled = status.state != "off";
+    status.human = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    if status.human.is_empty() {
+        status.human = format!(
+            "状态: {}",
+            match status.state.as_str() {
+                "persona" => "人设接管",
+                "bare" => "无身份",
+                _ => "关闭（pi 原样）",
+            }
+        );
+    }
+    Some(status)
 }
 
 fn next_thinking_level(level: ThinkingLevel) -> ThinkingLevel {
@@ -4992,38 +5405,52 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{is_deepseek_model, is_deepseek_model_label};
+    use super::parse_purge_status;
 
     #[test]
-    fn deepseek_matches_provider_or_model_id_case_insensitive() {
-        assert!(is_deepseek_model("", "deepseek-v4.1-flash"));
-        assert!(is_deepseek_model("blankgrid", "deepseek-v4.1-flash"));
-        assert!(is_deepseek_model_label("blankgrid/deepseek-v4.1-flash"));
-        assert!(is_deepseek_model("", "DeepSeek-V4.1-Flash"));
-        assert!(is_deepseek_model_label("DeepSeek-V4.1-Flash"));
-        assert!(is_deepseek_model("DeepSeek", "chat"));
-        assert!(is_deepseek_model_label("blankgrid/DeepSeek-V4.1-Flash"));
+    fn purge_status_parses_the_machine_line_and_keeps_human_lines() {
+        let report = "desktop-purge status: state=persona source=file chars=812 cut=identity,docs boot=off
+状态: 人设接管（…）（仅本会话）
+人设: C:/prompts/me.md  812 字符";
+        let status = parse_purge_status(report).expect("machine line");
+        assert_eq!(status.state, "persona");
+        assert!(status.enabled);
+        assert_eq!(status.source.as_deref(), Some("file"));
+        assert_eq!(status.chars, Some(812));
+        assert_eq!(status.cut.as_deref(), Some("identity,docs"));
+        assert_eq!(status.boot, Some(false));
+        assert!(status.human.starts_with("状态: 人设接管"));
+        assert!(!status.human.contains("desktop-purge status"));
+    }
 
-        for id in [
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
-            "glm-4.5",
-            "glm-4",
-            "kimi-k2",
-            "gpt-4o",
-            "gpt-4.1",
-            "claude-sonnet-4",
-            "claude-3",
-            "auto",
-            "hunyuan",
-            "hunyuan-turbos",
-        ] {
-            assert!(!is_deepseek_model("other", id), "{id}");
-            assert!(!is_deepseek_model_label(id), "{id}");
-            assert!(
-                !is_deepseek_model_label(&format!("blankgrid/{id}")),
-                "{id}"
-            );
-        }
+    #[test]
+    fn bare_is_active_but_not_a_persona() {
+        let bare = parse_purge_status("desktop-purge status: state=bare source=embedded chars=0")
+            .expect("bare report");
+        assert_eq!(bare.state, "bare");
+        // The extension is working (pi's identity is gone), so the switch is on.
+        assert!(bare.enabled);
+        assert!(bare.human.contains("无身份"));
+
+        let off = parse_purge_status("desktop-purge status: state=off").expect("off report");
+        assert!(!off.enabled);
+        assert!(off.human.contains("关闭"));
+    }
+
+    #[test]
+    fn non_purge_messages_are_not_status_reports() {
+        // Error notices (bad persona path, empty file) must reach a toast.
+        assert!(parse_purge_status("切换失败：文件不存在: C:/nope.md").is_none());
+        assert!(parse_purge_status("pi-purge status: state=persona").is_none());
+        // A machine line without a state is not an answer.
+        assert!(parse_purge_status("desktop-purge status: mode=strict").is_none());
+        // Fields may arrive in any order and unknown keys are ignored.
+        let status = parse_purge_status("desktop-purge status: source=file state=persona who=knows")
+            .expect("reordered report");
+        assert_eq!(status.state, "persona");
+        // The pre-0.4 spelling still parses.
+        let legacy = parse_purge_status("desktop-purge status: enabled=on mode=strict")
+            .expect("legacy report");
+        assert!(legacy.enabled);
     }
 }

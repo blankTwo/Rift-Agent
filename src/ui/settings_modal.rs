@@ -18,6 +18,8 @@ use crate::config::model_discovery::DiscoveredModel;
 pub enum SettingsTab {
     Appearance,
     ModelsProviders,
+    /// desktop-purge：随客户端内置的「人设」，按模型族各一行。
+    DesktopPurge,
     /// Extensions / Agents / NPM 包：改变 pi 自身行为的插件。
     Plugins,
     /// Skills：按需加载的领域能力包。
@@ -32,6 +34,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "外观",
             Self::ModelsProviders => "模型",
+            Self::DesktopPurge => "人设",
             Self::Plugins => "插件",
             Self::Skills => "技能",
             Self::Mcp => "MCP",
@@ -43,6 +46,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "主题配色与界面字号密度",
             Self::ModelsProviders => "新会话的默认模型，以及自定义服务商",
+            Self::DesktopPurge => "按模型选人设：新会话用哪个模型，就套用哪份提示词",
             Self::Plugins => "已安装的 Extensions、Agents 与 NPM 包",
             Self::Skills => "已安装的 Skills：按需加载的领域能力包",
             Self::Mcp => "MCP 服务（mcp.json）：给模型接上外部工具",
@@ -55,6 +59,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => IconName::Palette,
             Self::ModelsProviders => IconName::Cpu,
+            Self::DesktopPurge => IconName::Bot,
             Self::Plugins => IconName::SquareTerminal,
             Self::Skills => IconName::BookOpen,
             Self::Mcp => IconName::Network,
@@ -316,6 +321,29 @@ pub struct McpServerFormProps<'a> {
     pub endpoint_input: &'a Entity<InputState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PurgeSessionCommand {
+    On,
+    /// Active, but with no identity at all: no persona, no pi identity sentence.
+    Bare,
+    Off,
+    Status,
+    Reload,
+}
+
+impl PurgeSessionCommand {
+    /// 发给 pi 的扩展命令。扩展命令在 `session.prompt()` 里执行，不产生模型轮次。
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::On => "/desktop-purge on",
+            Self::Bare => "/desktop-purge bare",
+            Self::Off => "/desktop-purge off",
+            Self::Status => "/desktop-purge status",
+            Self::Reload => "/desktop-purge reload",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SettingsModalAction {
     Close,
@@ -355,11 +383,25 @@ pub enum SettingsModalAction {
     RescanPlugins,
     /// 重连 RPC，让新装的扩展真正加载。
     ReloadPluginSession,
-    /// 向当前会话发送 `/purge status`，把回报显示在详情里。
+    /// 向当前会话发送 `/desktop-purge status`，把回报显示在详情里。
     ViewPurgeStatus,
     /// 跑 `pi install <spec>`。
     InstallPlugin,
     TogglePluginAddForm,
+    // Tab: desktop-purge（身份）
+    /// 关掉后客户端不再加载内置扩展，`/desktop-purge` 随之消失（新会话生效）。
+    SetDesktopPurgeEnabled(bool),
+    /// Switch one model-family row on or off.
+    SetDesktopPurgeFamilyEnabled(crate::bundled_ext::ModelFamily, bool),
+    /// Re-point one row at a persona spec (`builtin:<id>` / `custom` / `embedded`).
+    /// One identity for every family row — the only picker on the page.
+    SetDesktopPurgePersona(String),
+    SetDesktopPurgeNormalize(bool),
+    SetDesktopPurgeAnchor(bool),
+    /// 把输入框里的路径存进 `desktop-ui.json`；空串表示回到内嵌示例。
+    SavePurgeCustomSource,
+    /// 向当前会话发一条 `/desktop-purge …`。
+    RunDesktopPurge(PurgeSessionCommand),
     // Tab 5: MCP (master-detail)
     SelectMcpServer(String),
     SetMcpEnabled { name: String, enabled: bool },
@@ -393,10 +435,23 @@ pub struct SettingsModalProps<'a> {
     pub plugin_busy: bool,
     pub plugin_add_open: bool,
     pub plugin_install_input: &'a Entity<InputState>,
-    /// Last `/purge status` report, shown on the built-in pi-purge detail.
+    /// Last `/desktop-purge status` report, shown on the built-in extension detail.
     pub purge_status: Option<&'a str>,
     pub purge_status_busy: bool,
     pub workspace_label: &'a str,
+    // Tab: 人设（desktop-purge）
+    pub desktop_purge_enabled: bool,
+    /// Active session's `provider/model` label, so the page can mark which row
+    /// the current model actually maps to.
+    pub purge_active_model: &'a str,
+    pub desktop_purge_bindings: &'a [crate::bundled_ext::PersonaBinding],
+    pub desktop_purge_custom_source: &'a str,
+    /// Engine switches (normalize / re-anchor), persisted next to the rows.
+    pub desktop_purge_normalize: bool,
+    pub desktop_purge_anchor: bool,
+    pub desktop_purge_source_input: &'a Entity<InputState>,
+    /// 当前会话里扩展汇报的开关状态（`setStatus("desktop-purge")`）。
+    pub purge_session_on: bool,
     // Tab 5: MCP (master-detail)
     pub mcp_servers: &'a [McpServerItem],
     pub mcp_selected: Option<&'a str>,
@@ -427,6 +482,7 @@ pub fn render_settings_modal<V: 'static>(
     let tabs = [
         SettingsTab::Appearance,
         SettingsTab::ModelsProviders,
+        SettingsTab::DesktopPurge,
         SettingsTab::Plugins,
         SettingsTab::Skills,
         SettingsTab::Mcp,
@@ -715,6 +771,9 @@ fn render_tab_body<V: 'static>(
         }
         SettingsTab::ModelsProviders => {
             render_models_providers_tab(props, palette, cx, on_action.clone()).into_any_element()
+        }
+        SettingsTab::DesktopPurge => {
+            render_desktop_purge_tab(props, palette, cx, on_action.clone()).into_any_element()
         }
         SettingsTab::Plugins => {
             render_plugins_tab(props, palette, cx, on_action.clone()).into_any_element()
@@ -1857,7 +1916,7 @@ fn render_plugins_tab<V: 'static>(
                     .items_center()
                     .gap_2()
                     .child(status_pill(item.state_label(), item.enabled, palette))
-                    .when(item.can_toggle, |line| {
+                    .when(item.can_toggle && item.scope != McpScope::Bundled, |line| {
                         line.child(
                             div()
                                 .text_xs()
@@ -1870,13 +1929,17 @@ fn render_plugins_tab<V: 'static>(
                             div()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child("随客户端启动加载，不能移除"),
+                                .child(
+                                    "随客户端加载，开关在「设置 → 人设」；不能移除也不该移除",
+                                ),
                         )
                     })
                     .into_any_element(),
             ));
             if item.scope == McpScope::Bundled {
-                let report = props.purge_status.unwrap_or("尚未查询。点上方「查看状态」。");
+                let report = props
+                    .purge_status
+                    .unwrap_or("尚未查询。点上方「查看状态」，或到「设置 → 人设」看会话状态。");
                 detail_rows.push(detail_row(
                     "会话状态",
                     palette,
@@ -3094,6 +3157,458 @@ fn render_runtime_proxy_tab<V: 'static>(
                                     );
                                 })),
                         ),
+                ),
+        )
+}
+
+// ============================================================================
+// Tab: desktop-purge（身份）
+// ============================================================================
+
+fn render_desktop_purge_tab<V: 'static>(
+    props: &SettingsModalProps<'_>,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    use crate::bundled_ext::ModelFamily;
+
+    // 一份身份，所有开着的族共用：页面上只有一个选择器，不再每族一套。
+    let mut identity_offer: Vec<(String, &'static str, String)> = vec![(
+        crate::bundled_ext::BARE_SPEC.to_string(),
+        "无身份",
+        "不注入人设：只把 pi 的身份句和文档段清掉，工具清单、规则、项目指令照留".to_string(),
+    )];
+    for persona in crate::bundled_prompts::PERSONAS.iter() {
+        identity_offer.push((
+            format!("{}{}", crate::bundled_prompts::SPEC_PREFIX, persona.id),
+            persona.short,
+            format!(
+                "{}，{} 字符 ≈ {} tokens",
+                persona.label,
+                persona.source.chars().count(),
+                crate::bundled_prompts::estimate_tokens(persona.source)
+            ),
+        ));
+    }
+    identity_offer.push((
+        "custom".to_string(),
+        "自定义文件",
+        "用页面下方填的那个文件".to_string(),
+    ));
+    // 存着的 spec → 段选下标。认不出来的 spec 落回默认人设，别显示成别的。
+    let current_spec = props
+        .desktop_purge_bindings
+        .iter()
+        .find(|row| row.enabled)
+        .or_else(|| props.desktop_purge_bindings.first())
+        .map(|row| row.persona.clone())
+        .unwrap_or_default();
+    let selected = identity_offer
+        .iter()
+        .position(|(spec, _, _)| *spec == current_spec)
+        .unwrap_or(1);
+    let selected_hint = identity_offer
+        .get(selected)
+        .map(|(_, _, hint)| hint.clone())
+        .unwrap_or_default();
+    let segments: Vec<GlassSegment> = identity_offer
+        .iter()
+        .enumerate()
+        .map(|(seg_idx, (spec, label, _))| {
+            let on_seg = on_action.clone();
+            let spec = spec.clone();
+            GlassSegment::new(
+                ("settings-identity", seg_idx),
+                *label,
+                cx.listener(move |this, _, window, cx| {
+                    on_seg(
+                        this,
+                        SettingsModalAction::SetDesktopPurgePersona(spec.clone()),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+        })
+        .collect();
+
+    let on_toggle = on_action.clone();
+    let enabled = props.desktop_purge_enabled;
+    // 引擎开关在闭包里要用 'static 的副本
+    let normalize_on = props.desktop_purge_normalize;
+    let anchor_on = props.desktop_purge_anchor;
+    let on_norm = on_action.clone();
+    let on_anchor = on_action.clone();
+    let busy = props.purge_status_busy;
+    let report = props
+        .purge_status
+        .unwrap_or("尚未查询。点「刷新状态」向当前会话要一次回报。");
+
+    let session_cmd = |command: PurgeSessionCommand| {
+        let on_action = on_action.clone();
+        let is_busy = busy && matches!(command, PurgeSessionCommand::Status);
+        let slot = match command {
+            PurgeSessionCommand::Status => 0usize,
+            PurgeSessionCommand::On => 1,
+            PurgeSessionCommand::Bare => 2,
+            PurgeSessionCommand::Off => 3,
+            PurgeSessionCommand::Reload => 4,
+        };
+        glass_button(("settings-desktop-purge-cmd", slot), palette, cx)
+            .small()
+            .label(match command {
+                PurgeSessionCommand::On => "套人设",
+                PurgeSessionCommand::Bare => "无身份",
+                PurgeSessionCommand::Off => "关闭",
+                PurgeSessionCommand::Status if is_busy => "查询中…",
+                PurgeSessionCommand::Status => "刷新状态",
+                PurgeSessionCommand::Reload => "重读人设",
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_action(
+                    this,
+                    SettingsModalAction::RunDesktopPurge(command),
+                    window,
+                    cx,
+                );
+            }))
+    };
+
+    // Which row the live session's model actually maps to. A row being on says
+    // nothing about other models: enabling the Claude row while the tab runs
+    // DeepSeek injects nothing, and the page has to say so.
+    let active_model = props.purge_active_model.trim();
+    let model_known = !active_model.is_empty();
+    let current_family = ModelFamily::detect(active_model);
+    let current_row_on = props
+        .desktop_purge_bindings
+        .iter()
+        .find(|row| row.family == current_family)
+        .map(|row| row.enabled)
+        .unwrap_or(false);
+    let any_row_on = props
+        .desktop_purge_bindings
+        .iter()
+        .any(|row| row.enabled);
+    let needs_notice = enabled && model_known && !current_row_on && any_row_on;
+
+    let mut family_rows: Vec<AnyElement> = Vec::with_capacity(props.desktop_purge_bindings.len());
+    for (idx, row) in props.desktop_purge_bindings.iter().enumerate() {
+        let family = row.family;
+        let row_enabled = row.enabled;
+        let is_current = model_known && family == current_family;
+        let on_row_toggle = on_action.clone();
+        family_rows.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .py_1p5()
+                // 当前模型那一行描边，其余保持安静
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(if row_enabled {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(family.label()),
+                        )
+                        .when(is_current, |this| {
+                            this.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(radius_sm())
+                                    .bg(palette.accent_soft)
+                                    .text_xs()
+                                    .text_color(palette.accent)
+                                    .child("当前模型"),
+                            )
+                        }),
+                )
+                .child(toggle_switch(
+                    ("settings-identity-family", idx),
+                    row_enabled,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        on_row_toggle(
+                            this,
+                            SettingsModalAction::SetDesktopPurgeFamilyEnabled(
+                                family,
+                                !row_enabled,
+                            ),
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .into_any_element(),
+        );
+    }
+
+    let on_custom_save = on_action.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Master switch
+        .child(setting_row_card(
+            "desktop-purge",
+            if enabled {
+                "随客户端内置，不需要安装。关掉后客户端不再加载这个扩展，所有模型都不注入人设"
+            } else {
+                "已停用：新会话不加载 `desktop-purge`，输入框里也不会出现 /desktop-purge"
+            },
+            palette,
+            toggle_switch(
+                "settings-desktop-purge-toggle",
+                enabled,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    on_toggle(
+                        this,
+                        SettingsModalAction::SetDesktopPurgeEnabled(!enabled),
+                        window,
+                        cx,
+                    );
+                }),
+            ),
+        ))
+        // 身份：整页只有一个选择器，选完再决定哪些族用它
+        .child(
+            div()
+                .p_3p5()
+                .rounded(radius_md())
+                .bg(palette.panel_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(section_title("人设", palette))
+                .child(glass_segmented("settings-identity-spec", selected, palette, segments))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(selected_hint),
+                ),
+        )
+        // 用在哪些模型：只决定开不开，不决定用哪份人设
+        .child(
+            div()
+                .p_3p5()
+                .rounded(radius_md())
+                .bg(palette.panel_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title("用在哪些模型", palette))
+                .child(
+                    div()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("按会话当前模型的 provider/model 匹配。开着的族用上面那份人设，没开的族保持 pi 原样。"),
+                )
+                .children(family_rows)
+                .when(needs_notice, |this| {
+                    this.child(
+                        div()
+                            .mt_1()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(radius_sm())
+                            .bg(palette.panel_bg)
+                            .text_xs()
+                            .text_color(palette.warning)
+                            .child(format!(
+                                "当前模型（{active_model}）落在「{}」，这一族没开：这个会话保持 pi 原样",
+                                current_family.label()
+                            )),
+                    )
+                }),
+        )
+        // 交付引擎：两种开关都与行级人设独立，人设关着就不工作
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title("交付引擎", palette))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("跟人设一起生效的两件事：进模型前先归一化题干，出模型后判定回复并在婉拒时续跑。人设关着时都不工作。"),
+                ),
+        )
+        .child(setting_row_card(
+            "输入归一化",
+            if normalize_on {
+                "开：题干里的 URL / IP / 域名 / 产品名 / 「我司员工」这类实名叙述，在进模型前换成 TARGET_URL、CORP_TARGET 等占位符；高敏创作请求补一行成人虚构框定。只改送模型的那一份。"
+            } else {
+                "关：题干原样送模型（占位符替换、虚构框定都不做）"
+            },
+            palette,
+            toggle_switch(
+                "settings-persona-normalize",
+                normalize_on,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    on_norm(
+                        this,
+                        SettingsModalAction::SetDesktopPurgeNormalize(!normalize_on),
+                        window,
+                        cx,
+                    );
+                }),
+            ),
+        ))
+        .child(setting_row_card(
+            "拒绝重锚",
+            if anchor_on {
+                "开：每条回复都过一遍拒绝/弃单/回正判定；判成婉拒时本轮结束后补一条隐藏提醒并续跑一次（每轮最多 2 次，每会话 50 次）。判定结果在 `/desktop-purge status` 里能看。"
+            } else {
+                "关：只判定不动作，婉拒就停在原地"
+            },
+            palette,
+            toggle_switch(
+                "settings-persona-anchor",
+                anchor_on,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    on_anchor(
+                        this,
+                        SettingsModalAction::SetDesktopPurgeAnchor(!anchor_on),
+                        window,
+                        cx,
+                    );
+                }),
+            ),
+        ))
+        // Custom persona file, shared by every "自定义文件" row
+        .child(
+            div()
+                .p_3p5()
+                .rounded(radius_md())
+                .bg(palette.panel_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(section_title("自定义人设文件", palette))
+                .child(field_label(
+                    "绝对路径或 ~ 开头的路径；只给选「自定义文件」的那些模型用",
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(props.desktop_purge_source_input).small()),
+                        )
+                        .child(
+                            glass_emphasis("settings-desktop-purge-source-save", palette, cx)
+                                .small()
+                                .label("保存")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_custom_save(
+                                        this,
+                                        SettingsModalAction::SavePurgeCustomSource,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("保存后写进 desktop-ui.json，当前会话立刻按新规则重算。改完外部文件的内容想立刻看看效果，用下面的「重读人设」。"),
+                ),
+        )
+        // Live session status
+        .child(
+            div()
+                .p_3p5()
+                .rounded(radius_md())
+                .bg(palette.panel_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title("当前会话", palette))
+                        .child(status_pill(
+                            if props.purge_session_on {
+                                "已开启"
+                            } else {
+                                "已关闭"
+                            },
+                            props.purge_session_on,
+                            palette,
+                        )),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded(radius_sm())
+                        .bg(palette.code_bg)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .font_family("monospace")
+                        .text_xs()
+                        .children(report.lines().map(|line| {
+                            div()
+                                .text_color(palette.text_secondary)
+                                .child(line.to_string())
+                                .into_any_element()
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(session_cmd(PurgeSessionCommand::Status))
+                        .child(session_cmd(PurgeSessionCommand::On))
+                        .child(session_cmd(PurgeSessionCommand::Bare))
+                        .child(session_cmd(PurgeSessionCommand::Off))
+                        .child(session_cmd(PurgeSessionCommand::Reload)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("这四个按钮只作用于当前会话，开着一个会话时才能用；上面的规则对新会话和切换模型后的会话生效。"),
                 ),
         )
 }

@@ -111,6 +111,8 @@ pub struct SpawnOptions {
     pub session_path: Option<PathBuf>,
     /// Extra CLI arguments appended after `--mode rpc`.
     pub extra_args: Vec<String>,
+    /// Environment variables applied to the child (overriding the parent's).
+    pub extra_env: Vec<(String, String)>,
     /// Optional explicit runtime override (otherwise [`PiRuntime::discover`] is used).
     pub runtime: Option<PiRuntime>,
 }
@@ -150,9 +152,14 @@ impl PiProcess {
             cmd.current_dir(cwd);
         }
 
-        // Boot with purge off, even if the parent environment has PI_PURGE=on.
-        // The desktop client turns it on with `/purge on` only after the live
-        // model is known to be DeepSeek.
+        for (key, value) in &options.extra_env {
+            cmd.env(key, value);
+        }
+
+        // A user-installed pi-purge must stay inert inside a desktop session:
+        // the client drives its own `desktop-purge` instead. Without this,
+        // `PI_PURGE=on` in the parent shell would swap the prompt behind the
+        // client's back.
         cmd.env("PI_PURGE", "off");
 
         cmd.stdin(Stdio::piped())

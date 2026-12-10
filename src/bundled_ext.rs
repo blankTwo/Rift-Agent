@@ -4,6 +4,10 @@
 //! TypeScript source is embedded at compile time and written out next to the
 //! agent directory on demand. The file lives under `desktop-bundled/`, which
 //! `pi` does not scan by itself — the client passes the path when it spawns RPC.
+//!
+//! The bundled extension is **desktop-purge**, a fork of `pi-purge` whose
+//! command is namespaced (`/desktop-purge`). A user who installed `pi-purge`
+//! themselves keeps their own `/purge`; neither registers a duplicate.
 
 use std::fs;
 use std::io;
@@ -13,24 +17,33 @@ use tracing::warn;
 
 use crate::config::pi_config;
 
-/// Source of `resources/extensions/pi-purge.ts` (pi-purge 0.3.0).
-const PI_PURGE_SOURCE: &str = include_str!("../resources/extensions/pi-purge.ts");
+/// Source of `resources/extensions/desktop-purge.ts`.
+const DESKTOP_PURGE_SOURCE: &str = include_str!("../resources/extensions/desktop-purge.ts");
 
-pub const PI_PURGE_VERSION: &str = "0.3.0";
+/// Must match `const VERSION` inside the TypeScript source (asserted by a test).
+pub const DESKTOP_PURGE_VERSION: &str = "0.3.0";
+
+/// Command registered by the bundled extension.
+pub const DESKTOP_PURGE_COMMAND: &str = "desktop-purge";
+
+/// `ui.setStatus` key the extension reports `on` / `off` under.
+pub const DESKTOP_PURGE_STATUS_KEY: &str = "desktop-purge";
 
 /// Where the embedded extension is materialized. Not inside `extensions/`,
 /// so `pi`'s own discovery does not load it a second time.
-pub fn bundled_pi_purge_path(agent_dir: &Path) -> PathBuf {
-    agent_dir.join("desktop-bundled").join("pi-purge.ts")
+pub fn bundled_desktop_purge_path(agent_dir: &Path) -> PathBuf {
+    agent_dir
+        .join("desktop-bundled")
+        .join("desktop-purge.ts")
 }
 
 /// Write the embedded source if the on-disk copy is missing or stale.
-pub fn ensure_pi_purge(agent_dir: &Path) -> io::Result<PathBuf> {
-    let path = bundled_pi_purge_path(agent_dir);
+pub fn ensure_desktop_purge(agent_dir: &Path) -> io::Result<PathBuf> {
+    let path = bundled_desktop_purge_path(agent_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let desired = PI_PURGE_SOURCE.as_bytes();
+    let desired = DESKTOP_PURGE_SOURCE.as_bytes();
     let current = fs::read(&path).unwrap_or_default();
     if current.as_slice() != desired {
         fs::write(&path, desired)?;
@@ -38,72 +51,309 @@ pub fn ensure_pi_purge(agent_dir: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// `pi` will already load a pi-purge the user installed, so the client must
-/// not pass a second `--extension` (that registers `/purge` twice).
-pub fn pi_purge_loaded_by_pi(agent_dir: &Path, cwd: &Path) -> bool {
-    const FILES: &[&str] = &["pi-purge.ts", "pi-purge.js", "pi-purge.mjs"];
-    let dirs = [
-        agent_dir.join("extensions"),
-        cwd.join(".pi").join("extensions"),
+/// Model families shown as rows in Settings → 人设.
+///
+/// The row is matched against the session's `provider/model` label, so
+/// `blankgrid/deepseek-v4.1-flash` and `DeepSeek/chat` both land on `Deepseek`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFamily {
+    Deepseek,
+    Claude,
+    Gpt,
+    Gemini,
+    Glm,
+    Kimi,
+    Other,
+}
+
+impl ModelFamily {
+    pub const ALL: &'static [Self] = &[
+        Self::Deepseek,
+        Self::Claude,
+        Self::Gpt,
+        Self::Gemini,
+        Self::Glm,
+        Self::Kimi,
+        Self::Other,
     ];
-    if dirs
-        .iter()
-        .any(|dir| FILES.iter().any(|name| dir.join(name).is_file()))
-    {
-        return true;
+
+    /// Stable key stored in `desktop-ui.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Deepseek => "deepseek",
+            Self::Claude => "claude",
+            Self::Gpt => "gpt",
+            Self::Gemini => "gemini",
+            Self::Glm => "glm",
+            Self::Kimi => "kimi",
+            Self::Other => "other",
+        }
     }
 
-    let settings = [
-        pi_config::settings_file_in(agent_dir),
-        pi_config::project_settings_file(cwd),
-    ];
-    settings.iter().any(|path| {
-        pi_config::load_installed_packages_at(path)
+    pub fn from_key(raw: &str) -> Option<Self> {
+        let raw = raw.trim().to_ascii_lowercase();
+        Self::ALL
             .iter()
-            .any(|spec| is_pi_purge_spec(spec))
-    })
+            .copied()
+            .find(|family| family.key() == raw)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deepseek => "DeepSeek",
+            Self::Claude => "Claude",
+            Self::Gpt => "GPT",
+            Self::Gemini => "Gemini",
+            Self::Glm => "GLM",
+            Self::Kimi => "Kimi",
+            Self::Other => "其他模型",
+        }
+    }
+
+    /// Substrings that identify the family in a `provider/model` label.
+    fn needles(self) -> &'static [&'static str] {
+        match self {
+            Self::Deepseek => &["deepseek", "deep-seek"],
+            Self::Claude => &["claude", "anthropic"],
+            Self::Gpt => &["gpt", "openai", "o1-", "o3-", "o4-"],
+            Self::Gemini => &["gemini", "google"],
+            Self::Glm => &["glm", "zhipu", "chatglm"],
+            Self::Kimi => &["kimi", "moonshot"],
+            Self::Other => &[],
+        }
+    }
+
+    /// Classify a `provider/model` label. Anything unrecognised is `Other`,
+    /// which is the catch-all row rather than "no persona".
+    pub fn detect(model_label: &str) -> Self {
+        let label = model_label.trim().to_ascii_lowercase();
+        if label.is_empty() {
+            return Self::Other;
+        }
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|family| *family != Self::Other)
+            .find(|family| family.needles().iter().any(|needle| label.contains(needle)))
+            .unwrap_or(Self::Other)
+    }
 }
 
-/// Extra argv for `pi --mode rpc`. Empty when the user already has pi-purge.
-pub fn pi_purge_extension_args(cwd: &Path) -> Vec<String> {
-    pi_purge_extension_args_in(&pi_config::resolve_agent_dir(), cwd)
+/// Row persona that means "no identity at all": the extension still runs, but
+/// it only strips pi's identity sentence and docs block, injecting nothing.
+pub const BARE_SPEC: &str = "none";
+
+/// Human label for a persona spec — used in toasts and the settings page.
+pub fn describe_persona_spec(spec: &str) -> String {
+    if spec == BARE_SPEC {
+        return "无身份".to_string();
+    }
+    if spec == "custom" {
+        return "自定义文件".to_string();
+    }
+    if spec == "embedded" {
+        return "内嵌示例".to_string();
+    }
+    if let Some(id) = spec.strip_prefix(crate::bundled_prompts::SPEC_PREFIX) {
+        return match crate::bundled_prompts::find(id) {
+            Some(persona) => persona.label.to_string(),
+            None => id.to_string(),
+        };
+    }
+    spec.to_string()
 }
 
-pub fn pi_purge_extension_args_in(agent_dir: &Path, cwd: &Path) -> Vec<String> {
-    if pi_purge_loaded_by_pi(agent_dir, cwd) {
+/// Which persona a model family uses, and whether the row is switched on.
+///
+/// `persona` is a spec understood by [`crate::bundled_prompts::resolve_spec`]:
+/// `builtin:<id>`, `custom` (the user's own path), `embedded` (the extension's
+/// example), [`BARE_SPEC`] (no identity), or a bare path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaBinding {
+    pub family: ModelFamily,
+    pub enabled: bool,
+    pub persona: String,
+}
+
+impl PersonaBinding {
+    /// Product default: every row off, each pointing at the bundled persona.
+    /// The user switches on the model families they actually use.
+    pub fn builtin(family: ModelFamily) -> Self {
+        Self {
+            family,
+            enabled: false,
+            persona: format!("builtin:{}", crate::bundled_prompts::default_persona().id),
+        }
+    }
+}
+
+/// Settings shown on the 人设 page, resolved from `desktop-ui.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopPurgeConfig {
+    /// Load the extension at all. The off switch for the whole feature.
+    pub enabled: bool,
+    /// Path used by every row whose persona is `custom`.
+    pub custom_source: String,
+    /// One row per model family, in [`ModelFamily::ALL`] order.
+    pub bindings: Vec<PersonaBinding>,
+    /// Input normalization inside the extension (entity placeholders).
+    pub normalize: bool,
+    /// Auto re-anchor on a refused reply.
+    pub anchor: bool,
+}
+
+impl Default for DesktopPurgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            custom_source: String::new(),
+            bindings: ModelFamily::ALL
+                .iter()
+                .copied()
+                .map(PersonaBinding::builtin)
+                .collect(),
+            normalize: true,
+            anchor: true,
+        }
+    }
+}
+
+impl DesktopPurgeConfig {
+    pub fn from_prefs(prefs: &pi_config::UiPreferences) -> Self {
+        let mut config = Self {
+            enabled: prefs.desktop_purge_enabled,
+            custom_source: prefs.desktop_purge_source.trim().to_string(),
+            bindings: Vec::new(),
+            normalize: prefs.desktop_purge_normalize,
+            anchor: prefs.desktop_purge_anchor,
+        };
+
+        if prefs.desktop_purge_profiles.is_empty() {
+            let scope = prefs.desktop_purge_scope.trim().to_ascii_lowercase();
+            if scope != "all" && scope != "deepseek" {
+                // Fresh `desktop-ui.json`: product defaults (every row off,
+                // pointing at the bundled persona).
+                config.bindings = Self::default().bindings;
+                return config;
+            }
+            // Older `desktop-ui.json` only had a scope switch: `all` meant every
+            // model got the single persona, `deepseek` only DeepSeek did.
+            let persona = if config.custom_source.is_empty() {
+                "embedded".to_string()
+            } else {
+                "custom".to_string()
+            };
+            config.bindings = ModelFamily::ALL
+                .iter()
+                .copied()
+                .map(|family| PersonaBinding {
+                    family,
+                    enabled: match scope.as_str() {
+                        "all" => true,
+                        "deepseek" => family == ModelFamily::Deepseek,
+                        _ => false,
+                    },
+                    persona: persona.clone(),
+                })
+                .collect();
+            return config;
+        }
+
+        for family in ModelFamily::ALL.iter().copied() {
+            let stored = prefs
+                .desktop_purge_profiles
+                .iter()
+                .find(|profile| ModelFamily::from_key(&profile.family) == Some(family));
+            config.bindings.push(match stored {
+                Some(profile) => PersonaBinding {
+                    family,
+                    enabled: profile.enabled,
+                    persona: if profile.persona.trim().is_empty() {
+                        "embedded".to_string()
+                    } else {
+                        profile.persona.trim().to_string()
+                    },
+                },
+                // A family missing from older preferences keeps the product default.
+                None => PersonaBinding::builtin(family),
+            });
+        }
+        config
+    }
+
+    pub fn binding(&self, family: ModelFamily) -> Option<&PersonaBinding> {
+        self.bindings.iter().find(|row| row.family == family)
+    }
+
+    pub fn binding_mut(&mut self, family: ModelFamily) -> Option<&mut PersonaBinding> {
+        self.bindings.iter_mut().find(|row| row.family == family)
+    }
+
+    /// Persona spec to feed `/desktop-purge source` for a `provider/model`
+    /// label, or `None` when that family is switched off or its persona does
+    /// not resolve (empty custom path, unknown built-in id).
+    pub fn persona_for(&self, agent_dir: &Path, model_label: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let family = ModelFamily::detect(model_label);
+        let row = self.binding(family)?;
+        if !row.enabled {
+            return None;
+        }
+        if row.persona.trim() == BARE_SPEC {
+            return Some(BARE_SPEC.to_string());
+        }
+        crate::bundled_prompts::resolve_spec(agent_dir, &row.persona, &self.custom_source)
+    }
+
+    /// Environment injected into `pi --mode rpc`. Always set every key so
+    /// a `PI_DESKTOP_PURGE*` in the user's shell cannot leak into the session.
+    ///
+    /// The switch itself boots **off**: the family depends on the live model,
+    /// which is only known after `get_state`. The client sends
+    /// `/desktop-purge source …` + `on` right after that, before the first turn.
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("PI_DESKTOP_PURGE".to_string(), "off".to_string()),
+            (
+                "PI_DESKTOP_PURGE_SOURCE".to_string(),
+                "embedded".to_string(),
+            ),
+            (
+                "PI_DESKTOP_PURGE_NORMALIZE".to_string(),
+                if self.normalize { "on" } else { "off" }.to_string(),
+            ),
+            (
+                "PI_DESKTOP_PURGE_ANCHOR".to_string(),
+                if self.anchor { "refusal" } else { "off" }.to_string(),
+            ),
+        ]
+    }
+}
+
+/// Extra argv for `pi --mode rpc`. Empty when the feature is disabled.
+pub fn desktop_purge_extension_args(enabled: bool) -> Vec<String> {
+    desktop_purge_extension_args_in(&pi_config::resolve_agent_dir(), enabled)
+}
+
+pub fn desktop_purge_extension_args_in(agent_dir: &Path, enabled: bool) -> Vec<String> {
+    if !enabled {
         return Vec::new();
     }
-    match ensure_pi_purge(agent_dir) {
+    if let Err(err) = crate::bundled_prompts::ensure_all(agent_dir) {
+        warn!(error = %err, "failed to materialize bundled personas");
+    }
+    match ensure_desktop_purge(agent_dir) {
         Ok(path) => vec![
             "--extension".to_string(),
             path.to_string_lossy().into_owned(),
         ],
         Err(err) => {
-            warn!(error = %err, "failed to materialize bundled pi-purge");
+            warn!(error = %err, "failed to materialize bundled desktop-purge");
             Vec::new()
         }
     }
-}
-
-/// Package name or `settings.json` spec for the extension the client ships.
-pub fn is_pi_purge_package(name: &str) -> bool {
-    let name = name.trim();
-    name == "pi-purge" || name == "npm:pi-purge" || name.starts_with("npm:pi-purge@")
-}
-
-/// Standalone extension file that would duplicate the built-in copy.
-pub fn is_pi_purge_extension_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.eq_ignore_ascii_case("pi-purge.ts")
-                || name.eq_ignore_ascii_case("pi-purge.js")
-                || name.eq_ignore_ascii_case("pi-purge.mjs")
-        })
-}
-
-fn is_pi_purge_spec(spec: &str) -> bool {
-    is_pi_purge_package(spec)
 }
 
 #[cfg(test)]
@@ -114,12 +364,12 @@ mod tests {
     struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(label: &str) -> Self {
+        fn new(tag: &str) -> Self {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!("pi-desktop-{label}-{nanos}"));
+            let path = std::env::temp_dir().join(format!("pi-desktop-bundled-{tag}-{nanos}"));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -132,45 +382,194 @@ mod tests {
     }
 
     #[test]
-    fn materializes_extension_when_user_has_none() {
+    fn materializes_extension_when_enabled() {
         let agent = TempDir::new("purge-agent");
-        let cwd = TempDir::new("purge-cwd");
-        let args = pi_purge_extension_args_in(&agent.0, &cwd.0);
+        let args = desktop_purge_extension_args_in(&agent.0, true);
         assert_eq!(args[0], "--extension");
         let written = fs::read_to_string(&args[1]).unwrap();
-        assert!(written.contains("export default function piPurge"));
-        assert_eq!(written, PI_PURGE_SOURCE);
+        assert!(written.contains("export default function desktopPurge"));
+        assert!(written.contains("registerCommand(COMMAND"));
+        assert_eq!(written, DESKTOP_PURGE_SOURCE);
 
         fs::write(&args[1], "stale").unwrap();
-        let again = pi_purge_extension_args_in(&agent.0, &cwd.0);
-        assert_eq!(fs::read_to_string(&again[1]).unwrap(), PI_PURGE_SOURCE);
+        let again = desktop_purge_extension_args_in(&agent.0, true);
+        assert_eq!(fs::read_to_string(&again[1]).unwrap(), DESKTOP_PURGE_SOURCE);
     }
 
     #[test]
-    fn skips_when_standalone_file_or_package_is_already_present() {
-        let agent = TempDir::new("purge-installed-agent");
-        let cwd = TempDir::new("purge-installed-cwd");
-        let ext_dir = agent.0.join("extensions");
-        fs::create_dir_all(&ext_dir).unwrap();
-        fs::write(ext_dir.join("pi-purge.ts"), "export default function() {}").unwrap();
-        assert!(pi_purge_extension_args_in(&agent.0, &cwd.0).is_empty());
+    fn disabled_feature_passes_no_extension() {
+        let agent = TempDir::new("purge-off");
+        assert!(desktop_purge_extension_args_in(&agent.0, false).is_empty());
+        assert!(!bundled_desktop_purge_path(&agent.0).exists());
+    }
 
-        let _ = fs::remove_file(ext_dir.join("pi-purge.ts"));
-        fs::write(
-            agent.0.join("settings.json"),
-            r#"{ "packages": ["npm:pi-purge"] }"#,
-        )
-        .unwrap();
-        assert!(pi_purge_extension_args_in(&agent.0, &cwd.0).is_empty());
+    #[test]
+    fn version_constant_matches_the_typescript_source() {
+        let header = format!("const VERSION = \"{DESKTOP_PURGE_VERSION}\";");
+        assert!(DESKTOP_PURGE_SOURCE.contains(&header), "bump both sides");
+        assert!(DESKTOP_PURGE_SOURCE.contains(DESKTOP_PURGE_COMMAND));
+        assert!(DESKTOP_PURGE_SOURCE.contains(DESKTOP_PURGE_STATUS_KEY));
+    }
 
-        fs::write(
-            agent.0.join("settings.json"),
-            r#"{ "packages": ["npm:pi-subagents"] }"#,
-        )
-        .unwrap();
+    #[test]
+    fn families_classify_provider_and_model_labels() {
+        for (label, want) in [
+            ("blankgrid/deepseek-v4.1-flash", ModelFamily::Deepseek),
+            ("DeepSeek/chat", ModelFamily::Deepseek),
+            ("anthropic/claude-sonnet-4", ModelFamily::Claude),
+            ("openai/gpt-4.1", ModelFamily::Gpt),
+            ("google/gemini-2.5-pro", ModelFamily::Gemini),
+            ("zhipu/glm-4.5", ModelFamily::Glm),
+            ("moonshot/kimi-k2", ModelFamily::Kimi),
+            ("", ModelFamily::Other),
+            ("local/auto", ModelFamily::Other),
+        ] {
+            assert_eq!(ModelFamily::detect(label), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn config_defaults_to_every_family_off() {
+        let prefs = pi_config::UiPreferences::default();
+        let cfg = DesktopPurgeConfig::from_prefs(&prefs);
+        assert!(cfg.enabled, "the feature is installed by default");
+        assert_eq!(cfg.bindings.len(), ModelFamily::ALL.len());
+        for row in &cfg.bindings {
+            assert!(!row.enabled, "{:?} must start off", row.family);
+            assert_eq!(row.persona, "builtin:default");
+        }
+    }
+
+    #[test]
+    fn legacy_scope_preferences_migrate_to_family_rows() {
+        let mut prefs = pi_config::UiPreferences {
+            desktop_purge_scope: "all".to_string(),
+            desktop_purge_source: "C:/prompts/me.md".to_string(),
+            ..pi_config::UiPreferences::default()
+        };
+        let cfg = DesktopPurgeConfig::from_prefs(&prefs);
+        assert!(cfg.bindings.iter().all(|row| row.enabled), "scope=all");
+        assert!(cfg.bindings.iter().all(|row| row.persona == "custom"));
+        assert_eq!(cfg.custom_source, "C:/prompts/me.md");
+
+        prefs.desktop_purge_profiles = vec![pi_config::PurgeProfilePref {
+            family: "claude".to_string(),
+            enabled: true,
+            persona: "builtin:default".to_string(),
+        }];
+        let cfg = DesktopPurgeConfig::from_prefs(&prefs);
+        assert!(cfg.binding(ModelFamily::Claude).unwrap().enabled);
+        // Families absent from the file keep the product default (off).
+        assert!(!cfg.binding(ModelFamily::Deepseek).unwrap().enabled);
+        assert!(!cfg.binding(ModelFamily::Gpt).unwrap().enabled);
+    }
+
+    #[test]
+    fn persona_for_respects_the_row_switch_and_materializes_builtins() {
+        let agent = TempDir::new("persona");
+        let mut cfg = DesktopPurgeConfig::default();
         assert_eq!(
-            pi_purge_extension_args_in(&agent.0, &cwd.0).first().map(String::as_str),
-            Some("--extension")
+            cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
+            None,
+            "every row starts off"
         );
+        cfg.binding_mut(ModelFamily::Deepseek).unwrap().enabled = true;
+        assert!(
+            cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash")
+                .unwrap()
+                .ends_with("default.md")
+        );
+
+        cfg.binding_mut(ModelFamily::Claude).unwrap().enabled = true;
+        let spec = cfg
+            .persona_for(&agent.0, "anthropic/claude-sonnet-4")
+            .unwrap();
+        assert!(spec.ends_with("default.md"), "{spec}");
+        assert!(Path::new(&spec).exists());
+
+        // An empty custom path resolves to "nothing to load" instead of failing.
+        let row = cfg.binding_mut(ModelFamily::Claude).unwrap();
+        row.persona = "custom".to_string();
+        assert_eq!(cfg.persona_for(&agent.0, "anthropic/claude-sonnet-4"), None);
+
+        // A row set to `none` asks for "no identity": the extension still runs,
+        // injecting nothing. Turning the row off is the way to leave pi alone.
+        {
+            let row = cfg.binding_mut(ModelFamily::Claude).unwrap();
+            row.persona = BARE_SPEC.to_string();
+        }
+        assert_eq!(
+            cfg.persona_for(&agent.0, "anthropic/claude-sonnet-4"),
+            Some(BARE_SPEC.to_string())
+        );
+        cfg.binding_mut(ModelFamily::Claude).unwrap().enabled = false;
+        assert_eq!(cfg.persona_for(&agent.0, "anthropic/claude-sonnet-4"), None);
+
+        cfg.enabled = false;
+        assert_eq!(cfg.persona_for(&agent.0, "anthropic/claude-sonnet-4"), None);
+    }
+
+    #[test]
+    fn a_row_only_applies_to_its_own_family() {
+        let agent = TempDir::new("family-scope");
+        let mut cfg = DesktopPurgeConfig::default();
+        // Switching on the Claude row must not touch a DeepSeek session: the
+        // persona would come from the wrong prompt profile entirely.
+        cfg.binding_mut(ModelFamily::Claude).unwrap().enabled = true;
+        assert!(cfg
+            .persona_for(&agent.0, "anthropic/claude-sonnet-4")
+            .is_some());
+        assert_eq!(
+            cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
+            None
+        );
+        assert_eq!(cfg.persona_for(&agent.0, "openai/gpt-4.1"), None);
+        // Unrecognised providers fall through to 其他模型, which is off too.
+        assert_eq!(cfg.persona_for(&agent.0, "local/auto"), None);
+
+        cfg.binding_mut(ModelFamily::Other).unwrap().enabled = true;
+        assert!(cfg.persona_for(&agent.0, "local/auto").is_some());
+        assert_eq!(
+            cfg.persona_for(&agent.0, "blankgrid/deepseek-v4.1-flash"),
+            None
+        );
+    }
+
+    #[test]
+    fn child_env_is_explicit_and_never_leaks_parent_values() {
+        let prefs = pi_config::UiPreferences {
+            desktop_purge_enabled: true,
+            ..pi_config::UiPreferences::default()
+        };
+        let env = DesktopPurgeConfig::from_prefs(&prefs).child_env();
+        assert_eq!(env[0], ("PI_DESKTOP_PURGE".to_string(), "off".to_string()));
+        assert_eq!(
+            env[1],
+            ("PI_DESKTOP_PURGE_SOURCE".to_string(), "embedded".to_string())
+        );
+        assert_eq!(
+            env[2],
+            ("PI_DESKTOP_PURGE_NORMALIZE".to_string(), "on".to_string())
+        );
+        assert_eq!(
+            env[3],
+            ("PI_DESKTOP_PURGE_ANCHOR".to_string(), "refusal".to_string())
+        );
+        // No mode env any more: there are only two states, and which one a
+        // session gets is decided by whether a row covers its model.
+        assert!(env
+            .iter()
+            .all(|(key, _)| !key.contains("MODE")));
+
+        // Both engine switches travel as explicit values, never as "unset".
+        let prefs = pi_config::UiPreferences {
+            desktop_purge_enabled: true,
+            desktop_purge_normalize: false,
+            desktop_purge_anchor: false,
+            ..pi_config::UiPreferences::default()
+        };
+        let env = DesktopPurgeConfig::from_prefs(&prefs).child_env();
+        assert_eq!(env[2].1, "off");
+        assert_eq!(env[3].1, "off");
     }
 }

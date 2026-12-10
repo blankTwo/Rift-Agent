@@ -226,6 +226,16 @@ pub struct DiscoveredResource {
 // desktop-ui.json (desktop-only UI preferences)
 // ============================================================================
 
+/// One row of Settings → 人设: a model family, its switch, and its persona.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeProfilePref {
+    /// `deepseek` / `claude` / `gpt` / `gemini` / `glm` / `kimi` / `other`.
+    pub family: String,
+    pub enabled: bool,
+    /// `builtin:<id>`, `custom`, `embedded`, or a bare path.
+    pub persona: String,
+}
+
 /// Persisted desktop UI preferences.
 ///
 /// `font_scale` mirrors `ui::settings_modal::UiFontScale` as a lowercase string
@@ -237,6 +247,18 @@ pub struct UiPreferences {
     pub font_scale: String,
     pub sidebar_width: Option<f32>,
     pub inspector_width: Option<f32>,
+    /// Master switch for the bundled desktop-purge extension.
+    pub desktop_purge_enabled: bool,
+    /// Path used by rows whose persona is `custom`.
+    pub desktop_purge_source: String,
+    /// Per-model-family persona rows. Empty means "use the product defaults".
+    pub desktop_purge_profiles: Vec<PurgeProfilePref>,
+    /// Input normalization: swap named entities for placeholders before the model sees them.
+    pub desktop_purge_normalize: bool,
+    /// Re-anchor: judge every reply, and continue once when it is a refusal.
+    pub desktop_purge_anchor: bool,
+    /// Legacy pre-0.2 switch (`deepseek` | `all` | `none`), migrated on load.
+    pub desktop_purge_scope: String,
 }
 
 impl Default for UiPreferences {
@@ -246,6 +268,12 @@ impl Default for UiPreferences {
             font_scale: "default".to_string(),
             sidebar_width: None,
             inspector_width: None,
+            desktop_purge_enabled: true,
+            desktop_purge_source: String::new(),
+            desktop_purge_profiles: Vec::new(),
+            desktop_purge_normalize: true,
+            desktop_purge_anchor: true,
+            desktop_purge_scope: "none".to_string(),
         }
     }
 }
@@ -264,6 +292,46 @@ impl UiPreferences {
         }
         prefs.sidebar_width = read_non_empty_f32(obj, "sidebarWidth");
         prefs.inspector_width = read_non_empty_f32(obj, "inspectorWidth");
+        if let Some(enabled) = obj.get("desktopPurgeEnabled").and_then(|v| v.as_bool()) {
+            prefs.desktop_purge_enabled = enabled;
+        }
+        if let Some(scope) = obj.get("desktopPurgeScope").and_then(|v| v.as_str()) {
+            let scope = scope.trim().to_ascii_lowercase();
+            if !scope.is_empty() {
+                prefs.desktop_purge_scope = scope;
+            }
+        }
+        if let Some(normalize) = obj.get("desktopPurgeNormalize").and_then(|v| v.as_bool()) {
+            prefs.desktop_purge_normalize = normalize;
+        }
+        if let Some(anchor) = obj.get("desktopPurgeAnchor").and_then(|v| v.as_bool()) {
+            prefs.desktop_purge_anchor = anchor;
+        }
+        if let Some(source) = obj.get("desktopPurgeSource").and_then(|v| v.as_str()) {
+            prefs.desktop_purge_source = source.trim().to_string();
+        }
+        if let Some(profiles) = obj.get("desktopPurgeProfiles").and_then(|v| v.as_array()) {
+            prefs.desktop_purge_profiles = profiles
+                .iter()
+                .filter_map(|entry| {
+                    let entry = entry.as_object()?;
+                    let family = entry.get("family").and_then(|v| v.as_str())?.trim();
+                    if family.is_empty() {
+                        return None;
+                    }
+                    Some(PurgeProfilePref {
+                        family: family.to_ascii_lowercase(),
+                        enabled: entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                        persona: entry
+                            .get("persona")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("builtin:default")
+                            .trim()
+                            .to_string(),
+                    })
+                })
+                .collect();
+        }
         prefs
     }
 
@@ -279,6 +347,42 @@ impl UiPreferences {
         }
         if let Some(width) = self.inspector_width {
             obj.insert("inspectorWidth".to_string(), json_f32(width));
+        }
+        obj.insert(
+            "desktopPurgeEnabled".to_string(),
+            Value::Bool(self.desktop_purge_enabled),
+        );
+        obj.insert(
+            "desktopPurgeScope".to_string(),
+            Value::String(self.desktop_purge_scope.clone()),
+        );
+        obj.insert(
+            "desktopPurgeNormalize".to_string(),
+            Value::Bool(self.desktop_purge_normalize),
+        );
+        obj.insert(
+            "desktopPurgeAnchor".to_string(),
+            Value::Bool(self.desktop_purge_anchor),
+        );
+        if !self.desktop_purge_source.is_empty() {
+            obj.insert(
+                "desktopPurgeSource".to_string(),
+                Value::String(self.desktop_purge_source.clone()),
+            );
+        }
+        if !self.desktop_purge_profiles.is_empty() {
+            let rows = self
+                .desktop_purge_profiles
+                .iter()
+                .map(|profile| {
+                    let mut row = Map::new();
+                    row.insert("family".to_string(), Value::String(profile.family.clone()));
+                    row.insert("enabled".to_string(), Value::Bool(profile.enabled));
+                    row.insert("persona".to_string(), Value::String(profile.persona.clone()));
+                    Value::Object(row)
+                })
+                .collect();
+            obj.insert("desktopPurgeProfiles".to_string(), Value::Array(rows));
         }
         obj
     }
@@ -2373,6 +2477,57 @@ mod tests {
         assert!(latency.is_ok(), "expected Ok latency, got: {latency:?}");
 
         let _ = accept_task.await;
+    }
+
+    #[test]
+    fn desktop_purge_prefs_round_trip_and_defaults() {
+        let dir = TempDir::new("ui-prefs");
+        let path = dir.path().join(DESKTOP_UI_FILE);
+
+        // Missing file -> product defaults: extension installed, every row off.
+        let defaults = load_ui_prefs_from(&path);
+        assert!(defaults.desktop_purge_enabled);
+        assert!(defaults.desktop_purge_source.is_empty());
+        assert!(defaults.desktop_purge_profiles.is_empty());
+        assert_eq!(defaults.desktop_purge_scope, "none");
+        // The engine ships on: normalize + re-anchor are part of the product.
+        assert!(defaults.desktop_purge_normalize);
+        assert!(defaults.desktop_purge_anchor);
+
+        let prefs = UiPreferences {
+            desktop_purge_enabled: false,
+            desktop_purge_source: "C:/prompts/me.md".to_string(),
+            desktop_purge_normalize: false,
+            desktop_purge_anchor: false,
+            desktop_purge_profiles: vec![
+                PurgeProfilePref {
+                    family: "deepseek".to_string(),
+                    enabled: true,
+                    persona: "builtin:default".to_string(),
+                },
+                PurgeProfilePref {
+                    family: "claude".to_string(),
+                    enabled: true,
+                    persona: "custom".to_string(),
+                },
+            ],
+            ..UiPreferences::default()
+        };
+        save_ui_prefs_to(&path, &prefs).unwrap();
+        assert_eq!(load_ui_prefs_from(&path), prefs);
+
+        // An unrelated writer keeps our keys intact.
+        let mut obj = read_json_object_or_empty(&path, true).unwrap();
+        obj.insert("theme".to_string(), Value::String("dark".to_string()));
+        fs::write(&path, serde_json::to_string_pretty(&Value::Object(obj)).unwrap()).unwrap();
+        let merged = load_ui_prefs_from(&path);
+        assert!(!merged.desktop_purge_enabled);
+        assert_eq!(merged.desktop_purge_source, "C:/prompts/me.md");
+        assert_eq!(merged.desktop_purge_profiles.len(), 2);
+        assert_eq!(
+            merged.desktop_purge_profiles[1].persona, "custom",
+            "unknown keys must not reset ours"
+        );
     }
 
     #[test]

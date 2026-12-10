@@ -19,6 +19,7 @@ use super::theme::{lg_specular_border_bg, radius_md, radius_sm, radius_xl, PiPal
 pub enum CommandSettingsTab {
     Appearance,
     ModelsProviders,
+    DesktopPurge,
     Plugins,
     Skills,
     Mcp,
@@ -245,6 +246,12 @@ fn settings_tab_commands() -> Vec<PaletteCommandEntry> {
             desc: "自定义模型服务商 (models.json) 与默认模型",
             category: "设置",
             action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::ModelsProviders),
+        },
+        PaletteCommandEntry {
+            title: "设置：人设",
+            desc: "按模型选人设：新会话用哪个模型就套用哪份提示词",
+            category: "设置",
+            action: CommandPaletteAction::OpenSettingsTab(CommandSettingsTab::DesktopPurge),
         },
         PaletteCommandEntry {
             title: "设置：插件",

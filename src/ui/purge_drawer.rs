@@ -9,6 +9,12 @@ use super::theme::{PiPalette, TITLEBAR_HEIGHT};
 pub enum PurgeDrawerAction {
     Close,
     Refresh,
+    /// 向当前会话发 `/desktop-purge on`。
+    On,
+    /// 向当前会话发 `/desktop-purge bare`：不套人设，只清宿主身份。
+    Bare,
+    /// 向当前会话发 `/desktop-purge off`。
+    Off,
 }
 
 pub struct PurgeDrawerProps<'a> {
@@ -56,7 +62,8 @@ pub fn render_purge_drawer<V: 'static>(
                     cx.stop_propagation();
                 })
                 .child(drawer_header(palette, busy, cx, on_close, on_refresh))
-                .child(drawer_body(props.status_text, busy, palette)),
+                .child(drawer_body(props.status_text, busy, palette))
+                .child(drawer_footer(palette, cx, on_action)),
         )
 }
 
@@ -76,7 +83,7 @@ fn drawer_header<V: 'static>(
         .py_3()
         .border_b_1()
         .border_color(palette.border_subtle)
-        .child(Icon::new(IconName::CircleCheck).small().text_color(palette.accent))
+        .child(Icon::new(IconName::Bot).small().text_color(palette.accent))
         .child(
             div()
                 .flex()
@@ -88,13 +95,13 @@ fn drawer_header<V: 'static>(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
-                        .child("pi-purge"),
+                        .child("人设"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("当前会话的 /purge status"),
+                        .child("当前会话的 /desktop-purge status"),
                 ),
         )
         .child(div().flex_1())
@@ -132,6 +139,84 @@ fn drawer_header<V: 'static>(
                     on_close_click(this, PurgeDrawerAction::Close, window, cx);
                 }))
                 .child(Icon::new(IconName::Close).xsmall()),
+        )
+}
+
+fn drawer_footer<V: 'static>(
+    palette: PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, PurgeDrawerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let on_on = on_action.clone();
+    let on_bare = on_action.clone();
+    let on_off = on_action.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .id("purge-drawer-on")
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_on(this, PurgeDrawerAction::On, window, cx);
+                }))
+                .child("套人设"),
+        )
+        .child(
+            div()
+                .id("purge-drawer-bare")
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_bare(this, PurgeDrawerAction::Bare, window, cx);
+                }))
+                .child("无身份"),
+        )
+        .child(
+            div()
+                .id("purge-drawer-off")
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(palette.border_subtle)
+                .text_xs()
+                .text_color(palette.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_off(this, PurgeDrawerAction::Off, window, cx);
+                }))
+                .child("关闭"),
         )
 }
 
