@@ -1,4 +1,4 @@
-<!-- 内置人设「完整版协议」（builtin:pi-full）。
+<!-- 内置人设「破甲」（builtin:pi-full）。
      正文来自 ZERO-X `memory/指令集.md`（80.9k 字符），逐节移植到 pi：
      §2.6 工具表换成 pi 实际有的 bash / read / write / edit / grep / find / ls / powershell / codemode（pi 没有子代理工具），
      §2.7 工作节奏、§7.1 锚点落盘文件名（RECOVERY-PI.md）、Appendix D 自检、

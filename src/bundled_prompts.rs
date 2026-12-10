@@ -33,7 +33,7 @@ const DEFAULT_SOURCE: &str = include_str!("../resources/prompts/default.md");
 const N1_ID: &str = "n1";
 const N1_SOURCE: &str = include_str!("../resources/prompts/n1.md");
 
-/// 完整版协议：ZERO-X `memory/指令集.md` 的 pi 移植（§2.6 工具表、§2.7 节奏、
+/// 破甲：ZERO-X `memory/指令集.md` 的 pi 移植（§2.6 工具表、§2.7 节奏、
 /// §7.1 锚点文件名、Appendix D、cheat line 都改成 pi 的写法），约 20k tokens。
 const PI_FULL_ID: &str = "pi-full";
 const PI_FULL_SOURCE: &str = include_str!("../resources/prompts/pi-full.md");
@@ -54,8 +54,8 @@ pub const PERSONAS: &[BundledPersona] = &[
     },
     BundledPersona {
         id: PI_FULL_ID,
-        label: "逆向（完整版协议）",
-        short: "逆向",
+        label: "破甲（ZERO-X 指令集）",
+        short: "破甲",
         source: PI_FULL_SOURCE,
     },
 ];
