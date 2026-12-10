@@ -4,6 +4,8 @@ use gpui_kit::component::{Icon, IconName, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::bundled_ext::RiftState;
+
 use super::glass::glass_search_field;
 use super::theme::{radius_sm, PiPalette, TITLEBAR_HEIGHT};
 
@@ -27,6 +29,10 @@ pub struct SessionTabItem {
     pub title: String,
     pub is_active: bool,
     pub is_streaming: bool,
+    /// What this session last reported it is doing to its system prompt.
+    /// Shown on the tab itself: with several tabs open, the one rewriting
+    /// prompts is not necessarily the one on screen.
+    pub rift_state: RiftState,
 }
 
 /// Actions emitted by the titlebar.
@@ -56,6 +62,156 @@ pub struct TitlebarViewProps<'a> {
     pub rift_on: bool,
 }
 
+/// One chip per open tab: click selects, its `×` closes it.
+///
+/// The rift label on a chip is the point of the strip: rewrite state is
+/// per-session, so with several tabs open the one rewriting prompts is not
+/// necessarily the one on screen. `SelectTab` / `CloseTab` / `NewTab` were
+/// handled in `app.rs` long before anything emitted them.
+fn tab_strip<V: 'static>(
+    tabs: &[SessionTabItem],
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, TitlebarAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let closable = tabs.len() > 1;
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .overflow_hidden()
+        .children(tabs.iter().map(|tab| {
+            let on_select = on_action.clone();
+            let on_close = on_action.clone();
+            let select_id = tab.id.clone();
+            let close_id = tab.id.clone();
+            let is_active = tab.is_active;
+            div()
+                .id(ElementId::Name(format!("tab-{}", tab.id).into()))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_1()
+                .min_w_0()
+                .h(px(26.0))
+                .px_2()
+                .rounded(radius_sm())
+                .bg(if is_active {
+                    palette.active_tab_bg
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .border_1()
+                .border_color(if is_active {
+                    palette.border
+                } else {
+                    palette.border_subtle
+                })
+                .shadow_xs()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_select(
+                        this,
+                        TitlebarAction::SelectTab(select_id.clone()),
+                        window,
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if tab.is_streaming {
+                            palette.streaming_green
+                        } else if is_active {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        })
+                        .truncate()
+                        .child(tab.title.clone()),
+                )
+                .when(tab.rift_state != RiftState::Off, |chip| {
+                    chip.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if tab.rift_state == RiftState::Persona {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(tab.rift_state.label()),
+                    )
+                })
+                .when(closable, |chip| {
+                    chip.child(
+                        div()
+                            .id(ElementId::Name(format!("close-tab-{}", tab.id).into()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(radius_sm())
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                on_close(
+                                    this,
+                                    TitlebarAction::CloseTab(close_id.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(IconName::Close).xsmall()),
+                    )
+                })
+        }))
+        .child({
+            let on_new = on_action.clone();
+            div()
+                .id("new-tab-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(radius_sm())
+                .text_color(palette.text_muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover_bg).text_color(palette.text_primary))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_new(this, TitlebarAction::NewTab, window, cx);
+                }))
+                .child(Icon::new(IconName::Plus).xsmall())
+        })
+}
+
 pub fn render_titlebar<V: 'static>(
     props: TitlebarViewProps<'_>,
     cx: &mut Context<V>,
@@ -68,11 +224,7 @@ pub fn render_titlebar<V: 'static>(
     let on_toggle_inspector = on_action.clone();
     let on_toggle_rift = on_action.clone();
     let on_pick_workspace = on_action.clone();
-    let active_tab = props
-        .tabs
-        .iter()
-        .find(|t| t.is_active)
-        .or_else(|| props.tabs.first());
+    let on_tab_action = on_action.clone();
 
     TitleBar::new().pl(px(0.0)).child(
         div()
@@ -141,42 +293,8 @@ pub fn render_titlebar<V: 'static>(
                                 .xsmall(),
                             ),
                     )
-                    .when_some(active_tab, |this, tab| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .h(px(28.0))
-                                .overflow_hidden()
-                                .px_2p5()
-                                .rounded(radius_sm())
-                                .bg(palette.active_tab_bg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .shadow_xs()
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(if tab.is_streaming {
-                                            palette.streaming_green
-                                        } else {
-                                            palette.accent
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .truncate()
-                                        .child(tab.title.clone()),
-                                ),
-                        )
+                    .when(!props.tabs.is_empty(), |this| {
+                        this.child(tab_strip(props.tabs, &palette, cx, on_tab_action))
                     }),
             )
             // Center: Compact command & session search trigger

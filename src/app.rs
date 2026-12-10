@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+use crate::bundled_ext::RiftState;
 use crate::config::model_discovery::{self, DiscoveredModel};
 use crate::config::pi_config::{
     self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
@@ -83,8 +84,8 @@ struct TabSession {
     stream_tool_slots: HashMap<usize, String>,
     /// Consecutive automatic reconnect attempts for this tab's RPC child.
     reconnect_attempt: u32,
-    /// Last `setStatus("rift")` paint: true while the session switch is on.
-    rift_on: bool,
+    /// Last reported rewrite state (`setStatus("rift")` / `/rift status`).
+    rift_state: RiftState,
     /// Persona spec already sent to `/rift on <spec>` for this session,
     /// so switching models only re-sends when the file actually changes.
     rift_persona: Option<String>,
@@ -133,7 +134,7 @@ impl TabSession {
             thinking_started_at: None,
             stream_tool_slots: HashMap::new(),
             reconnect_attempt: 0,
-            rift_on: false,
+            rift_state: RiftState::Off,
             rift_persona: None,
             rift_requested: None,
             rift_status_text: None,
@@ -1171,7 +1172,7 @@ impl RiftAgentApp {
                             tab.stream_tool_slots.clear();
                             // New process: session_start has already reset the
                             // extension to its boot state (env, or off).
-                            tab.rift_on = false;
+                            tab.rift_state = RiftState::Off;
                             tab.rift_persona = None;
                             tab.rift_requested = None;
                             tab.rift_status_text = None;
@@ -1303,7 +1304,7 @@ impl RiftAgentApp {
                     let is_err = matches!(notify_type, Some(crate::rpc::NotifyType::Error));
                     let status = parse_rift_status(&message);
                     if let Some(status) = &status {
-                        tab.rift_on = status.enabled;
+                        tab.rift_state = RiftState::from_state(&status.state);
                         tab.rift_requested = None;
                         tab.rift_status_text = Some(status.human.clone());
                         tab.rift_status_busy = false;
@@ -1330,7 +1331,7 @@ impl RiftAgentApp {
                         // or `off`; that is the whole wire protocol, no text
                         // parsing. `bare` is active, just without a persona.
                         let state = status_text.as_deref().unwrap_or("off");
-                        tab.rift_on = state != "off";
+                        tab.rift_state = RiftState::from_state(state);
                         tab.rift_requested = None;
                     } else if let Some(txt) = status_text {
                         self.status_toast = Some((format!("{}: {}", status_key, txt), false));
@@ -2353,7 +2354,7 @@ impl RiftAgentApp {
         } else {
             self.tabs
                 .iter()
-                .filter(|tab| tab.rift_on)
+                .filter(|tab| tab.rift_state.is_on())
                 .filter_map(|tab| {
                     rift_invocation(tab).map(|invocation| (tab.id.clone(), invocation))
                 })
@@ -2476,7 +2477,7 @@ impl RiftAgentApp {
         };
         let want = self.rift.persona_for(&agent_dir, &tab.model_label);
         let persona_applied = tab.rift_persona.clone();
-        let switched_on = tab.rift_on && tab.rift_requested.is_none();
+        let switched_on = tab.rift_state.is_on() && tab.rift_requested.is_none();
 
         match want {
             Some(spec) => {
@@ -2883,7 +2884,7 @@ impl RiftAgentApp {
                         // session_start turns rift back to its boot state inside
                         // the same process; drop the cached report too.
                         if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                            tab.rift_on = false;
+                            tab.rift_state = RiftState::Off;
                             tab.rift_persona = None;
                             tab.rift_requested = None;
                             tab.rift_status_text = None;
@@ -4091,6 +4092,7 @@ impl Render for RiftAgentApp {
                 title: t.title.clone(),
                 is_active: t.id == self.active_tab_id,
                 is_streaming: t.is_streaming,
+                rift_state: t.rift_state,
             })
             .collect();
 
@@ -4381,7 +4383,7 @@ impl Render for RiftAgentApp {
                     inspector_open: self.inspector_open,
                     changes_count,
                     rift_drawer_open: self.rift_drawer_open,
-                    rift_on: self.active_tab().rift_on,
+                    rift_on: self.active_tab().rift_state.is_on(),
                 },
                 cx,
                 Self::handle_titlebar_action,
@@ -4689,7 +4691,7 @@ impl Render for RiftAgentApp {
                         rift_custom_source: &self.rift.custom_source,
                         rift_source_input: &self.rift_source_input,
                         rift_active_model: self.active_tab().model_label.as_str(),
-                        rift_session_on: self.active_tab().rift_on,
+                        rift_session_on: self.active_tab().rift_state.is_on(),
                         workspace_label: &workspace_label,
                         mcp_servers: &mcp_items,
                         mcp_selected: mcp_selected_ref,

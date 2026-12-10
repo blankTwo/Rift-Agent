@@ -33,6 +33,48 @@ pub const RIFT_VERSION: &str = "0.7.0";
 /// Command registered by the bundled extension: `/rift` (破甲).
 pub const RIFT_COMMAND: &str = "rift";
 
+/// What a live session last reported it is doing to its system prompt.
+///
+/// One source of truth for "is this tab rewriting anything": the titlebar dot,
+/// the drawer header and the sync logic all read this instead of a bool that
+/// had to guess which of `bare`/`persona` meant "on".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RiftState {
+    /// `/rift off`: pi's prompt is handed back untouched.
+    #[default]
+    Off,
+    /// `/rift bare`: the identity slot is empty, the rest of pi's prompt stays.
+    Bare,
+    /// `/rift on`: a persona owns the identity slot.
+    Persona,
+}
+
+impl RiftState {
+    /// Parse the extension's `state=` value. Anything we cannot name counts as
+    /// off: a state we cannot describe is one we must not claim is active.
+    pub fn from_state(value: &str) -> Self {
+        match value.trim() {
+            "persona" => Self::Persona,
+            "bare" => Self::Bare,
+            _ => Self::Off,
+        }
+    }
+
+    /// Not `off`: this session is rewriting something.
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Short label for the per-tab dot's tooltip / accessibility text.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "原样",
+            Self::Bare => "无身份",
+            Self::Persona => "套人设",
+        }
+    }
+}
+
 /// The name `pi` actually gave our command, from the `get_commands` reply.
 ///
 /// Normally this is plain `rift`. It differs as soon as *anything* else
