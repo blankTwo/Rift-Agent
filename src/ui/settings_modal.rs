@@ -1659,8 +1659,10 @@ fn render_plugins_tab<V: 'static>(
         if scope == McpScope::Bundled && scoped.is_empty() {
             continue;
         }
-        let on_count = scoped.iter().filter(|item| item.enabled).count();
         let toggleable: Vec<&PluginItem> = scoped.iter().copied().filter(|i| i.can_toggle).collect();
+        // Count only what has a switch: a permanently loaded built-in would
+        // otherwise read as "1/2" and look like something is off.
+        let on_count = toggleable.iter().filter(|item| item.enabled).count();
         let all_on = !toggleable.is_empty() && toggleable.iter().all(|item| item.enabled);
 
         rows.push(
@@ -1687,7 +1689,14 @@ fn render_plugins_tab<V: 'static>(
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child(format!("{on_count}/{}", scoped.len())),
+                                    .child(format!(
+                                        "{on_count}/{}",
+                                        if toggleable.is_empty() {
+                                            scoped.len()
+                                        } else {
+                                            toggleable.len()
+                                        }
+                                    )),
                             )
                             // 本地扩展/Agent 没有开关概念，只有 npm 包可以
                             .when(!toggleable.is_empty(), |cell| {
@@ -1915,10 +1924,10 @@ fn render_plugins_tab<V: 'static>(
                         )
                     })
                     .when(item.scope == McpScope::Bundled, |line| {
-                        let hint = if item.id == "bundled:re-handbook" {
+                        let hint = if item.can_toggle {
                             "随客户端内置；开关就是上面那个，新会话生效"
                         } else {
-                            "随客户端加载，开关在「设置 → 人设」；不能移除也不该移除"
+                            "随客户端常驻，没有单独开关：改不改提示词由「设置 → 人设」的总开关决定"
                         };
                         line.child(
                             div()

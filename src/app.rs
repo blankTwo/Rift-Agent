@@ -3781,6 +3781,30 @@ impl PiDesktopApp {
                 }
             }
             SettingsModalAction::SetPluginScopeEnabled { scope, enabled } => {
+                // 内置行没有 npm spec：整组开关按 id 分派到各自的真实开关。
+                if scope == McpScope::Bundled {
+                    let ids: Vec<String> = self
+                        .plugin_entries
+                        .iter()
+                        .filter(|item| {
+                            item.scope == McpScope::Bundled
+                                && item.can_toggle
+                                && item.enabled != enabled
+                        })
+                        .map(|item| item.id.clone())
+                        .collect();
+                    for id in &ids {
+                        match id.as_str() {
+                            "bundled:re-handbook" => self.set_re_handbook_enabled(enabled, cx),
+                            _ => self.set_desktop_purge_enabled(enabled, cx),
+                        }
+                    }
+                    if ids.is_empty() {
+                        self.show_toast("没有需要改动的内置项", false, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let targets: Vec<String> = self
                     .plugin_entries
                     .iter()
@@ -4866,10 +4890,14 @@ fn build_plugin_items(
         name: "desktop-purge".to_string(),
         scope: McpScope::Bundled,
         enabled: purge.enabled,
-        can_toggle: true,
+        // Deliberately no switch here. Loading the extension and letting it
+        // rewrite the prompt are two different decisions, and two switches that
+        // can disagree read as a bug: 插件关 + 人设开 is a state nobody wants.
+        // It always loads; 「设置 → 人设」 owns whether it does anything.
+        can_toggle: false,
         kind_label: "扩展",
         description: format!(
-            "随客户端内置的人设切换（按模型选人设）。{}。会话里用 /desktop-purge 开关，规则在「设置 → 人设」。",
+            "随客户端常驻的人设切换（按模型选人设）。{}。它只负责改写系统提示词，改不改由「设置 → 人设」的总开关决定；会话里也能临时用 /desktop-purge bare|off。",
             scope_hint
         ),
         version: Some(crate::bundled_ext::DESKTOP_PURGE_VERSION.to_string()),
