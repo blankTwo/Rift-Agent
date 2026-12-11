@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::Theme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -29,8 +30,8 @@ use crate::rpc::{
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
 use crate::ui::chat_view::{
-    next_chat_follow, render_chat_view, ChatAction, ChatItem, ChatViewProps, ThinkingBlock,
-    ToolCallItem, ToolStatus,
+    list_sync, render_chat_view, ChatAction, ChatItem, ChatViewProps, ListSync, ThinkingBlock,
+    ToolCallItem, ToolStatus, Transcript,
 };
 use crate::ui::close_dialog::{render_close_dialog, CloseDialogAction};
 use crate::ui::composer::{
@@ -81,7 +82,7 @@ struct TabSession {
     /// which case the picker shows every level pi knows about.
     available_thinking_levels: Vec<ThinkingLevel>,
     context_usage_label: String,
-    messages: Vec<ChatItem>,
+    messages: Transcript,
     slash_commands: Vec<RpcSlashCommand>,
     git_changes: GitChanges,
     workspace_files: Vec<String>,
@@ -184,7 +185,7 @@ impl TabSession {
             thinking_level: default_thinking,
             available_thinking_levels: Vec::new(),
             context_usage_label: "0% ctx".to_string(),
-            messages: Vec::new(),
+            messages: Transcript::default(),
             slash_commands: Vec::new(),
             git_changes: GitChanges::default(),
             workspace_files: Vec::new(),
@@ -415,15 +416,14 @@ pub struct RiftAgentApp {
     default_thinking: ThinkingLevel,
     status_toast: Option<(String, bool)>,
     prism_phase: f32,
-    chat_scroll_handle: ScrollHandle,
-    /// Tab whose offset currently lives in `chat_scroll_handle`.
+    /// The transcript list for the active tab. One list serves every tab; a
+    /// switch rewinds it and restores that tab's reading position.
+    chat_scroller: Entity<MessageScrollerState>,
+    /// Tab whose reading position currently lives in `chat_scroller`.
     chat_scroll_tab: Option<String>,
-    /// Per-tab offset and follow flag, so a switch does not reuse another tab's pin.
-    chat_scroll_memory: HashMap<String, (f32, bool)>,
-    chat_follow_bottom: bool,
-    /// A send or jump-to-bottom asked to pin; keep following until that lands.
-    chat_pin_follow: bool,
-    chat_scroll_last_offset: f32,
+    /// Per-tab reading position, so switching back does not lose it. `None`
+    /// means the tab was following the live edge.
+    chat_scroll_memory: HashMap<String, Option<ListOffset>>,
     /// Fork candidates for the command palette, refreshed from `get_fork_messages`.
     fork_points: Vec<CommandPaletteForkPoint>,
     /// Last user interaction; keeps the prism animation ticking for a moment.
@@ -630,6 +630,8 @@ impl RiftAgentApp {
             })
         };
 
+        let chat_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+
         let mut app = Self {
             tokio_rt,
             _subscriptions: subscriptions,
@@ -653,12 +655,9 @@ impl RiftAgentApp {
             files_search_input,
             composer_input,
             composer_suggestion_index: 0,
-            chat_scroll_handle: ScrollHandle::new(),
+            chat_scroller,
             chat_scroll_tab: None,
             chat_scroll_memory: HashMap::new(),
-            chat_follow_bottom: false,
-            chat_pin_follow: false,
-            chat_scroll_last_offset: 0.0,
             extension_input,
             extension_editor_input,
             command_palette_open: false,
@@ -1328,7 +1327,7 @@ impl RiftAgentApp {
                 // `connect_tab_rpc` replays the authoritative transcript; the
                 // local preview only fills the gap before that lands.
                 if tab.messages.is_empty() {
-                    tab.messages = preview;
+                    tab.messages.replace(preview);
                 }
                 cx.notify();
             });
@@ -1478,7 +1477,7 @@ impl RiftAgentApp {
                 }
                 let _ = this.update(cx, |app, cx| {
                     if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                        tab.messages = items;
+                        tab.messages.replace(items);
                         cx.notify();
                     }
                 });
@@ -1914,7 +1913,8 @@ impl RiftAgentApp {
                             // Reconnect / cold start: replace any jsonl preview with
                             // the authoritative transcript from the live session.
                             if !messages.is_empty() {
-                                tab.messages = chat_items_from_rpc_messages(&messages);
+                                tab.messages
+                                    .replace(chat_items_from_rpc_messages(&messages));
                             }
                         }
                         // Unconditional: when `get_state` fails, the label the tab
@@ -2151,12 +2151,16 @@ impl RiftAgentApp {
 
                     ensure_streaming_assistant(tab);
                     let live_id = tab.streaming_msg_id.clone();
+                    // The guard borrows this handle, not the tab: the handler
+                    // below keeps writing to other tab fields.
+                    let transcript = tab.messages.clone();
+                    let mut rows = transcript.borrow_mut();
                     let Some(ChatItem::Assistant {
                         thinking,
                         tool_calls,
                         text,
                         ..
-                    }) = live_assistant_in(&mut tab.messages, live_id.as_deref())
+                    }) = live_assistant_in(&mut rows, live_id.as_deref())
                     else {
                         return;
                     };
@@ -2341,7 +2345,11 @@ impl RiftAgentApp {
                     ..
                 } => {
                     ensure_streaming_assistant(tab);
-                    if let Some(tool_calls) = live_tools_mut(tab) {
+                    let transcript = tab.messages.clone();
+                    let mut rows = transcript.borrow_mut();
+                    if let Some(ChatItem::Assistant { tool_calls, .. }) =
+                        live_assistant_in(&mut rows, tab.streaming_msg_id.as_deref())
+                    {
                         let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
                         let args_summary = summarize_args(&args);
                         if let Some(existing) =
@@ -2382,7 +2390,9 @@ impl RiftAgentApp {
                     partial_result,
                     ..
                 } => {
-                    if let Some(tc) = tool_call_mut(tab, &tool_call_id) {
+                    let transcript = tab.messages.clone();
+                    let mut rows = transcript.borrow_mut();
+                    if let Some(tc) = tool_call_in(&mut rows, &tool_call_id) {
                         tc.output = format_tool_result(&partial_result);
                     }
                 }
@@ -2393,7 +2403,9 @@ impl RiftAgentApp {
                     duration_ms,
                     ..
                 } => {
-                    if let Some(tc) = tool_call_mut(tab, &tool_call_id) {
+                    let transcript = tab.messages.clone();
+                    let mut rows = transcript.borrow_mut();
+                    if let Some(tc) = tool_call_in(&mut rows, &tool_call_id) {
                         tc.status = if is_error {
                             ToolStatus::Error
                         } else {
@@ -2630,7 +2642,7 @@ impl RiftAgentApp {
         }
     }
 
-    fn handle_chat_action(
+    pub(crate) fn handle_chat_action(
         &mut self,
         action: ChatAction,
         _window: &mut Window,
@@ -2643,8 +2655,9 @@ impl RiftAgentApp {
                     thinking: Some(tb), ..
                 }) = tab
                     .messages
+                    .borrow_mut()
                     .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == msg_id.as_str()))
                 {
                     tb.expanded = !tb.expanded;
                 }
@@ -2656,8 +2669,9 @@ impl RiftAgentApp {
                 let tab = self.active_tab_mut();
                 if let Some(ChatItem::Assistant { tool_calls, .. }) = tab
                     .messages
+                    .borrow_mut()
                     .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &message_id))
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
                 {
                     if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_id) {
                         tc.expanded = !tc.expanded;
@@ -2684,8 +2698,9 @@ impl RiftAgentApp {
                 let tab = self.active_tab_mut();
                 if let Some(ChatItem::Assistant { tool_calls, .. }) = tab
                     .messages
+                    .borrow_mut()
                     .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id == &msg_id))
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == msg_id.as_str()))
                 {
                     // One predicate for both directions: everything open means
                     // collapse, anything closed means open.
@@ -2699,11 +2714,6 @@ impl RiftAgentApp {
             ChatAction::QuickPrompt(prompt) => {
                 self.submit_prompt(prompt, PromptDispatch::Prompt, cx);
                 return;
-            }
-            ChatAction::ScrollToBottom => {
-                self.chat_follow_bottom = true;
-                self.chat_pin_follow = true;
-                self.chat_scroll_handle.scroll_to_bottom();
             }
         }
         cx.notify();
@@ -3081,9 +3091,10 @@ impl RiftAgentApp {
                 is_error: true,
             });
         }
-        self.chat_follow_bottom = true;
-        self.chat_pin_follow = true;
-        self.chat_scroll_handle.scroll_to_bottom();
+        // A send is a request to read the reply as it arrives, so re-engage
+        // tail following for this turn; scrolling away by hand disengages it.
+        self.chat_scroller
+            .update(cx, |state, cx| state.scroll_to_end(cx));
         cx.notify();
     }
 
@@ -3814,14 +3825,20 @@ impl RiftAgentApp {
         }
 
         // Offline fallback: use whatever is already in the transcript.
-        let text = self.active_tab().messages.iter().rev().find_map(|m| {
-            if let ChatItem::Assistant { text, .. } = m {
-                if !text.trim().is_empty() {
-                    return Some(text.clone());
+        let text = self
+            .active_tab()
+            .messages
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|m| {
+                if let ChatItem::Assistant { text, .. } = m {
+                    if !text.trim().is_empty() {
+                        return Some(text.clone());
+                    }
                 }
-            }
-            None
-        });
+                None
+            });
         match text {
             Some(t) => copy_msg(self, cx, t),
             None => self.show_toast("暂无可复制的回复", true, cx),
@@ -5396,59 +5413,59 @@ impl RiftAgentApp {
 }
 
 impl RiftAgentApp {
-    fn sync_chat_scroll(&mut self) {
+    /// Keep the transcript list's row count and the active tab in step.
+    ///
+    /// Runs before the list is rendered: a row the list believes in but the app
+    /// no longer has would render as an empty gap, and a row the app has but
+    /// the list does not would be invisible until something else changed.
+    fn sync_chat_scroller(&mut self, cx: &mut Context<Self>) {
         let active = self.active_tab_id.clone();
-        if self.chat_scroll_tab.as_deref() != Some(active.as_str()) {
-            if let Some(prev) = self.chat_scroll_tab.clone() {
-                self.chat_scroll_memory.insert(
-                    prev,
-                    (
-                        f32::from(self.chat_scroll_handle.offset().y),
-                        self.chat_follow_bottom,
-                    ),
-                );
+        let wanted = self.active_tab().messages.len();
+        let switched = self.chat_scroll_tab.as_deref() != Some(active.as_str());
+
+        // Bank where the reader was before the list is rewound for someone
+        // else; a tab that was following the live edge stays `None`.
+        if switched {
+            if let Some(prev) = self.chat_scroll_tab.replace(active.clone()) {
+                let state = self.chat_scroller.read(cx);
+                let following = state.is_following_tail();
+                let offset = state.logical_scroll_top();
+                self.chat_scroll_memory
+                    .insert(prev, (!following).then_some(offset));
             }
-            if let Some(&(offset_y, follow)) = self.chat_scroll_memory.get(&active) {
-                let mut offset = self.chat_scroll_handle.offset();
-                offset.y = px(offset_y);
-                self.chat_scroll_handle.set_offset(offset);
-                self.chat_follow_bottom = follow;
-                self.chat_pin_follow = follow;
-            } else {
-                self.chat_scroll_handle.set_offset(point(px(0.), px(0.)));
-                self.chat_follow_bottom = false;
-                self.chat_pin_follow = false;
-            }
-            self.chat_scroll_tab = Some(active);
-            self.chat_scroll_last_offset = f32::from(self.chat_scroll_handle.offset().y);
-            if self.chat_follow_bottom {
-                self.chat_scroll_handle.scroll_to_bottom();
-            }
+        }
+        let restore = if switched {
+            self.chat_scroll_memory.get(&active).copied().flatten()
+        } else {
+            None
+        };
+
+        let decision = list_sync(self.chat_scroller.read(cx).item_count(), wanted, switched);
+        if decision == ListSync::Keep {
             return;
         }
-
-        let offset_y = f32::from(self.chat_scroll_handle.offset().y);
-        let max_y = f32::from(self.chat_scroll_handle.max_offset().y);
-        let (follow, pin_pending) = next_chat_follow(
-            self.chat_follow_bottom,
-            self.chat_pin_follow,
-            self.chat_scroll_last_offset,
-            offset_y,
-            max_y,
-        );
-        self.chat_follow_bottom = follow;
-        self.chat_pin_follow = pin_pending;
-        self.chat_scroll_last_offset = offset_y;
-        if self.chat_follow_bottom {
-            self.chat_scroll_handle.scroll_to_bottom();
-        }
+        self.chat_scroller.update(cx, |state, cx| match decision {
+            ListSync::Reset => {
+                state.reset(wanted, cx);
+                match restore {
+                    Some(offset) => {
+                        state.scroll_to_offset(offset, cx);
+                    }
+                    None => state.scroll_to_end(cx),
+                }
+            }
+            ListSync::Append(count) => {
+                state.append(count, cx);
+            }
+            ListSync::Keep => {}
+        });
     }
 }
 
 impl Render for RiftAgentApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_extension_seed(window, cx);
-        self.sync_chat_scroll();
+        self.sync_chat_scroller(cx);
         let palette = PiPalette::from_app(cx);
         let active_tab = self.active_tab();
         let active_session_path = active_tab
@@ -5573,7 +5590,6 @@ impl Render for RiftAgentApp {
         // Borrow the active tab's collections instead of cloning them on every
         // frame; `active_tab` is an immutable borrow that lives until the end of
         // this function and nothing below mutates `self`.
-        let messages = active_tab.messages.as_slice();
         let git_changes = &active_tab.git_changes;
         let selected_diff_file = active_tab.selected_diff_file.as_deref();
         let collapsed_diff_files = &active_tab.collapsed_diff_files;
@@ -5865,13 +5881,14 @@ impl Render for RiftAgentApp {
                             .flex_col()
                             .child(render_chat_view(
                                 ChatViewProps {
-                                    items: messages,
+                                    messages: self.active_tab().messages.clone(),
+                                    app: cx.entity(),
+                                    scroller: self.chat_scroller.clone(),
                                     workspace_name: &workspace_name,
                                     model_label: &model_label,
-                                    scroll_handle: &self.chat_scroll_handle,
                                 },
+                                window,
                                 cx,
-                                Self::handle_chat_action,
                             ))
                             .child(render_composer(
                                 ComposerViewProps {
@@ -6633,11 +6650,6 @@ fn next_thinking_level(level: ThinkingLevel) -> ThinkingLevel {
 /// mid-turn and a model error appends a notice, so "the last item" stops being
 /// the streaming bubble while the turn is still running. Every `last_mut()`
 /// that assumed otherwise silently dropped its event.
-fn live_assistant_mut(tab: &mut TabSession) -> Option<&mut ChatItem> {
-    let live = tab.streaming_msg_id.clone();
-    live_assistant_in(&mut tab.messages, live.as_deref())
-}
-
 /// Same lookup, but borrowing only the transcript.
 ///
 /// Streaming handlers touch other fields of the tab (`thinking_started_at`,
@@ -6662,19 +6674,15 @@ fn live_assistant_in<'a>(
     messages.get_mut(index?)
 }
 
-fn live_tools_mut(tab: &mut TabSession) -> Option<&mut Vec<ToolCallItem>> {
-    match live_assistant_mut(tab)? {
-        ChatItem::Assistant { tool_calls, .. } => Some(tool_calls),
-        _ => None,
-    }
-}
-
 /// A tool card, wherever it is.
 ///
 /// A steered turn spans two assistant bubbles: tools started before the steer
 /// live in the earlier one, so a card must be looked up by id, not by position.
-fn tool_call_mut<'a>(tab: &'a mut TabSession, tool_call_id: &str) -> Option<&'a mut ToolCallItem> {
-    tab.messages.iter_mut().rev().find_map(|item| match item {
+fn tool_call_in<'a>(
+    messages: &'a mut [ChatItem],
+    tool_call_id: &str,
+) -> Option<&'a mut ToolCallItem> {
+    messages.iter_mut().rev().find_map(|item| match item {
         ChatItem::Assistant { tool_calls, .. } => {
             tool_calls.iter_mut().find(|tc| tc.id == tool_call_id)
         }
@@ -6699,7 +6707,11 @@ fn mark_running_tools_interrupted(messages: &mut [ChatItem]) {
 
 /// Stop the live bubble claiming to stream, and release the id.
 fn close_live_assistant(tab: &mut TabSession) {
-    if let Some(ChatItem::Assistant { is_streaming, .. }) = live_assistant_mut(tab) {
+    let transcript = tab.messages.clone();
+    let mut rows = transcript.borrow_mut();
+    if let Some(ChatItem::Assistant { is_streaming, .. }) =
+        live_assistant_in(&mut rows, tab.streaming_msg_id.as_deref())
+    {
         *is_streaming = false;
     }
     tab.streaming_msg_id = None;
@@ -6707,7 +6719,7 @@ fn close_live_assistant(tab: &mut TabSession) {
 
 /// A turn reached a terminal event: spinner off, timers off, nothing dangling.
 fn end_stream(tab: &mut TabSession) {
-    mark_running_tools_interrupted(&mut tab.messages);
+    mark_running_tools_interrupted(&mut tab.messages.borrow_mut());
     close_live_assistant(tab);
     tab.is_streaming = false;
     tab.stream_tool_slots.clear();
@@ -6719,6 +6731,7 @@ fn ensure_streaming_assistant(tab: &mut TabSession) {
     // abandon the first mid-stream, leaving a permanent spinner.
     let has_live = tab.streaming_msg_id.as_deref().is_some_and(|live| {
         tab.messages
+            .borrow()
             .iter()
             .any(|item| matches!(item, ChatItem::Assistant { id, .. } if id == live))
     });
@@ -7511,14 +7524,14 @@ mod tests {
 
     #[test]
     fn a_draft_stops_being_a_draft_once_somebody_talks_in_it() {
-        let mut tab = draft_tab("C:/w");
+        let tab = draft_tab("C:/w");
 
         let raw = serde_json::json!([
             { "role": "user", "content": [{ "type": "text", "text": "hi" }] }
         ]);
         let items = chat_items_from_rpc_messages(raw.as_array().expect("array of messages"));
         assert!(!items.is_empty(), "the transcript really has content");
-        tab.messages.extend(items);
+        tab.messages.replace(items);
         assert_eq!(
             blank_draft_for(std::slice::from_ref(&tab), std::path::Path::new("C:/w")),
             None

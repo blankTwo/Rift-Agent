@@ -1,9 +1,13 @@
+use std::cell::{Ref, RefCell, RefMut};
 use std::ops::Range;
+use std::rc::Rc;
 
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+use crate::app::RiftAgentApp;
 
 use super::theme::{radius_lg, radius_md, radius_pill, radius_sm, PiPalette, CHAT_MAX_WIDTH};
 
@@ -69,14 +73,55 @@ pub enum ChatAction {
     CopyCode(String),
     CopyMessage(String),
     QuickPrompt(String),
-    ScrollToBottom,
+}
+
+/// A tab's transcript rows, in a cell the virtual list can reach.
+///
+/// The list renders a row from a `'static` closure, which means it cannot
+/// borrow the app's transcript, and the app cannot be read while it is being
+/// updated — so the rows live here, behind a handle the list owns. The handle
+/// is shared rather than copied: a long session holds megabytes of tool output,
+/// and a per-frame copy to feed the list would cost more than drawing it.
+#[derive(Clone, Default)]
+pub(crate) struct Transcript(Rc<RefCell<Vec<ChatItem>>>);
+
+impl Transcript {
+    pub fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    pub fn push(&self, item: ChatItem) {
+        self.0.borrow_mut().push(item);
+    }
+
+    /// Swap the whole transcript (a reload hands over the authoritative one).
+    pub fn replace(&self, items: Vec<ChatItem>) {
+        *self.0.borrow_mut() = items;
+    }
+
+    pub fn borrow(&self) -> Ref<'_, Vec<ChatItem>> {
+        self.0.borrow()
+    }
+
+    /// Held across a whole handler when the stream keeps rewriting one bubble;
+    /// callers clone the handle first so the guard borrows nothing from the tab.
+    pub fn borrow_mut(&self) -> RefMut<'_, Vec<ChatItem>> {
+        self.0.borrow_mut()
+    }
 }
 
 pub struct ChatViewProps<'a> {
-    pub items: &'a [ChatItem],
+    /// The rows the list draws, shared with the owning tab.
+    pub messages: Transcript,
+    /// Only for row listeners: the rows themselves come from `messages`.
+    pub app: Entity<RiftAgentApp>,
+    pub scroller: Entity<MessageScrollerState>,
     pub workspace_name: &'a str,
     pub model_label: &'a str,
-    pub scroll_handle: &'a ScrollHandle,
 }
 
 const QUICK_PROMPTS: &[(&str, &str, &str)] = &[
@@ -102,122 +147,120 @@ const QUICK_PROMPTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub fn render_chat_view<V: 'static>(
+/// What the transcript list has to do when a session's length changed.
+///
+/// The list owns its row measurements, so the app can only report what
+/// happened. Kept pure so the rule is testable without a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListSync {
+    /// Same tab, same length: the list already matches the transcript.
+    Keep,
+    /// Rewind and start over. A tab switch moves every row, and a shrink moves
+    /// the rows that survive, so neither leaves a usable offset behind.
+    Reset,
+    /// Append this many rows to the tail.
+    Append(usize),
+}
+
+pub(crate) fn list_sync(current: usize, wanted: usize, switched: bool) -> ListSync {
+    if switched || current > wanted {
+        ListSync::Reset
+    } else if current < wanted {
+        ListSync::Append(wanted - current)
+    } else {
+        ListSync::Keep
+    }
+}
+
+pub fn render_chat_view(
     props: ChatViewProps<'_>,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ChatAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let palette = PiPalette::from_app(cx);
     let mono_font = cx.theme().mono_font_family.clone();
-    let max_y = f32::from(props.scroll_handle.max_offset().y);
-    let current_y = -f32::from(props.scroll_handle.offset().y);
-    let show_scroll_to_bottom =
-        !props.items.is_empty() && max_y > 40.0 && (max_y - current_y) > 48.0;
-    let on_scroll_bottom = on_action.clone();
+    // An empty session has no rows to virtualize, and the welcome cards have to
+    // be centered against the whole viewport rather than inside a row.
+    let is_empty = props.messages.is_empty();
+
+    // The list pads the first and last row itself so its scroll extent covers
+    // its own furniture, which means the room around the transcript travels as
+    // list padding instead of a wrapper's.
+    let mut list_padding = div().px_6().py_7();
+    let list_style = list_padding.style().clone();
+
+    // Every row is a full-width wrapper, so the column's width has to be a row
+    // style; the list would otherwise hand it back to the viewport.
+    let mut row_layout = div().max_w(px(CHAT_MAX_WIDTH)).mx_auto().pb_6();
+    let row_style = row_layout.style().clone();
+
+    let mut jump_button = div()
+        .bg(palette.elevated_bg)
+        .border_color(palette.border_strong)
+        .text_color(palette.text_secondary);
+    let jump_button_style = jump_button.style().clone();
+
+    let app_bg = palette.app_bg;
+    let row_palette = palette;
+    let body: AnyElement = if is_empty {
+        render_empty_state(
+            props.workspace_name,
+            props.model_label,
+            &palette,
+            &props.app,
+            window,
+        )
+        .into_any_element()
+    } else {
+        let entity = props.app.clone();
+        let transcript = props.messages.clone();
+        MessageScroller::new(
+            "chat-transcript",
+            props.scroller.clone(),
+            move |index, window, _cx| {
+                // Borrowed per call, not snapshotted: a streaming row changes
+                // between frames and the list only asks for the rows it is
+                // about to lay out.
+                let rows = transcript.borrow();
+                match rows.get(index) {
+                    Some(item) => {
+                        render_chat_item(index, item, &row_palette, &mono_font, &entity, window)
+                    }
+                    None => div().into_any_element(),
+                }
+            },
+        )
+        .with_jump_button_label("回到底部")
+        .with_bottom_fade(app_bg)
+        .with_jump_button_style(jump_button_style)
+        .with_list_style(list_style)
+        .with_row_style(row_style)
+        .into_any_element()
+    };
 
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .w_full()
-        .bg(palette.app_bg)
-        .child(
-            div()
-                .id("chat-scroll-area")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(props.scroll_handle)
-                .on_scroll(cx.listener(|_, _, _, cx| {
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(CHAT_MAX_WIDTH))
-                        .mx_auto()
-                        .px_6()
-                        .py_7()
-                        .flex()
-                        .flex_col()
-                        .gap(px(24.0))
-                        .when(props.items.is_empty(), |this| {
-                            this.child(render_empty_state(
-                                props.workspace_name,
-                                props.model_label,
-                                &palette,
-                                cx,
-                                on_action.clone(),
-                            ))
-                        })
-                        .children(props.items.iter().enumerate().map(|(m_idx, item)| {
-                            render_chat_item(
-                                m_idx,
-                                item,
-                                &palette,
-                                &mono_font,
-                                cx,
-                                on_action.clone(),
-                            )
-                        })),
-                ),
-        )
-        .vertical_scrollbar(props.scroll_handle)
-        .when(show_scroll_to_bottom, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .bottom_3()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("chat-scroll-to-bottom-btn")
-                            .occlude()
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .rounded_full()
-                            .bg(palette.elevated_bg)
-                            .border_1()
-                            .border_color(palette.border_strong)
-                            .shadow_md()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(palette.text_secondary)
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .hover(|s| {
-                                s.bg(palette.surface_subtle)
-                                    .border_color(palette.border_strong)
-                                    .text_color(palette.text_primary)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_scroll_bottom(this, ChatAction::ScrollToBottom, window, cx);
-                            }))
-                            .child(Icon::new(IconName::ArrowDown).small()),
-                    ),
-            )
-        })
+        .bg(app_bg)
+        .child(body)
 }
 
-fn render_empty_state<V: 'static>(
+fn render_empty_state(
     workspace_name: &str,
     model_label: &str,
     palette: &PiPalette,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ChatAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    entity: &Entity<RiftAgentApp>,
+    window: &mut Window,
 ) -> impl IntoElement {
     let render_chip = |idx: usize,
                        title: &'static str,
                        desc: &'static str,
                        prompt: &'static str,
-                       cx: &mut Context<V>| {
+                       window: &mut Window| {
         let prompt_str = prompt.to_string();
-        let on_pick = on_action.clone();
+        let on_pick = dispatch;
         div()
             .id(("quick-prompt-chip", idx))
             .flex_1()
@@ -240,7 +283,7 @@ fn render_empty_state<V: 'static>(
                 s.bg(palette.surface_subtle)
                     .border_color(palette.border_strong)
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(window.listener_for(entity, move |this, _, window, cx| {
                 on_pick(
                     this,
                     ChatAction::QuickPrompt(prompt_str.clone()),
@@ -267,6 +310,7 @@ fn render_empty_state<V: 'static>(
 
     div()
         .w_full()
+        .h_full()
         .flex()
         .flex_col()
         .items_center()
@@ -352,14 +396,14 @@ fn render_empty_state<V: 'static>(
                                     QUICK_PROMPTS[0].0,
                                     QUICK_PROMPTS[0].1,
                                     QUICK_PROMPTS[0].2,
-                                    cx,
+                                    window,
                                 ))
                                 .child(render_chip(
                                     1,
                                     QUICK_PROMPTS[1].0,
                                     QUICK_PROMPTS[1].1,
                                     QUICK_PROMPTS[1].2,
-                                    cx,
+                                    window,
                                 )),
                         )
                         .child(
@@ -372,34 +416,48 @@ fn render_empty_state<V: 'static>(
                                     QUICK_PROMPTS[2].0,
                                     QUICK_PROMPTS[2].1,
                                     QUICK_PROMPTS[2].2,
-                                    cx,
+                                    window,
                                 ))
                                 .child(render_chip(
                                     3,
                                     QUICK_PROMPTS[3].0,
                                     QUICK_PROMPTS[3].1,
                                     QUICK_PROMPTS[3].2,
-                                    cx,
+                                    window,
                                 )),
                         ),
                 ),
         )
 }
 
-fn render_chat_item<V: 'static>(
+/// Hand a click from a virtualized row back to the app.
+///
+/// `MessageScroller` builds rows from a `'static` closure, which has no
+/// `Context<RiftAgentApp>` to attach a listener to; `Window::listener_for`
+/// recovers one when the event fires.
+fn dispatch(
+    app: &mut RiftAgentApp,
+    action: ChatAction,
+    window: &mut Window,
+    cx: &mut Context<RiftAgentApp>,
+) {
+    app.handle_chat_action(action, window, cx);
+}
+
+fn render_chat_item(
     m_idx: usize,
     item: &ChatItem,
     palette: &PiPalette,
     mono_font: &SharedString,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ChatAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    entity: &Entity<RiftAgentApp>,
+    window: &mut Window,
 ) -> AnyElement {
     match item {
         ChatItem::User {
             text, timestamp, ..
         } => {
             let text_for_copy = text.clone();
-            let on_copy = on_action.clone();
+            let on_copy = dispatch;
             let group_name: SharedString = format!("user-msg-{}", m_idx).into();
 
             div()
@@ -459,7 +517,8 @@ fn render_chat_item<V: 'static>(
                                                     s.bg(palette.hover_bg)
                                                         .text_color(palette.text_primary)
                                                 })
-                                                .on_click(cx.listener(
+                                                .on_click(window.listener_for(
+                                                    entity,
                                                     move |this, _, window, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -548,9 +607,9 @@ fn render_chat_item<V: 'static>(
             let msg_id_thinking = id.clone();
             let msg_id_all_tools = id.clone();
             let text_for_copy = text.clone();
-            let on_toggle_thinking = on_action.clone();
-            let on_toggle_all_tools = on_action.clone();
-            let on_copy_msg = on_action.clone();
+            let on_toggle_thinking = dispatch;
+            let on_toggle_all_tools = dispatch;
+            let on_copy_msg = dispatch;
             let asst_group: SharedString = format!("asst-msg-{}", m_idx).into();
             // Label and action must come from the same predicate: "any expanded"
             // for the label against "any collapsed" for the click meant two of
@@ -596,14 +655,17 @@ fn render_chat_item<V: 'static>(
                                         cx.stop_propagation();
                                     })
                                     .hover(|s| s.bg(palette.hover_bg))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_toggle_thinking(
-                                            this,
-                                            ChatAction::ToggleThinking(msg_id_thinking.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |this, _, window, cx| {
+                                            on_toggle_thinking(
+                                                this,
+                                                ChatAction::ToggleThinking(msg_id_thinking.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -698,7 +760,8 @@ fn render_chat_item<V: 'static>(
                                                     s.bg(palette.hover_bg)
                                                         .text_color(palette.text_primary)
                                                 })
-                                                .on_click(cx.listener(
+                                                .on_click(window.listener_for(
+                                                    entity,
                                                     move |this, _, window, cx| {
                                                         on_toggle_all_tools(
                                                             this,
@@ -720,14 +783,7 @@ fn render_chat_item<V: 'static>(
                             })
                             .children(tool_calls.iter().enumerate().map(|(t_idx, tc)| {
                                 render_tool_call_card(
-                                    m_idx,
-                                    t_idx,
-                                    id,
-                                    tc,
-                                    palette,
-                                    mono_font,
-                                    cx,
-                                    on_action.clone(),
+                                    m_idx, t_idx, id, tc, palette, mono_font, entity, window,
                                 )
                             })),
                     )
@@ -740,8 +796,8 @@ fn render_chat_item<V: 'static>(
                         *is_streaming,
                         palette,
                         mono_font,
-                        cx,
-                        on_action.clone(),
+                        entity,
+                        window,
                     ))
                 })
                 // Hover-revealed message actions (ghost buttons)
@@ -768,17 +824,20 @@ fn render_chat_item<V: 'static>(
                                     .hover(|s| {
                                         s.bg(palette.hover_bg).text_color(palette.text_primary)
                                     })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            text_for_copy.clone(),
-                                        ));
-                                        on_copy_msg(
-                                            this,
-                                            ChatAction::CopyMessage(text_for_copy.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |this, _, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                text_for_copy.clone(),
+                                            ));
+                                            on_copy_msg(
+                                                this,
+                                                ChatAction::CopyMessage(text_for_copy.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -829,15 +888,15 @@ fn render_streaming_indicator(palette: &PiPalette) -> impl IntoElement {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_tool_call_card<V: 'static>(
+fn render_tool_call_card(
     m_idx: usize,
     t_idx: usize,
     message_id: &str,
     tc: &ToolCallItem,
     palette: &PiPalette,
     mono_font: &SharedString,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ChatAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    entity: &Entity<RiftAgentApp>,
+    window: &mut Window,
 ) -> impl IntoElement {
     let msg_id_tool = message_id.to_string();
     let tool_id = tc.id.clone();
@@ -882,8 +941,8 @@ fn render_tool_call_card<V: 'static>(
                     cx.stop_propagation();
                 })
                 .hover(|s| s.bg(palette.hover_bg))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_action(
+                .on_click(window.listener_for(entity, move |this, _, window, cx| {
+                    dispatch(
                         this,
                         ChatAction::ToggleToolCall {
                             message_id: msg_id_tool.clone(),
@@ -1064,14 +1123,14 @@ enum MarkdownBlock {
     },
 }
 
-fn render_markdown_blocks<V: 'static>(
+fn render_markdown_blocks(
     m_idx: usize,
     input: &str,
     is_streaming: bool,
     palette: &PiPalette,
     mono_font: &SharedString,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ChatAction, &mut Window, &mut Context<V>) + Clone + 'static,
+    entity: &Entity<RiftAgentApp>,
+    window: &mut Window,
 ) -> impl IntoElement {
     let blocks = parse_markdown_blocks(input);
     let block_count = blocks.len();
@@ -1249,7 +1308,7 @@ fn render_markdown_blocks<V: 'static>(
                         lang
                     };
                     let code_for_copy = code.clone();
-                    let on_copy = on_action.clone();
+                    let on_copy = dispatch;
 
                     div()
                         .flex()
@@ -1305,17 +1364,20 @@ fn render_markdown_blocks<V: 'static>(
                                         .hover(|s| {
                                             s.bg(palette.hover_bg).text_color(palette.text_primary)
                                         })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code_for_copy.clone(),
-                                            ));
-                                            on_copy(
-                                                this,
-                                                ChatAction::CopyCode(code_for_copy.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
+                                        .on_click(window.listener_for(
+                                            entity,
+                                            move |this, _, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code_for_copy.clone(),
+                                                ));
+                                                on_copy(
+                                                    this,
+                                                    ChatAction::CopyCode(code_for_copy.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .flex()
@@ -1938,94 +2000,38 @@ fn render_inline_markdown(
     styled
 }
 
-/// Distance from the bottom, in pixels, that still counts as pinned.
-/// GPUI stores the offset as a negative distance from the top, so the gap is
-/// `max_y + offset_y`.
-pub(crate) const CHAT_BOTTOM_SLACK: f32 = 8.0;
-
-pub(crate) fn chat_at_bottom(offset_y: f32, max_y: f32) -> bool {
-    max_y <= 1.0 || (max_y + offset_y) <= CHAT_BOTTOM_SLACK
-}
-
-/// Decide whether the chat should keep following the bottom.
-///
-/// Content growth leaves the offset where it is, so an unchanged offset must
-/// not drop follow. A user scroll, including a scrollbar drag, changes the
-/// offset: leaving the bottom stops following, and landing on the bottom
-/// starts it again. A programmatic pin keeps following until that pin lands.
-pub(crate) fn next_chat_follow(
-    follow: bool,
-    pin_pending: bool,
-    last_offset: f32,
-    offset_y: f32,
-    max_y: f32,
-) -> (bool, bool) {
-    let at_bottom = chat_at_bottom(offset_y, max_y);
-    if pin_pending {
-        return (true, !at_bottom);
-    }
-    let moved = (offset_y - last_offset).abs() > 0.5;
-    let next = if moved {
-        at_bottom
-    } else if !follow && max_y > 1.0 && at_bottom {
-        true
-    } else {
-        follow
-    };
-    (next, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        next_chat_follow, parse_inline_spans, parse_markdown_blocks, InlineKind, MarkdownBlock,
+        list_sync, parse_inline_spans, parse_markdown_blocks, InlineKind, ListSync, MarkdownBlock,
     };
 
     #[test]
-    fn scrolling_up_during_growth_stops_following_and_stays_put() {
-        // The user was following, then the offset moved upward.
-        let (follow, pending) = next_chat_follow(true, false, -900.0, -640.0, 900.0);
-        assert!(!follow);
-        assert!(!pending);
-
-        // Later tokens grow the content. The offset stays where the user left it,
-        // so follow must remain off instead of treating the growth as a return.
-        let (follow, _) = next_chat_follow(follow, false, -640.0, -640.0, 1280.0);
-        assert!(!follow);
+    fn an_unchanged_transcript_leaves_the_list_alone() {
+        assert_eq!(list_sync(7, 7, false), ListSync::Keep);
+        assert_eq!(list_sync(0, 0, false), ListSync::Keep);
     }
 
     #[test]
-    fn growth_while_pinned_keeps_following() {
-        let (follow, _) = next_chat_follow(true, false, -900.0, -900.0, 1180.0);
-        assert!(follow);
+    fn a_grown_transcript_appends_only_what_is_new() {
+        // Streaming must not rewind the list: the rows already measured stay
+        // measured, which is what keeps the tail from flickering.
+        assert_eq!(list_sync(0, 1, false), ListSync::Append(1));
+        assert_eq!(list_sync(7, 9, false), ListSync::Append(2));
     }
 
     #[test]
-    fn returning_to_the_bottom_resumes_following() {
-        let (follow, _) = next_chat_follow(false, false, -640.0, -1272.0, 1280.0);
-        assert!(follow);
+    fn a_shrunk_transcript_starts_over() {
+        // Offsets past the new end have no meaning, so a reload that drops rows
+        // rewinds rather than clamping somewhere arbitrary.
+        assert_eq!(list_sync(9, 7, false), ListSync::Reset);
+        assert_eq!(list_sync(3, 0, false), ListSync::Reset);
     }
 
     #[test]
-    fn a_programmatic_pin_keeps_following_until_it_lands() {
-        let (follow, pending) = next_chat_follow(false, true, -640.0, -640.0, 1280.0);
-        assert!(follow);
-        assert!(pending);
-
-        let (follow, pending) = next_chat_follow(follow, pending, -640.0, -1280.0, 1280.0);
-        assert!(follow);
-        assert!(!pending);
-    }
-
-    #[test]
-    fn sitting_at_the_bottom_starts_following() {
-        let (follow, _) = next_chat_follow(false, false, -500.0, -500.0, 500.0);
-        assert!(follow);
-
-        // An unmeasured view reports a zero max. That must not start following,
-        // or a session that later lays out at the top would jump to the bottom.
-        let (follow, _) = next_chat_follow(false, false, 0.0, 0.0, 0.0);
-        assert!(!follow);
+    fn a_tab_switch_rewinds_even_when_the_length_matches() {
+        // Both tabs can hold nine rows and share none of them.
+        assert_eq!(list_sync(9, 9, true), ListSync::Reset);
     }
 
     #[test]
