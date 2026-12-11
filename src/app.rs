@@ -109,6 +109,12 @@ struct TabSession {
     /// Persona spec already sent to `/rift on <spec>` for this session,
     /// so switching models only re-sends when the file actually changes.
     rift_persona: Option<String>,
+    /// A spec we asked for and the child has not confirmed yet. Kept apart from
+    /// `rift_persona` because a switch can be refused (`/rift on b` with a
+    /// missing file): the child rolls back to the source it already held and
+    /// keeps rewriting prompts with it, so the requested persona must not
+    /// overwrite the applied one before the child says it took.
+    rift_pending_spec: Option<String>,
     /// Last `/rift on|off` sent for this session, so a repeat is not fired
     /// while the extension has not reported back yet.
     rift_requested: Option<bool>,
@@ -129,6 +135,21 @@ struct TabSession {
 }
 
 impl TabSession {
+    /// Fold a confirmed state report into the two fields that describe what the
+    /// child is actually running. Only a report may promote a requested spec to
+    /// an applied one.
+    fn apply_rift_state(&mut self, state: RiftState) {
+        self.rift_state = state;
+        if state.is_on() {
+            if let Some(spec) = self.rift_pending_spec.take() {
+                self.rift_persona = Some(spec);
+            }
+        } else {
+            self.rift_pending_spec = None;
+            self.rift_persona = None;
+        }
+    }
+
     fn new(
         cwd: PathBuf,
         title: impl Into<String>,
@@ -169,6 +190,7 @@ impl TabSession {
             connecting: false,
             rift_state: RiftState::Off,
             rift_persona: None,
+            rift_pending_spec: None,
             rift_requested: None,
             rift_status_text: None,
             rift_status_busy: false,
@@ -1483,6 +1505,7 @@ impl RiftAgentApp {
                             // extension to its boot state (env, or off).
                             tab.rift_state = RiftState::Off;
                             tab.rift_persona = None;
+                            tab.rift_pending_spec = None;
                             tab.rift_requested = None;
                             tab.rift_status_text = None;
                             tab.rift_status_busy = false;
@@ -1655,7 +1678,7 @@ impl RiftAgentApp {
                     let is_err = matches!(notify_type, Some(crate::rpc::NotifyType::Error));
                     let status = parse_rift_status(&message);
                     if let Some(status) = &status {
-                        tab.rift_state = RiftState::from_state(&status.state);
+                        tab.apply_rift_state(RiftState::from_state(&status.state));
                         tab.rift_requested = None;
                         tab.rift_status_text = Some(status.human.clone());
                         tab.rift_status_busy = false;
@@ -1671,9 +1694,13 @@ impl RiftAgentApp {
                     // next sync retries it only if the wanted spec changed, and
                     // never mistake "on" for "that persona is now applied".
                     if is_err && status.is_none() && tab.rift_requested.is_some() {
-                        tab.rift_failed_spec = tab.rift_persona.clone();
+                        // Refused: the child keeps the source it already had and
+                        // goes on rewriting prompts with it, so neither the state
+                        // nor the applied persona changes here. Only the refused
+                        // spec is remembered, so it is retried when the wanted
+                        // persona actually changes.
+                        tab.rift_failed_spec = tab.rift_pending_spec.take();
                         tab.rift_requested = None;
-                        tab.rift_state = RiftState::Off;
                         tab.rift_status_busy = false;
                         tab.rift_status_pending = false;
                     }
@@ -1694,7 +1721,7 @@ impl RiftAgentApp {
                         // or `off`; that is the whole wire protocol, no text
                         // parsing. `bare` is active, just without a persona.
                         let state = status_text.as_deref().unwrap_or("off");
-                        tab.rift_state = RiftState::from_state(state);
+                        tab.apply_rift_state(RiftState::from_state(state));
                         tab.rift_requested = None;
                     } else if let Some(txt) = status_text {
                         self.status_toast = Some((format!("{}: {}", status_key, txt), false));
@@ -2970,7 +2997,7 @@ impl RiftAgentApp {
             .clone();
         let spec = self.rift.persona_for(&agent_dir, &model_label)?;
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
-            tab.rift_persona = Some(spec.clone());
+            tab.rift_pending_spec = Some(spec.clone());
             tab.rift_failed_spec = None;
         }
         if spec == crate::bundled_ext::BARE_SPEC {
@@ -3018,7 +3045,7 @@ impl RiftAgentApp {
                     format!("/{invocation} on {spec}")
                 };
                 if let Some(tab) = self.tab_by_id_mut(tab_id) {
-                    tab.rift_persona = Some(spec);
+                    tab.rift_pending_spec = Some(spec);
                     tab.rift_failed_spec = None;
                 }
                 self.send_rift_command(tab_id, command, Some(true), true, cx);
@@ -3028,7 +3055,7 @@ impl RiftAgentApp {
                 // exactly as it is. The extension is still loaded, it just
                 // never touches the prompt.
                 if let Some(tab) = self.tab_by_id_mut(tab_id) {
-                    tab.rift_persona = None;
+                    tab.rift_pending_spec = None;
                 }
                 if !switched_on {
                     return;
@@ -3425,6 +3452,7 @@ impl RiftAgentApp {
                         if let Some(tab) = app.tab_by_id_mut(&tab_id) {
                             tab.rift_state = RiftState::Off;
                             tab.rift_persona = None;
+                            tab.rift_pending_spec = None;
                             tab.rift_requested = None;
                             tab.rift_status_text = None;
                             tab.rift_status_busy = false;
@@ -6712,9 +6740,42 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         chat_items_from_rpc_messages, flatten_session_tree, mark_running_tools_interrupted,
-        parse_rift_status,
+        parse_rift_status, RiftState, TabSession,
     };
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
+
+    #[test]
+    fn a_requested_persona_is_not_the_applied_one_until_the_child_confirms() {
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        tab.rift_state = RiftState::Persona;
+        tab.rift_persona = Some("embedded".into());
+
+        // Asked for `n1`, nothing confirmed yet: the child still runs `embedded`.
+        tab.rift_pending_spec = Some("builtin:n1".into());
+        assert_eq!(tab.rift_persona.as_deref(), Some("embedded"));
+
+        // A refusal drops the request and leaves the applied state alone — the
+        // child rolled back and keeps rewriting prompts with `embedded`.
+        tab.rift_pending_spec = None;
+        assert_eq!(tab.rift_persona.as_deref(), Some("embedded"));
+        assert_eq!(tab.rift_state, RiftState::Persona);
+
+        // A report is what promotes it.
+        tab.rift_pending_spec = Some("builtin:n1".into());
+        tab.apply_rift_state(RiftState::Persona);
+        assert_eq!(tab.rift_persona.as_deref(), Some("builtin:n1"));
+
+        // Off clears both, so the next sync does not think a persona is loaded.
+        tab.apply_rift_state(RiftState::Off);
+        assert_eq!(tab.rift_persona, None);
+        assert!(tab.rift_pending_spec.is_none());
+    }
 
     #[test]
     fn a_tree_longer_than_the_cap_says_how_much_is_missing() {
