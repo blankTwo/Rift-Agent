@@ -3048,10 +3048,14 @@ impl RiftAgentApp {
         let text = msg.into();
         self.status_toast = Some((text.clone(), is_error));
         cx.notify();
+        // A fixed 2.4s is enough for "已复制" and not for the messages that
+        // actually need reading — install commands, RPC failures, the reason a
+        // save was refused. Those were unreadable before they disappeared.
+        let chars = text.chars().count() as u64;
+        let hold_ms = 2400 + chars.saturating_sub(16) * 60;
+        let hold = std::time::Duration::from_millis(hold_ms.min(9000));
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(2400))
-                .await;
+            cx.background_executor().timer(hold).await;
             let _ = this.update(cx, |app, cx| {
                 if app
                     .status_toast
