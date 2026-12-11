@@ -7038,6 +7038,10 @@ fn clamp_inspector_width(width: f32) -> f32 {
 /// into the card of the call they answered.
 fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem> {
     let mut results: HashMap<String, (String, bool)> = HashMap::new();
+    // How long each tool took, recorded on the result itself. A resumed session
+    // would otherwise show every step with no time on it, because the live
+    // event carried a duration and the stored message was read as if it hadn't.
+    let mut durations: HashMap<String, u64> = HashMap::new();
     for msg in messages {
         if msg.get("role").and_then(|v| v.as_str()) != Some("toolResult") {
             continue;
@@ -7045,6 +7049,9 @@ fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem>
         let Some(tool_call_id) = msg.get("toolCallId").and_then(|v| v.as_str()) else {
             continue;
         };
+        if let Some(ms) = msg.get("durationMs").and_then(|v| v.as_u64()) {
+            durations.insert(tool_call_id.to_string(), ms);
+        }
         let content = msg
             .get("content")
             .cloned()
@@ -7126,7 +7133,7 @@ fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem>
                         let args = part.get("arguments").cloned().unwrap_or_default();
                         let result = results.get(&tool_id);
                         ToolCallItem {
-                            id: tool_id,
+                            id: tool_id.clone(),
                             name: part
                                 .get("name")
                                 .and_then(|v| v.as_str())
@@ -7135,7 +7142,7 @@ fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem>
                             args_summary: summarize_args(&args),
                             args_pretty: serde_json::to_string_pretty(&args).unwrap_or_default(),
                             output: result.map(|(out, _)| out.clone()).unwrap_or_default(),
-                            duration_ms: None,
+                            duration_ms: durations.get(&tool_id).copied(),
                             // No recorded result: the call happened, nothing came
                             // back to show. `Running` would be a lie forever.
                             status: match result.map(|(_, is_error)| *is_error) {
@@ -7405,6 +7412,38 @@ mod tests {
         assert_eq!(tool_calls[0].status, ToolStatus::Done);
         assert_eq!(tool_calls[0].args_summary, "make");
         assert!(tool_calls[0].output.is_empty());
+    }
+
+    #[test]
+    fn a_reloaded_tool_call_keeps_the_time_its_result_recorded() {
+        // The live event carries `duration_ms`; the stored result carries the
+        // same number under `durationMs`. Reading only the first is why every
+        // step of a resumed session showed no time at all.
+        let raw = serde_json::json!([
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "toolCall", "id": "call-1", "name": "bash", "arguments": { "command": "make" } },
+                    { "type": "toolCall", "id": "call-2", "name": "bash", "arguments": { "command": "make test" } }
+                ]
+            },
+            {
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "toolName": "bash",
+                "content": [{ "type": "text", "text": "ok" }],
+                "isError": false,
+                "timestamp": 1796939282972u64,
+                "durationMs": 143u64
+            }
+        ]);
+        let items = chat_items_from_rpc_messages(raw.as_array().unwrap());
+        let ChatItem::Assistant { tool_calls, .. } = &items[0] else {
+            panic!("tool-only assistant turns must survive the projection");
+        };
+        assert_eq!(tool_calls[0].duration_ms, Some(143));
+        // No result, no recorded time: unknown, not zero.
+        assert_eq!(tool_calls[1].duration_ms, None);
     }
 
     #[test]
