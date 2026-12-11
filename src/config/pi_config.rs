@@ -12,6 +12,8 @@ const DEFAULT_CONFIG_DIR: &str = ".pi";
 const DEFAULT_AGENT_SUBDIR: &str = "agent";
 
 const SETTINGS_FILE: &str = "settings.json";
+/// pi 把项目授权结论存在这里（`{<绝对路径>: true|false}`）。
+const TRUST_FILE: &str = "trust.json";
 const AUTH_FILE: &str = "auth.json";
 const MODELS_FILE: &str = "models.json";
 const MCP_FILE: &str = "mcp.json";
@@ -2145,6 +2147,101 @@ fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
     out
 }
 
+/// `<cwd>/.pi` 里哪些东西要「项目受信任」才加载（pi 自己的清单）。
+const TRUST_REQUIRING_PROJECT_ENTRIES: [&str; 7] = [
+    "settings.json",
+    "mcp.json",
+    "extensions",
+    "skills",
+    "prompts",
+    "themes",
+    "SYSTEM.md",
+];
+
+/// 项目路径比较：`trust.json` 里的键是 pi 自己写下的绝对路径，大小写和分隔符
+/// 都可能与调用方手里的那串不同（Windows 上同一目录能存成两种大小写）。
+fn same_project_path(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| {
+        raw.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// `<cwd>/.pi` 里有没有需要授权才生效的东西。
+pub fn project_has_local_resources(cwd: &Path) -> bool {
+    let pi_dir = cwd.join(".pi");
+    TRUST_REQUIRING_PROJECT_ENTRIES
+        .iter()
+        .any(|entry| pi_dir.join(entry).exists())
+}
+
+/// pi 对 `cwd` 的授权结论：`Some(true)`/`Some(false)` 来自已保存的决定，
+/// `None` 表示没存过（pi 在无 UI 的 rpc 模式里把这当成「不信任」）。
+///
+/// 最近的祖先目录生效，`null` 不算决定（pi 的 `trust.json` 用 `null` 表示
+/// 「这一层不表态」）。
+pub fn project_trust_decision(agent_dir: &Path, cwd: &Path) -> Option<bool> {
+    let raw = fs::read_to_string(agent_dir.join(TRUST_FILE)).ok()?;
+    let saved: Value = serde_json::from_str(&raw).ok()?;
+    let map = saved.as_object()?;
+    let mut current = Some(cwd.to_path_buf());
+    while let Some(dir) = current {
+        let dir_label = dir.to_string_lossy().to_string();
+        if let Some((_, value)) = map
+            .iter()
+            .find(|(key, _)| same_project_path(key, &dir_label))
+        {
+            if let Some(decided) = value.as_bool() {
+                return Some(decided);
+            }
+        }
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// 写下授权结论，形状与 pi 自己存的一致（`{<绝对路径>: true}`），不认识的键原样留着。
+pub fn set_project_trust(agent_dir: &Path, cwd: &Path, trusted: bool) -> Result<(), String> {
+    let path = agent_dir.join(TRUST_FILE);
+    let mut map: Map<String, Value> = match fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            // 读不懂的文件不就地覆盖（与 desktop-ui.json 同一条规矩）。
+            Ok(_) => return Err(format!("{} 不是 JSON 对象，没有改写", path.display())),
+            Err(err) => return Err(format!("{} 读不懂（{err}），没有改写", path.display())),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(err) => return Err(format!("{} 读不到：{err}", path.display())),
+    };
+    let target = cwd.to_string_lossy().to_string();
+    // 旧键可能是另一种写法（分隔符/大小写），留着会和新的这条打架。
+    let stale: Vec<String> = map
+        .keys()
+        .filter(|key| same_project_path(key, &target))
+        .cloned()
+        .collect();
+    for key in stale {
+        map.remove(&key);
+    }
+    map.insert(target, Value::Bool(trusted));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("建不了 {}：{err}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(&Value::Object(map))
+        .map_err(|err| format!("序列化失败：{err}"))?;
+    fs::write(
+        &path,
+        format!(
+            "{body}
+"
+        ),
+    )
+    .map_err(|err| format!("写不进 {}：{err}", path.display()))
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -2555,6 +2652,89 @@ mod tests {
         // The defaults we fell back to now have a clean path to be written to.
         save_ui_prefs_to(&path, &prefs).unwrap();
         assert_eq!(load_ui_prefs_from(&path), prefs);
+    }
+
+    #[test]
+    fn a_saved_trust_decision_applies_to_the_nearest_parent() {
+        let dir = TempDir::new("trust");
+        let agent = dir.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        let project = dir.path().join("work");
+        let nested = project.join("src").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        // pi writes the key with whatever separators the CLI saw; ours must match.
+        fs::write(
+            agent.join(TRUST_FILE),
+            format!(
+                r#"{{"{}": true}}"#,
+                project.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(project_trust_decision(&agent, &project), Some(true));
+        assert_eq!(project_trust_decision(&agent, &nested), Some(true));
+        // A sibling that never got a decision is not covered by the parent's.
+        let other = dir.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(project_trust_decision(&agent, &other), None);
+    }
+
+    #[test]
+    fn a_null_trust_entry_is_not_a_decision() {
+        let dir = TempDir::new("trust");
+        let agent = dir.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        let project = dir.path().join("work");
+        let nested = project.join("src");
+        fs::create_dir_all(&nested).unwrap();
+        // pi writes `null` when the user trusts the parent folder instead.
+        fs::write(
+            agent.join(TRUST_FILE),
+            format!(
+                r#"{{"{}": null, "{}": false}}"#,
+                nested.to_string_lossy().replace('\\', "/"),
+                project.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(project_trust_decision(&agent, &nested), Some(false));
+    }
+
+    #[test]
+    fn trusting_a_project_replaces_the_other_spelling_of_the_same_path() {
+        let dir = TempDir::new("trust");
+        let agent = dir.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        let project = dir.path().join("work");
+        fs::create_dir_all(&project).unwrap();
+        let forward = project.to_string_lossy().replace('\\', "/");
+        fs::write(
+            agent.join(TRUST_FILE),
+            format!(r#"{{"{forward}": true, "unrelated": false}}"#),
+        )
+        .unwrap();
+
+        set_project_trust(&agent, &project, false).unwrap();
+        assert_eq!(project_trust_decision(&agent, &project), Some(false));
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(agent.join(TRUST_FILE)).unwrap()).unwrap();
+        let map = raw.as_object().unwrap();
+        assert_eq!(map.len(), 2, "the other spelling must be gone: {map:?}");
+        assert_eq!(map.get("unrelated"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn a_trust_file_we_cannot_read_is_not_overwritten() {
+        let dir = TempDir::new("trust");
+        let agent = dir.path().join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join(TRUST_FILE), "{oops").unwrap();
+
+        assert!(set_project_trust(&agent, dir.path(), true).is_err());
+        assert_eq!(fs::read_to_string(agent.join(TRUST_FILE)).unwrap(), "{oops");
+        assert_eq!(project_trust_decision(&agent, dir.path()), None);
     }
 
     #[test]

@@ -418,6 +418,9 @@ pub enum SettingsModalAction {
     ToggleExtensionMcp(String),
     AddMcpServer,
     DeleteMcpServer(String),
+    // Tab 3/5: 项目信任
+    /// pi 只在项目受信任时加载 `<cwd>/.pi`。这里把决定写进 `<agentDir>/trust.json`。
+    TrustProject,
     // Tab 3: Plugins (master-detail)
     SelectPlugin(String),
     /// 只有 npm 包能开关：在 `settings.json` 的 `packages` 里增删。
@@ -511,6 +514,12 @@ pub struct SettingsModalProps<'a> {
     /// 内置逆向手册开没开（开关在插件页，技能页只读地列出来）。
     pub re_handbook: bool,
     pub workspace_label: &'a str,
+    /// pi 的项目授权结论（`<agentDir>/trust.json`）；只有 `true` 时 `<cwd>/.pi`
+    /// 里的扩展、技能、MCP 设置才会被加载。
+    pub project_trusted: bool,
+    /// `<cwd>/.pi` 里有没有需要授权才生效的东西（没有就没什么可提的）。
+    pub project_local_resources: bool,
+    pub project_cwd: &'a str,
     // Tab: 人设（rift）
     pub rift_enabled: bool,
     /// `true` = the persona applies to every model, `false` = only switched-on rows.
@@ -1679,6 +1688,61 @@ fn format_context_window(window: u64) -> String {
 
 /// 插件页：Extensions / Agents / NPM 包 —— 改的是 pi 自身行为。
 /// 插件页：左侧按作用域分组的包/扩展列表，右侧选中项的详情。
+/// 项目没被信任时，插件页和 MCP 页上这些「已启用」的行其实对 pi 无效。
+/// 说清楚，并给一个真的能改的按钮：pi 自己也是把结论写进 `trust.json`。
+fn project_trust_banner<V: 'static>(
+    props: &SettingsModalProps<'_>,
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, SettingsModalAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> Option<AnyElement> {
+    if props.project_trusted || !props.project_local_resources {
+        return None;
+    }
+    let cwd = if props.project_cwd.trim().is_empty() {
+        "当前项目".to_string()
+    } else {
+        props.project_cwd.to_string()
+    };
+    Some(
+        div()
+            .id("project-trust-banner")
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_2()
+            .mb_1()
+            .rounded(radius_md())
+            .bg(palette.card_bg)
+            .border_1()
+            .border_color(palette.warning)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.warning)
+                    .child("项目未受信任"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_secondary)
+                    .child(format!(
+                        "pi 不会加载 {cwd}/.pi 里的扩展、技能和 MCP 设置，下面标着「项目」的行现在都不生效。"
+                    )),
+            )
+            .child(
+                glass_button("project-trust-apply", palette, cx)
+                    .small()
+                    .label("信任此项目")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_action(this, SettingsModalAction::TrustProject, window, cx);
+                    })),
+            )
+            .into_any_element(),
+    )
+}
+
 fn render_plugins_tab<V: 'static>(
     props: &SettingsModalProps<'_>,
     palette: &PiPalette,
@@ -1693,6 +1757,9 @@ fn render_plugins_tab<V: 'static>(
 
     // ---- 左侧：作用域分组 + 插件行 ----
     let mut rows: Vec<AnyElement> = Vec::new();
+    if let Some(banner) = project_trust_banner(props, palette, cx, on_action.clone()) {
+        rows.push(banner);
+    }
     for scope in [McpScope::Bundled, McpScope::Project, McpScope::Global] {
         let mut scoped: Vec<&PluginItem> =
             items.iter().filter(|item| item.scope == scope).collect();
@@ -2588,6 +2655,9 @@ fn render_mcp_tab<V: 'static>(
 
     // ---- 左侧：作用域分组 + 服务行 ----
     let mut rows: Vec<AnyElement> = Vec::new();
+    if let Some(banner) = project_trust_banner(props, palette, cx, on_action.clone()) {
+        rows.push(banner);
+    }
     for scope in [McpScope::Project, McpScope::Global] {
         let mut scoped: Vec<&McpServerItem> =
             items.iter().filter(|item| item.scope == scope).collect();

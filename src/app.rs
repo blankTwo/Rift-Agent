@@ -284,6 +284,10 @@ pub struct RiftAgentApp {
     mcp_probing: bool,
     mcp_selected: Option<String>,
     mcp_add_open: bool,
+    /// pi 的项目授权结论（`<agentDir>/trust.json`），与 MCP/插件页的分组有关。
+    project_trusted: bool,
+    /// `<cwd>/.pi` 里有没有需要授权才生效的东西。
+    project_local_resources: bool,
     mcp_name_input: Entity<InputState>,
     mcp_endpoint_input: Entity<InputState>,
     /// 插件页主从布局：npm 包与到盘上的扩展/Agent。
@@ -583,6 +587,8 @@ impl RiftAgentApp {
             mcp_probing: false,
             mcp_selected: None,
             mcp_add_open: false,
+            project_trusted: false,
+            project_local_resources: false,
             mcp_name_input,
             mcp_endpoint_input,
             plugin_entries: Vec::new(),
@@ -3584,7 +3590,19 @@ impl RiftAgentApp {
     /// Prefill the fields that hold a value the config already has. The custom
     /// persona path is saved but was never put back into its input, so the page
     /// always looked unset and any edit meant retyping the whole path.
+    /// 读一次 pi 的项目授权结论。
+    ///
+    /// pi 只在项目受信任时加载 `<cwd>/.pi`，而它在无 UI 的 rpc 模式里不会问，
+    /// 所以「没存过决定」就是「不加载」——页面上不能把那些行说成已生效。
+    fn refresh_project_trust(&mut self) {
+        let cwd = self.active_tab().cwd.clone();
+        self.project_local_resources = pi_config::project_has_local_resources(&cwd);
+        self.project_trusted =
+            pi_config::project_trust_decision(&pi_config::resolve_agent_dir(), &cwd) == Some(true);
+    }
+
     fn hydrate_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_project_trust();
         let source = self.rift.custom_source.clone();
         self.rift_source_input
             .update(cx, |state, cx| state.set_value(source, window, cx));
@@ -4729,6 +4747,23 @@ impl RiftAgentApp {
                 self.reconnect_active_tab(cx);
                 self.show_toast("正在重连 RPC，新装的扩展会在此会话重新加载", false, cx);
             }
+            SettingsModalAction::TrustProject => {
+                let cwd = self.active_tab().cwd.clone();
+                let agent_dir = pi_config::resolve_agent_dir();
+                match pi_config::set_project_trust(&agent_dir, &cwd, true) {
+                    Ok(()) => {
+                        self.refresh_project_trust();
+                        // 项目资源只在会话启动时解析，改完要重连才看得见。
+                        self.reconnect_active_tab(cx);
+                        self.show_toast(
+                            "已信任此项目，重连后加载 .pi 里的扩展、技能和 MCP 设置",
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => self.show_toast(format!("信任失败：{err}"), true, cx),
+                }
+            }
             SettingsModalAction::TogglePluginAddForm => {
                 self.plugin_add_open = !self.plugin_add_open;
                 cx.notify();
@@ -5615,6 +5650,9 @@ impl Render for RiftAgentApp {
                         rift_active_model: self.active_tab().model_label.as_str(),
                         rift_session_on: self.active_tab().rift_state.is_on(),
                         workspace_label: &workspace_label,
+                        project_trusted: self.project_trusted,
+                        project_local_resources: self.project_local_resources,
+                        project_cwd: &workspace_label,
                         mcp_servers: &mcp_items,
                         mcp_selected: mcp_selected_ref,
                         mcp_probing: self.mcp_probing,
