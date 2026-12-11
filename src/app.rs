@@ -3751,7 +3751,9 @@ impl RiftAgentApp {
                     .value()
                     .trim()
                     .to_string();
-                if !url.starts_with("http://") && !url.starts_with("https://") {
+                // Schemes are case-insensitive: `HTTPS://…` is a valid base URL.
+                let scheme = url.to_ascii_lowercase();
+                if !scheme.starts_with("http://") && !scheme.starts_with("https://") {
                     self.custom_models_error =
                         Some("Base URL 必须以 http:// 或 https:// 开头".to_string());
                     cx.notify();
@@ -3893,7 +3895,9 @@ impl RiftAgentApp {
                     .value()
                     .trim()
                     .to_string();
-                if !url.starts_with("http://") && !url.starts_with("https://") {
+                // Schemes are case-insensitive: `HTTPS://…` is a valid base URL.
+                let scheme = url.to_ascii_lowercase();
+                if !scheme.starts_with("http://") && !scheme.starts_with("https://") {
                     self.custom_test_status = Some((
                         "Base URL 必须以 http:// 或 https:// 开头".to_string(),
                         false,

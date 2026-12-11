@@ -1872,10 +1872,13 @@ fn parse_host_port(base_url: &str) -> Result<String, String> {
         return Err("Base URL is empty".to_string());
     }
 
-    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (443u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (80u16, r)
+    // Schemes are case-insensitive (RFC 3986), so `HTTPS://…` is a valid base
+    // URL. Comparing the prefix case-sensitively reported it as unsupported.
+    let lower = trimmed.to_ascii_lowercase();
+    let (default_port, rest) = if lower.starts_with("https://") {
+        (443u16, &trimmed["https://".len()..])
+    } else if lower.starts_with("http://") {
+        (80u16, &trimmed["http://".len()..])
     } else if trimmed.contains("://") {
         return Err(format!("Unsupported URL scheme in \"{trimmed}\""));
     } else {
@@ -3005,6 +3008,12 @@ mod tests {
         assert_eq!(
             parse_host_port("http://[::1]:8080/api").unwrap(),
             "[::1]:8080"
+        );
+        // Schemes are case-insensitive; the old prefix match called this
+        // "unsupported".
+        assert_eq!(
+            parse_host_port("HTTPS://api.openai.com/v1").unwrap(),
+            "api.openai.com:443"
         );
         assert!(parse_host_port("").is_err());
         assert!(parse_host_port("ftp://example.com").is_err());
