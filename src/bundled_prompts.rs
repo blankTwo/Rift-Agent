@@ -534,6 +534,35 @@ mod tests {
     }
 
     #[test]
+    fn the_include_list_matches_the_ref_files_on_disk() {
+        // `split_persona.py` writes ref files; `materialize` only ships the ones
+        // listed in the `include_str!` table. A file that is on disk but not in
+        // the table compiles fine and is simply never written, so the persona
+        // the model sees is missing a section the repo claims it has.
+        for persona in PERSONAS {
+            let dir = Path::new("resources/prompts").join(persona.id).join("ref");
+            // `default` is a single file and has no `ref` folder at all.
+            let mut on_disk: Vec<String> = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".md"))
+                .collect();
+            on_disk.sort();
+            // `name` is the id; the file is `<id>.md`, which is also the path the
+            // extension's `{{refs}}` substitution looks for.
+            let mut listed: Vec<String> = persona
+                .refs
+                .iter()
+                .map(|reference| format!("{}.md", reference.name))
+                .collect();
+            listed.sort();
+            assert_eq!(listed, on_disk, "{} 的 ref 表和磁盘不一致", persona.id);
+        }
+    }
+
+    #[test]
     fn materializes_every_persona_into_its_own_folder() {
         let agent = TempDir::new("materialize");
         ensure_all(&agent.0).unwrap();
