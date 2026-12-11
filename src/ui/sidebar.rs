@@ -241,6 +241,8 @@ pub fn render_sidebar<V: 'static>(
                             let folder_cwd = group.cwd.clone();
                             let on_toggle = on_action.clone();
                             let on_new_in = on_action.clone();
+                            let row_group: SharedString =
+                                format!("proj-row-{}", g_idx).into();
 
                             Some(
                                 div()
@@ -250,6 +252,7 @@ pub fn render_sidebar<V: 'static>(
                                     .child(
                                         div()
                                             .id(("proj-group", g_idx))
+                                            .group(row_group.clone())
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -312,38 +315,50 @@ pub fn render_sidebar<V: 'static>(
                                                     .child(
                                                         div()
                                                             .id(("proj-new-session", g_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
                                                             .flex_shrink_0()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded(radius_sm())
+                                                            .text_color(palette.text_muted)
+                                                            .cursor_pointer()
+                                                            .opacity(0.0)
+                                                            .group_hover(
+                                                                row_group,
+                                                                |s| s.opacity(1.0),
+                                                            )
+                                                            .hover(|s| {
+                                                                s.bg(palette.hover_bg)
+                                                                    .text_color(
+                                                                        palette.text_primary,
+                                                                    )
+                                                                    .opacity(1.0)
+                                                            })
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 |_, _, cx| {
                                                                     cx.stop_propagation();
                                                                 },
                                                             )
-                                                            .on_click(|_, _, cx| {
-                                                                cx.stop_propagation();
-                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    on_new_in(
+                                                                        this,
+                                                                        SidebarAction::NewSessionIn {
+                                                                            cwd: folder_cwd
+                                                                                .clone(),
+                                                                        },
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
                                                             .child(
-                                                                glass_button(
-                                                                    ("sidebar-new-in", g_idx),
-                                                                    &palette,
-                                                                    cx,
-                                                                )
-                                                                .small()
-                                                                .icon(IconName::Plus)
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        cx.stop_propagation();
-                                                                        on_new_in(
-                                                                            this,
-                                                                            SidebarAction::NewSessionIn {
-                                                                                cwd: folder_cwd
-                                                                                    .clone(),
-                                                                            },
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
+                                                                Icon::new(IconName::Plus)
+                                                                    .size(px(12.0)),
                                                             ),
                                                     )
                                                     .child(
