@@ -15,6 +15,7 @@ use super::theme::{radius_sm, PiPalette};
 #[derive(Clone, Debug)]
 pub struct SidebarSessionItem {
     pub path: String,
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub updated_label: String,

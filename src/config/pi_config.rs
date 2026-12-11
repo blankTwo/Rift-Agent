@@ -14,6 +14,7 @@ const DEFAULT_AGENT_SUBDIR: &str = "agent";
 const SETTINGS_FILE: &str = "settings.json";
 /// pi 把项目授权结论存在这里（`{<绝对路径>: true|false}`）。
 const TRUST_FILE: &str = "trust.json";
+#[allow(dead_code)]
 const AUTH_FILE: &str = "auth.json";
 const MODELS_FILE: &str = "models.json";
 const MCP_FILE: &str = "mcp.json";
@@ -81,6 +82,7 @@ pub struct PiSettingsPatch {
 }
 
 /// Non-secret credential status for one provider in `<agentDir>/auth.json`.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
     pub provider: String,
@@ -610,11 +612,13 @@ fn apply_optional_string_patch(
 /// Load masked credential statuses from `<agentDir>/auth.json`.
 ///
 /// Never returns or logs secret values.
+#[allow(dead_code)]
 pub fn load_auth_statuses() -> Result<BTreeMap<String, AuthStatus>> {
     load_auth_statuses_in(&resolve_agent_dir())
 }
 
 /// Load masked credential statuses from `<dir>/auth.json`.
+#[allow(dead_code)]
 pub fn load_auth_statuses_in(agent_dir: &Path) -> Result<BTreeMap<String, AuthStatus>> {
     let path = agent_dir.join(AUTH_FILE);
     let obj = read_json_object_or_empty(&path, false)?;
@@ -669,11 +673,13 @@ pub fn load_auth_statuses_in(agent_dir: &Path) -> Result<BTreeMap<String, AuthSt
 ///
 /// Preserves all other provider entries (including OAuth credentials) and any
 /// extra fields on an existing `api_key` entry (such as `env`). Never logs the key.
+#[allow(dead_code)]
 pub fn save_provider_api_key(provider: &str, api_key: &str) -> Result<()> {
     save_provider_api_key_in(&resolve_agent_dir(), provider, api_key)
 }
 
 /// Save (or clear if empty) an API key for `provider` in `<dir>/auth.json`.
+#[allow(dead_code)]
 pub fn save_provider_api_key_in(agent_dir: &Path, provider: &str, api_key: &str) -> Result<()> {
     let provider_id = provider.trim();
     if provider_id.is_empty() {
@@ -916,6 +922,7 @@ pub fn delete_custom_provider_in(agent_dir: &Path, name: &str) -> Result<bool> {
 // ============================================================================
 
 /// Path of the global MCP config: `<agentDir>/mcp.json`.
+#[allow(dead_code)]
 pub fn mcp_global_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join(MCP_FILE)
 }
@@ -1126,11 +1133,13 @@ pub fn upsert_mcp_server_at(path: &Path, server: &McpServerEntry) -> Result<()> 
 /// Enable or disable an existing MCP server in `<agentDir>/mcp.json`.
 ///
 /// Returns `Ok(true)` if the server existed and was updated, `Ok(false)` if not found.
+#[allow(dead_code)]
 pub fn toggle_mcp_server(name: &str, enabled: bool) -> Result<bool> {
     toggle_mcp_server_in(&resolve_agent_dir(), name, enabled)
 }
 
 /// Enable or disable an existing MCP server in `<dir>/mcp.json`.
+#[allow(dead_code)]
 pub fn toggle_mcp_server_in(agent_dir: &Path, name: &str, enabled: bool) -> Result<bool> {
     set_mcp_server_enabled_at(&agent_dir.join(MCP_FILE), name, enabled)
 }

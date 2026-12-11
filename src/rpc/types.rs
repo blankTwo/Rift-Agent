@@ -80,6 +80,7 @@ fn default_image_type() -> String {
 }
 
 impl ImageContent {
+    #[allow(dead_code)]
     pub fn new(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
         Self {
             kind: default_image_type(),
@@ -368,6 +369,7 @@ pub struct QueuedInputResponseData {
     pub disposition: QueuedInputDisposition,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearQueueData {
@@ -471,6 +473,7 @@ pub struct ExportHtmlData {
     pub path: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkData {
     pub text: String,
@@ -489,6 +492,7 @@ pub struct ForkMessagesData {
     pub messages: Vec<ForkMessage>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntriesData {
@@ -603,6 +607,7 @@ pub enum ExtensionUiRequest {
 }
 
 impl ExtensionUiRequest {
+    #[allow(dead_code)]
     pub fn id(&self) -> &str {
         match self {
             Self::Select { id, .. }

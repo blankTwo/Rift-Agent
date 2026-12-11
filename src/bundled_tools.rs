@@ -310,6 +310,7 @@ pub fn missing_for(capability: &Capability, found: &[Found]) -> Vec<&'static str
 }
 
 /// Install command for a tool id.
+#[allow(dead_code)]
 pub fn install_for(id: &str) -> Option<&'static str> {
     TOOLS.iter().find(|tool| tool.id == id).map(|t| t.install)
 }

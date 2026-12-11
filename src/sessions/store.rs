@@ -54,6 +54,7 @@ pub fn resolve_agent_dir() -> PathBuf {
 }
 
 /// Returns a display-friendly path for the agent directory (e.g., `~/.pi/agent`).
+#[allow(dead_code)]
 pub fn agent_dir_display() -> String {
     let resolved = resolve_agent_dir();
     if let Some(home) = dirs::home_dir() {
@@ -77,6 +78,7 @@ pub fn resolve_sessions_dir(agent_dir: &Path) -> PathBuf {
 ///
 /// Matches `pi`'s `getDefaultSessionDirPath`:
 /// `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`
+#[allow(dead_code)]
 pub fn encode_cwd(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     let stripped = raw.trim_start_matches(['/', '\\']);
@@ -91,6 +93,7 @@ pub fn encode_cwd(cwd: &Path) -> String {
 }
 
 /// Returns `<agentDir>/sessions/<encoded-cwd>`.
+#[allow(dead_code)]
 pub fn session_dir_for_cwd(cwd: &Path) -> PathBuf {
     let agent_dir = resolve_agent_dir();
     resolve_sessions_dir(&agent_dir).join(encode_cwd(cwd))
@@ -164,6 +167,7 @@ pub fn list_all_sessions_sync() -> Vec<ProjectGroup> {
 }
 
 /// List sessions for a specific `cwd` asynchronously, sorted by most recently updated.
+#[allow(dead_code)]
 pub async fn list_sessions_for_cwd(cwd: PathBuf) -> Vec<SessionInfo> {
     tokio::task::spawn_blocking(move || list_sessions_for_cwd_sync(&cwd))
         .await
@@ -171,6 +175,7 @@ pub async fn list_sessions_for_cwd(cwd: PathBuf) -> Vec<SessionInfo> {
 }
 
 /// List sessions for a specific `cwd` synchronously, sorted by most recently updated.
+#[allow(dead_code)]
 pub fn list_sessions_for_cwd_sync(cwd: &Path) -> Vec<SessionInfo> {
     let dir = session_dir_for_cwd(cwd);
     let mut sessions = scan_session_dir(&dir);

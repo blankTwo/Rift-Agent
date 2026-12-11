@@ -209,6 +209,7 @@ fn legacy_path(agent_dir: &Path, id: &str) -> PathBuf {
 /// text means the old behaviour stays reachable by pointing the switch at it:
 /// `/rift source <dir>/core.md.prev` (its `{{refs}}` resolves to the sibling
 /// `ref/`, so the file works as a persona).
+#[allow(dead_code)]
 pub fn previous_path(agent_dir: &Path, id: &str) -> PathBuf {
     dir_in(agent_dir, id).join("core.md.prev")
 }

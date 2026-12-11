@@ -449,6 +449,7 @@ impl RpcClient {
         Ok(data.commands)
     }
 
+    #[allow(dead_code)]
     pub async fn switch_session(
         &self,
         session_path: impl Into<String>,
@@ -485,6 +486,7 @@ impl RpcClient {
         .await
     }
 
+    #[allow(dead_code)]
     pub async fn set_session_name(&self, name: impl Into<String>) -> Result<(), RpcClientError> {
         self.request(RpcCommand::SetSessionName { name: name.into() })
             .await?;

@@ -41,6 +41,7 @@ pub struct ThinkingBlock {
 #[derive(Clone, Debug)]
 pub enum ChatItem {
     User {
+        #[allow(dead_code)]
         id: String,
         text: String,
         timestamp: Option<String>,
@@ -53,6 +54,7 @@ pub enum ChatItem {
         is_streaming: bool,
     },
     SystemNotice {
+        #[allow(dead_code)]
         id: String,
         text: String,
         is_error: bool,

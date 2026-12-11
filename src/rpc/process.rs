@@ -127,6 +127,7 @@ pub struct SpawnOptions {
 pub struct PiProcess {
     child: Option<Child>,
     pid: Option<u32>,
+    #[allow(dead_code)]
     pub runtime: PiRuntime,
 }
 
@@ -218,11 +219,13 @@ impl PiProcess {
         Ok((proc, stdio))
     }
 
+    #[allow(dead_code)]
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
 
     /// Wait for the process to exit, or return immediately if it has already been reaped.
+    #[allow(dead_code)]
     pub async fn wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self.child.as_mut() {
             Some(child) => {
