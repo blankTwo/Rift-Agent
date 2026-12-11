@@ -1628,10 +1628,23 @@ fn parse_inline_spans(input: &str, is_streaming: bool) -> ParsedInline {
             if let Some(rel_end) = input[content_start..].find(delim) {
                 let code_text = &input[content_start..content_start + rel_end];
                 if !code_text.is_empty() {
+                    // The background needs breathing room, but only where the
+                    // code is actually glued to something: padding on both sides
+                    // unconditionally turned "用 `foo` 表示" into "用  foo  表示".
+                    let pad_left = plain.chars().last().is_some_and(|ch| !ch.is_whitespace());
+                    let after = content_start + rel_end + tick_count;
+                    let pad_right = input[after..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| !ch.is_whitespace());
                     let start = plain.len();
-                    plain.push(' ');
+                    if pad_left {
+                        plain.push(' ');
+                    }
                     plain.push_str(code_text);
-                    plain.push(' ');
+                    if pad_right {
+                        plain.push(' ');
+                    }
                     let end = plain.len();
                     spans.push((start..end, InlineKind::Code));
                 }
@@ -1641,10 +1654,12 @@ fn parse_inline_spans(input: &str, is_streaming: bool) -> ParsedInline {
                 // Gracefully render unclosed inline code during live streaming
                 let rest = &input[content_start..];
                 if !rest.is_empty() {
+                    let pad_left = plain.chars().last().is_some_and(|ch| !ch.is_whitespace());
                     let start = plain.len();
-                    plain.push(' ');
+                    if pad_left {
+                        plain.push(' ');
+                    }
                     plain.push_str(rest);
-                    plain.push(' ');
                     let end = plain.len();
                     spans.push((start..end, InlineKind::Code));
                 }
@@ -1984,9 +1999,11 @@ fn main() {}
             "使用 **Liquid Glass** 和 `chat_view.rs` 来 *优化* [文档](https://example.com) ~~旧版~~",
             false,
         );
+        // The code span keeps one space of padding where it is glued to text,
+        // and none where the surrounding text already has whitespace.
         assert_eq!(
             parsed.plain_text,
-            "使用 Liquid Glass 和  chat_view.rs  来 优化 文档 旧版"
+            "使用 Liquid Glass 和 chat_view.rs 来 优化 文档 旧版"
         );
         assert_eq!(parsed.spans.len(), 5);
         assert_eq!(parsed.spans[0].1, InlineKind::Bold);
@@ -2007,7 +2024,7 @@ fn main() {}
         assert_eq!(streaming_bold.spans[0].1, InlineKind::Bold);
 
         let streaming_code = parse_inline_spans("运行 `cargo test", true);
-        assert_eq!(streaming_code.plain_text, "运行  cargo test ");
+        assert_eq!(streaming_code.plain_text, "运行 cargo test");
         assert_eq!(streaming_code.spans.len(), 1);
         assert_eq!(streaming_code.spans[0].1, InlineKind::Code);
     }
