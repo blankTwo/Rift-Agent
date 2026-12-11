@@ -2061,11 +2061,25 @@ impl RiftAgentApp {
                     return;
                 };
                 let command = match action {
-                    RiftDrawerAction::On => RiftSessionCommand::On,
-                    RiftDrawerAction::Bare => RiftSessionCommand::Bare,
-                    _ => RiftSessionCommand::Off,
+                    // "套人设" must name the persona the settings picked: a bare
+                    // `on` switches on whatever source the child still holds,
+                    // which after a refused switch is the embedded sample — not
+                    // the persona the button promised.
+                    RiftDrawerAction::On => match self.rift_on_command(&tab_id, &invocation) {
+                        Some(command) => command,
+                        None => {
+                            self.show_toast(
+                                "这个模型没有配置人设（设置 → 人设里那一行关着）：可以用「无身份」，或去把那一行打开",
+                                true,
+                                cx,
+                            );
+                            return;
+                        }
+                    },
+                    RiftDrawerAction::Bare => RiftSessionCommand::Bare.command(&invocation),
+                    _ => RiftSessionCommand::Off.command(&invocation),
                 };
-                self.send_rift_command(&tab_id, command.command(&invocation), want, false, cx);
+                self.send_rift_command(&tab_id, command, want, false, cx);
             }
         }
     }
@@ -2936,6 +2950,31 @@ impl RiftAgentApp {
             });
         })
         .detach();
+    }
+
+    /// The command behind "套人设" for one tab: always names the persona the
+    /// settings picked for that tab's model, and records it so a later sync does
+    /// not think the session is still on something else.
+    ///
+    /// `None` means no row covers this model, so there is no persona to name.
+    fn rift_on_command(&mut self, tab_id: &str, invocation: &str) -> Option<String> {
+        let agent_dir = pi_config::resolve_agent_dir();
+        let model_label = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)?
+            .model_label
+            .clone();
+        let spec = self.rift.persona_for(&agent_dir, &model_label)?;
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.rift_persona = Some(spec.clone());
+            tab.rift_failed_spec = None;
+        }
+        if spec == crate::bundled_ext::BARE_SPEC {
+            Some(RiftSessionCommand::Bare.command(invocation))
+        } else {
+            Some(format!("/{invocation} on {spec}"))
+        }
     }
 
     fn sync_session_rift(&mut self, tab_id: &str, cx: &mut Context<Self>) {
@@ -4462,7 +4501,24 @@ impl RiftAgentApp {
                     self.query_rift_status(cx);
                     return;
                 }
-                self.send_rift_command(&tab_id, command.command(&invocation), expect, false, cx);
+                let text = if command == RiftSessionCommand::On {
+                    // Same reason as the drawer button: "套人设" has to name the
+                    // persona, or it turns on whatever the child still holds.
+                    match self.rift_on_command(&tab_id, &invocation) {
+                        Some(text) => text,
+                        None => {
+                            self.show_toast(
+                                "这个模型没有配置人设（人设页里那一行关着）：可以用「无身份」，或去把那一行打开",
+                                true,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    command.command(&invocation)
+                };
+                self.send_rift_command(&tab_id, text, expect, false, cx);
             }
             SettingsModalAction::SelectPlugin(id) => {
                 self.plugin_selected = Some(id);
