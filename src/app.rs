@@ -124,6 +124,9 @@ struct TabSession {
     rift_status_busy: bool,
     /// The next extension notify whose machine line answers our status query.
     rift_status_pending: bool,
+    /// Monotonic counter for status/diff probes so an earlier 8s timeout cannot
+    /// cancel a newer probe that started after the first one returned.
+    rift_status_seq: u64,
     /// A spec the extension refused (missing file, empty body). Remembered so
     /// the next sync does not re-send it every turn — and so it is retried only
     /// when the wanted spec actually changes.
@@ -195,6 +198,7 @@ impl TabSession {
             rift_status_text: None,
             rift_status_busy: false,
             rift_status_pending: false,
+            rift_status_seq: 0,
             rift_failed_spec: None,
             tree_rows: Vec::new(),
         }
@@ -2729,10 +2733,14 @@ impl RiftAgentApp {
             );
             return;
         };
-        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+        let probe_seq = if let Some(tab) = self.tab_by_id_mut(&tab_id) {
             tab.rift_status_busy = true;
             tab.rift_status_pending = true;
-        }
+            tab.rift_status_seq = tab.rift_status_seq.wrapping_add(1);
+            tab.rift_status_seq
+        } else {
+            return;
+        };
         self.send_rift_command(
             &tab_id,
             RiftSessionCommand::Status.command(&invocation),
@@ -2740,7 +2748,7 @@ impl RiftAgentApp {
             true,
             cx,
         );
-        self.arm_rift_probe_timeout(tab_id, cx);
+        self.arm_rift_probe_timeout(tab_id, probe_seq, cx);
         cx.notify();
     }
 
@@ -2765,24 +2773,28 @@ impl RiftAgentApp {
             return;
         };
         self.rift_drawer_open = true;
-        if let Some(tab) = self.tab_by_id_mut(&tab_id) {
+        let probe_seq = if let Some(tab) = self.tab_by_id_mut(&tab_id) {
             tab.rift_status_busy = true;
             tab.rift_status_pending = true;
-        }
+            tab.rift_status_seq = tab.rift_status_seq.wrapping_add(1);
+            tab.rift_status_seq
+        } else {
+            return;
+        };
         self.send_rift_command(&tab_id, format!("/{invocation} diff"), None, true, cx);
-        self.arm_rift_probe_timeout(tab_id, cx);
+        self.arm_rift_probe_timeout(tab_id, probe_seq, cx);
         cx.notify();
     }
 
     /// Never leave a status/diff probe spinning if the extension goes quiet.
-    fn arm_rift_probe_timeout(&mut self, tab_id: String, cx: &mut Context<Self>) {
+    fn arm_rift_probe_timeout(&mut self, tab_id: String, probe_seq: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(8)).await;
             let _ = this.update(cx, |app, cx| {
                 let still_pending = app
                     .tab_by_id_mut(&tab_id)
                     .map(|tab| {
-                        if tab.rift_status_pending {
+                        if tab.rift_status_pending && tab.rift_status_seq == probe_seq {
                             tab.rift_status_pending = false;
                             tab.rift_status_busy = false;
                             true
