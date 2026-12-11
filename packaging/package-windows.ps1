@@ -117,16 +117,13 @@ function Test-AppStartsFrom([string]$AppExe, [string]$ExpectedRoot, [string]$Scr
         }
         Write-Host "    pi child $($piProcess.ProcessId) runs $($piProcess.CommandLine.Split(' ')[1])"
 
-        $app.CloseMainWindow() | Out-Null
-        if (-not $app.WaitForExit(20000)) { Stop-Build 'the window did not close within 20s' }
-        if ($app.ExitCode -ne 0) { Stop-Build "the app exited with code $($app.ExitCode)" }
-        Start-Sleep -Seconds 3
-        $leftovers = $descendants | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
-        if ($leftovers) {
-            Stop-Build ("closing the window left these behind: " +
-                (($leftovers | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '))
+        # CloseMainWindow is not a packaging contract: Ask / tray intercepts
+        # WM_CLOSE and the process stays up. Kill the tree we started.
+        & taskkill.exe /PID $app.Id /T /F 2>$null | Out-Null
+        if (-not $app.WaitForExit(20000)) {
+            Stop-Build "the app (pid $($app.Id)) did not exit after taskkill"
         }
-        Write-Host '    app exited 0, every child process reaped'
+        Write-Host '    app tree stopped after bundled-pi check'
     }
     finally {
         $env:PI_CODING_AGENT_DIR = $savedAgentDir
@@ -171,6 +168,16 @@ function Assert-NodeSupportsPi($Node, [string]$Engines) {
         Stop-Build ("bundled node v$($Node.Raw) is older than pi's requirement '$Engines'." +
             " Pass -NodeVersion with a newer release.")
     }
+}
+
+# Named-parameter splat must land on these, not on `$args`. A positional bind
+# turns `-NodeVersion 22.20.0 -Version 0.1.0` into Version=-NodeVersion and
+# NodeVersion=-Version, which then 404s nodejs.org/dist/v-Version/.
+if ($NodeVersion -notmatch '^\d+\.\d+') {
+    Stop-Build "NodeVersion '$NodeVersion' is not a node version (expected e.g. 22.20.0)."
+}
+if ($Version -and $Version -notmatch '^\d') {
+    Stop-Build "Version '$Version' is not a version string."
 }
 
 # ---------------------------------------------------------------- version ----

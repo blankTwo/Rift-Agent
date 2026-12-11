@@ -67,15 +67,23 @@ jobs:
           # falls back to Cargo.toml, so the two can never disagree silently.
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
           $node = $(if ($env:NODE_VERSION) { $env:NODE_VERSION } else { '22.20.0' })
-          $args = @('-NodeVersion', $node, '-Install')
+          # Hashtable splat, not `$args`: GitHub runs pwsh as
+          # `pwsh -command ". '{0}'"`, so `$args` is the automatic variable of
+          # that dot-sourced script. Array-splatting it binds
+          # `-NodeVersion 22.20.0 -Version 0.1.0 -SelfTest` as *positional*
+          # strings (version=-NodeVersion, node=-Version, workdir=-SelfTest).
+          $packArgs = @{
+            NodeVersion = $node
+            Install     = $true
+          }
           # No input means "whatever packaging/pi-version.txt pins": a tag build
           # must not silently bundle a newer pi than the one CI ran the probes
           # against.
-          if ($env:PI_VERSION) { $args += @('-PiVersion', $env:PI_VERSION) }
-          if ($version) { $args += @('-Version', $version) }
-          if ($env:SELF_TEST -ne 'false') { $args += '-SelfTest' }
+          if ($env:PI_VERSION) { $packArgs['PiVersion'] = $env:PI_VERSION }
+          if ($version) { $packArgs['Version'] = $version }
+          if ($env:SELF_TEST -ne 'false') { $packArgs['SelfTest'] = $true }
           Write-Host "packaging version='$version' pi=$(if ($env:PI_VERSION) { $env:PI_VERSION } else { 'pinned' }) node=$node self_test=$($env:SELF_TEST)"
-          ./packaging/package-windows.ps1 @args
+          ./packaging/package-windows.ps1 @packArgs
 
       - uses: actions/upload-artifact@v4
         with:
