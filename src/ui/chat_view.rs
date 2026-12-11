@@ -190,8 +190,10 @@ pub fn render_chat_view(
     let list_style = list_padding.style().clone();
 
     // Every row is a full-width wrapper, so the column's width has to be a row
-    // style; the list would otherwise hand it back to the viewport.
-    let mut row_layout = div().max_w(px(CHAT_MAX_WIDTH)).mx_auto().pb_6();
+    // style; the list would otherwise hand it back to the viewport. The gap
+    // between rows is the list's own, so no padding here -- on the last row it
+    // would land on top of the list's bottom inset.
+    let mut row_layout = div().max_w(px(CHAT_MAX_WIDTH)).mx_auto();
     let row_style = row_layout.style().clone();
 
     let mut jump_button = div()
