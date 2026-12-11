@@ -1194,7 +1194,7 @@ pub fn delete_mcp_server_at(path: &Path, name: &str) -> Result<bool> {
 
 /// Discover extensions, skills, agents, and npm packages from:
 /// - `<agentDir>/{extensions,skills,agents,npm}`
-/// - `<cwd>/.pi/{extensions,skills}`
+/// - `<cwd>/.pi/{extensions,skills,npm}`
 pub fn discover_extensions_and_skills(cwd: &Path) -> Vec<DiscoveredResource> {
     discover_extensions_and_skills_in(&resolve_agent_dir(), cwd)
 }
@@ -1230,6 +1230,14 @@ pub fn discover_extensions_and_skills_in(agent_dir: &Path, cwd: &Path) -> Vec<Di
     );
     scan_skills_dir(
         &project_pi.join("skills"),
+        ResourceScope::Project,
+        &mut results,
+    );
+    // `pi install -l` puts the package under `<cwd>/.pi/npm`, not the agent dir
+    // (`PackageManager.getNpmInstallRoot`: `scope === "project"` -> `cwd/.pi/npm`),
+    // so a project install never appeared on the Plugins page.
+    scan_npm_dir(
+        &project_pi.join("npm"),
         ResourceScope::Project,
         &mut results,
     );
@@ -2832,8 +2840,22 @@ mod tests {
         )
         .unwrap();
 
+        // Project npm package: `pi install -l` lands in `<cwd>/.pi/npm`.
+        let p_npm = cwd_dir
+            .path()
+            .join(".pi")
+            .join("npm")
+            .join("node_modules")
+            .join("project-plugin");
+        fs::create_dir_all(&p_npm).unwrap();
+        fs::write(
+            p_npm.join("package.json"),
+            r#"{"name":"project-plugin","description":"Local package"}"#,
+        )
+        .unwrap();
+
         let found = discover_extensions_and_skills_in(agent_dir.path(), cwd_dir.path());
-        assert_eq!(found.len(), 7);
+        assert_eq!(found.len(), 8);
 
         let skill = found
             .iter()
@@ -2848,6 +2870,13 @@ mod tests {
             .find(|r| r.name == "@pi/plugin-git" && r.kind == DiscoveredResourceKind::NpmPackage)
             .unwrap();
         assert_eq!(npm.description.as_deref(), Some("Git helpers"));
+
+        let proj_npm = found
+            .iter()
+            .find(|r| r.name == "project-plugin" && r.kind == DiscoveredResourceKind::NpmPackage)
+            .unwrap();
+        assert_eq!(proj_npm.scope, ResourceScope::Project);
+        assert_eq!(proj_npm.description.as_deref(), Some("Local package"));
 
         let proj_skill = found
             .iter()
