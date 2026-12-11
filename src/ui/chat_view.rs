@@ -12,6 +12,10 @@ pub enum ToolStatus {
     Running,
     Done,
     Error,
+    /// The turn ended while the tool was still running — an abort, a killed
+    /// child, a dropped `tool_execution_end`. Nothing will ever close the card,
+    /// so it must stop claiming to be in flight.
+    Interrupted,
 }
 
 #[derive(Clone, Debug)]
@@ -840,6 +844,7 @@ fn render_tool_call_card<V: 'static>(
         ToolStatus::Running => ("运行中", palette.warning),
         ToolStatus::Done => ("已完成", palette.success),
         ToolStatus::Error => ("出错", palette.danger),
+        ToolStatus::Interrupted => ("已中断", palette.text_muted),
     };
 
     let duration_str = tc

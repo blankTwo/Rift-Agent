@@ -6116,6 +6116,21 @@ fn tool_call_mut<'a>(tab: &'a mut TabSession, tool_call_id: &str) -> Option<&'a 
     })
 }
 
+/// A terminal event means nothing is still in flight. A card left in `Running`
+/// has no event coming to close it, so it would show "运行中" for the rest of the
+/// session. A steered turn spans two bubbles, so every message is swept.
+fn mark_running_tools_interrupted(messages: &mut [ChatItem]) {
+    for item in messages.iter_mut() {
+        if let ChatItem::Assistant { tool_calls, .. } = item {
+            for tc in tool_calls.iter_mut() {
+                if tc.status == ToolStatus::Running {
+                    tc.status = ToolStatus::Interrupted;
+                }
+            }
+        }
+    }
+}
+
 /// Stop the live bubble claiming to stream, and release the id.
 fn close_live_assistant(tab: &mut TabSession) {
     if let Some(ChatItem::Assistant { is_streaming, .. }) = live_assistant_mut(tab) {
@@ -6126,6 +6141,7 @@ fn close_live_assistant(tab: &mut TabSession) {
 
 /// A turn reached a terminal event: spinner off, timers off, nothing dangling.
 fn end_stream(tab: &mut TabSession) {
+    mark_running_tools_interrupted(&mut tab.messages);
     close_live_assistant(tab);
     tab.is_streaming = false;
     tab.stream_tool_slots.clear();
@@ -6669,8 +6685,11 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_items_from_rpc_messages, flatten_session_tree, parse_rift_status};
-    use crate::ui::chat_view::{ChatItem, ToolStatus};
+    use super::{
+        chat_items_from_rpc_messages, flatten_session_tree, mark_running_tools_interrupted,
+        parse_rift_status,
+    };
+    use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
 
     #[test]
     fn a_tree_longer_than_the_cap_says_how_much_is_missing() {
@@ -6780,6 +6799,54 @@ mod tests {
         assert_eq!(status.boot, Some(false));
         assert!(status.human.starts_with("状态: 人设接管"));
         assert!(!status.human.contains("rift status"));
+    }
+
+    #[test]
+    fn a_finished_turn_leaves_no_card_claiming_to_run() {
+        let tool = |id: &str, status: ToolStatus| ToolCallItem {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            args_summary: String::new(),
+            args_pretty: String::new(),
+            output: String::new(),
+            duration_ms: None,
+            status,
+            expanded: false,
+        };
+        // A steered turn: the first bubble's tool is still running when the
+        // second bubble's tool finishes, and only the turn end closes it.
+        let mut messages = vec![
+            ChatItem::Assistant {
+                id: "a1".to_string(),
+                thinking: None,
+                tool_calls: vec![tool("t1", ToolStatus::Running)],
+                text: String::new(),
+                is_streaming: false,
+            },
+            ChatItem::Assistant {
+                id: "a2".to_string(),
+                thinking: None,
+                tool_calls: vec![tool("t2", ToolStatus::Done), tool("t3", ToolStatus::Error)],
+                text: String::new(),
+                is_streaming: true,
+            },
+        ];
+        mark_running_tools_interrupted(&mut messages);
+        let statuses: Vec<ToolStatus> = messages
+            .iter()
+            .flat_map(|item| match item {
+                ChatItem::Assistant { tool_calls, .. } => tool_calls
+                    .iter()
+                    .map(|tc| tc.status.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![ToolStatus::Interrupted, ToolStatus::Done, ToolStatus::Error],
+            "the stale card is closed, the finished ones keep their verdict"
+        );
     }
 
     #[test]
