@@ -123,11 +123,13 @@ mod win {
         dest[n] = 0;
     }
 
+    /// `PCWSTR(1 as *const u16)` is `MAKEINTRESOURCE(1)`: a resource id, not an
+    /// address. Clippy's `std::ptr::dangling::<u16>()` looks equivalent but is
+    /// not -- it returns `align_of::<u16>()` (2), which would load resource 2.
+    #[allow(clippy::manual_dangling_ptr)]
     fn app_icon() -> HICON {
         unsafe {
-            let instance = GetModuleHandleW(None)
-                .ok()
-                .map(|module| module.into());
+            let instance = GetModuleHandleW(None).ok().map(|module| module.into());
             LoadIconW(instance, PCWSTR(1usize as *const u16))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))
                 .unwrap_or_default()
