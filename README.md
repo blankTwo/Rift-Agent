@@ -282,7 +282,13 @@ powershell -ExecutionPolicy Bypass -File packaging/package-windows.ps1 -SelfTest
 One command: `cargo build --release`, fetch the pinned node and the pinned `pi`,
 assemble `dist/Rift-Agent-<version>-win-x64/`, zip it, write
 `dist/SHA256SUMS.txt`, then unzip the result elsewhere and start it. Roughly
-225 MB on disk, 75 MB zipped.
+236 MB on disk, 77 MB zipped.
+
+Adding `-Install` also produces `dist/Rift-Agent-<version>-win-x64-setup.exe`
+(≈45 MB, `packaging/installer.iss`): a per-user install — no UAC, lands in
+`%LOCALAPPDATA%\Programs\Rift-Agent`, Start Menu entry, optional desktop icon,
+and an uninstaller. It needs Inno Setup 6 (`ISCC.exe`); `-Iscc <path>` names one
+that is not in the default location.
 
 | parameter | default | meaning |
 | --- | --- | --- |
@@ -291,6 +297,7 @@ assemble `dist/Rift-Agent-<version>-win-x64/`, zip it, write
 | `-NodeVersion` | `22.20.0` | exact node release; checked against pi's `engines.node` |
 | `-OutDir` | `dist` | where the folder, the zip and the sums land |
 | `-WorkDir` | `target/packaging` | downloads and the npm temp tree, never `%TEMP%` |
+| `-Install` | off | also build the Inno Setup installer (needs `ISCC.exe`, see `-Iscc`) |
 | `-SkipBuild` | off | reuse an existing `target/release/rift-agent.exe` |
 | `-SelfTest` | off | run the packaged exe and assert which pi it started |
 
@@ -316,6 +323,6 @@ Personas, the `/rift` extension and the handbook are compiled into the exe with
 
 ### Continuous packaging
 
-`.github/workflows/release.yml` packages on any `v*` tag (attaching the zip to
-the GitHub release) and on manual dispatch, where `pi_version`, `node_version`
-and `self_test` can be overridden.
+`.github/workflows/release.yml` packages on any `v*` tag (attaching the zip and
+the installer to the GitHub release) and on manual dispatch, where `pi_version`,
+`node_version` and `self_test` can be overridden.

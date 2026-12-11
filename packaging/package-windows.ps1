@@ -13,6 +13,9 @@
     BOM-less UTF-8 script as ANSI, so a Chinese comment here would be mangled
     garbage on a stock machine.
 
+.PARAMETER Install
+    Also build the Inno Setup installer (needs ISCC.exe; see -Iscc).
+
 .PARAMETER PiVersion
     Version of @earendil-works/pi-coding-agent to bundle. Defaults to the pin in
     packaging/pi-version.txt; `latest` is for experiments, not for a release.
@@ -27,6 +30,8 @@ param(
     [string]$NodeVersion = '22.20.0',
     [string]$OutDir = 'dist',
     [string]$WorkDir,
+    [string]$Iscc,
+    [switch]$Install,
     [switch]$SkipBuild,
     [switch]$SelfTest
 )
@@ -50,6 +55,83 @@ function Get-CommandOrFail([string]$Name, [string]$Hint) {
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
     if (-not $cmd) { Stop-Build "$Name not found on PATH. $Hint" }
     return $cmd.Source
+}
+
+function Get-IsccPath([string]$Explicit) {
+    if ($Explicit) {
+        if (-not (Test-Path $Explicit)) { Stop-Build "ISCC.exe not found at $Explicit" }
+        return $Explicit
+    }
+    $onPath = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    # Inno Setup's own installer defaults to these two places, per user and per
+    # machine; a build tool elsewhere has to be named with -Iscc.
+    $guess = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+    )
+    foreach ($path in $guess) {
+        if ($path -and (Test-Path $path)) { return $path }
+    }
+    Stop-Build ("ISCC.exe was not found (PATH, %LOCALAPPDATA%\Programs, Program Files). " +
+        "Install Inno Setup 6 or pass -Iscc <path>.")
+}
+
+function Test-AppStartsFrom([string]$AppExe, [string]$ExpectedRoot, [string]$ScratchRoot) {
+    # An empty agent dir keeps the test from reading the operator's sessions,
+    # models and MCP servers; the app still opens a session and starts pi.
+    $probe = Join-Path $ScratchRoot ("run-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $agentDir = Join-Path $probe 'agent'
+    New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+    $savedAgentDir = $env:PI_CODING_AGENT_DIR
+    $env:PI_CODING_AGENT_DIR = $agentDir
+    try {
+        $app = Start-Process -FilePath $AppExe -PassThru
+        Start-Sleep -Seconds 12
+        if ($app.HasExited) { Stop-Build "$AppExe exited on start with code $($app.ExitCode)" }
+
+        $all = Get-CimInstance Win32_Process
+        $descendants = New-Object System.Collections.ArrayList
+        $queue = New-Object System.Collections.Queue
+        $queue.Enqueue($app.Id)
+        while ($queue.Count -gt 0) {
+            $parent = $queue.Dequeue()
+            foreach ($child in ($all | Where-Object { $_.ParentProcessId -eq $parent })) {
+                [void]$descendants.Add($child)
+                $queue.Enqueue($child.ProcessId)
+            }
+        }
+        # The claim being checked is not "a pi started" but "the pi next to this
+        # exe started": anything resolved from PATH would pass the first and fail
+        # this one, which is exactly the release bug worth catching.
+        $piProcess = $descendants | Where-Object {
+            $_.Name -eq 'node.exe' -and $_.CommandLine -and
+            ($_.CommandLine -replace '/', '\') -like "*$ExpectedRoot\resources\pi*dist*bundle*cli.js*" -and
+            $_.CommandLine -like '*--mode rpc*'
+        } | Select-Object -First 1
+        if (-not $piProcess) {
+            $children = $descendants | ForEach-Object { "$($_.Name): $($_.CommandLine)" }
+            Stop-Build ("no pi child was started from $ExpectedRoot; " +
+                "the client fell back to something else. Children seen:`n$($children -join "`n")")
+        }
+        Write-Host "    pi child $($piProcess.ProcessId) runs $($piProcess.CommandLine.Split(' ')[1])"
+
+        $app.CloseMainWindow() | Out-Null
+        if (-not $app.WaitForExit(20000)) { Stop-Build 'the window did not close within 20s' }
+        if ($app.ExitCode -ne 0) { Stop-Build "the app exited with code $($app.ExitCode)" }
+        Start-Sleep -Seconds 3
+        $leftovers = $descendants | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+        if ($leftovers) {
+            Stop-Build ("closing the window left these behind: " +
+                (($leftovers | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '))
+        }
+        Write-Host '    app exited 0, every child process reaped'
+    }
+    finally {
+        $env:PI_CODING_AGENT_DIR = $savedAgentDir
+        Remove-Item -Recurse -Force $probe -ErrorAction SilentlyContinue
+    }
 }
 
 function Expand-Zip([string]$ZipPath, [string]$Destination) {
@@ -248,70 +330,79 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zipMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 1)
 $folderMb = [math]::Round(((Get-ChildItem -Recurse -File $Stage | Measure-Object Length -Sum).Sum) / 1MB, 1)
 Write-Host "    $ZipPath  ($zipMb MB, folder $folderMb MB)"
-$hash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLower()
-Set-Content -Path (Join-Path $OutDir 'SHA256SUMS.txt') -Value "$hash  $Name.zip" -Encoding ASCII
-Write-Host "    sha256 $hash"
+$artifacts = @($ZipPath)
+
+# -------------------------------------------------------------- installer ----
+$SetupPath = $null
+if ($Install) {
+    Write-Step 'installer (Inno Setup)'
+    $iscc = Get-IsccPath $Iscc
+    Write-Host "    $iscc"
+    $SetupPath = Join-Path (Join-Path $Repo $OutDir) "Rift-Agent-$Version-win-x64-setup.exe"
+    if (Test-Path $SetupPath) { Remove-Item -Force $SetupPath }
+    & $iscc "/DStage=$Stage" "/DVersion=$Version" "/DOutDir=$(Join-Path $Repo $OutDir)" "/DRepoRoot=$Repo" (Join-Path $PSScriptRoot 'installer.iss')
+    if ($LASTEXITCODE -ne 0) { Stop-Build "ISCC failed with exit code $LASTEXITCODE" }
+    if (-not (Test-Path $SetupPath)) { Stop-Build "ISCC reported success but $SetupPath is missing" }
+    $setupMb = [math]::Round((Get-Item $SetupPath).Length / 1MB, 1)
+    Write-Host "    $SetupPath  ($setupMb MB)"
+    $artifacts += $SetupPath
+}
+
+# ------------------------------------------------------------------ sums ----
+$sums = foreach ($artifact in $artifacts) {
+    "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 -Path $artifact).Hash.ToLower(), (Split-Path -Leaf $artifact)
+}
+Set-Content -Path (Join-Path $OutDir 'SHA256SUMS.txt') -Value $sums -Encoding ASCII
+$sums | ForEach-Object { Write-Host "    $_" }
 
 # --------------------------------------------------------------- self test ----
 if ($SelfTest) {
-    Write-Step 'self test: run the packaged app and see which pi it starts'
-    $probe = Join-Path $Work ("selftest-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path $probe | Out-Null
+    Write-Step 'self test: unzip the portable build and see which pi it starts'
+    $probe = Join-Path $Work ("zip-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
     Expand-Zip $ZipPath $probe
     $appExe = Join-Path (Join-Path $probe $Name) 'rift-agent.exe'
     if (-not (Test-Path $appExe)) { Stop-Build "the zip does not contain $Name/rift-agent.exe" }
-
-    # An empty agent dir keeps the test from reading the operator's sessions,
-    # models and MCP servers; the app still opens a session and starts pi.
-    $agentDir = Join-Path $probe 'agent'
-    New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
-    $savedAgentDir = $env:PI_CODING_AGENT_DIR
-    $env:PI_CODING_AGENT_DIR = $agentDir
     try {
-        $app = Start-Process -FilePath $appExe -PassThru
-        Start-Sleep -Seconds 12
-        if ($app.HasExited) { Stop-Build "the packaged app exited on start with code $($app.ExitCode)" }
-
-        $all = Get-CimInstance Win32_Process
-        $descendants = New-Object System.Collections.ArrayList
-        $queue = New-Object System.Collections.Queue
-        $queue.Enqueue($app.Id)
-        while ($queue.Count -gt 0) {
-            $parent = $queue.Dequeue()
-            foreach ($child in ($all | Where-Object { $_.ParentProcessId -eq $parent })) {
-                [void]$descendants.Add($child)
-                $queue.Enqueue($child.ProcessId)
-            }
-        }
-        $piProcess = $descendants | Where-Object {
-            $_.Name -eq 'node.exe' -and $_.CommandLine -and
-            ($_.CommandLine -replace '/', '\') -like "*$probe*resources\pi\dist\bundle\cli.js*" -and
-            $_.CommandLine -like '*--mode rpc*'
-        } | Select-Object -First 1
-        if (-not $piProcess) {
-            $children = $descendants | ForEach-Object { "$($_.Name): $($_.CommandLine)" }
-            Stop-Build ("no pi child was started from the packaged resources; " +
-                "the client fell back to something else. Children seen:`n$($children -join "`n")")
-        }
-        Write-Host "    pi child $($piProcess.ProcessId) runs $($piProcess.CommandLine.Split(' ')[1])"
-
-        $app.CloseMainWindow() | Out-Null
-        if (-not $app.WaitForExit(20000)) { Stop-Build 'the window did not close within 20s' }
-        if ($app.ExitCode -ne 0) { Stop-Build "the app exited with code $($app.ExitCode)" }
-        Start-Sleep -Seconds 3
-        $leftovers = $descendants | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
-        if ($leftovers) {
-            Stop-Build ("closing the window left these behind: " +
-                (($leftovers | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '))
-        }
-        Write-Host '    app exited 0, every child process reaped'
+        Test-AppStartsFrom $appExe (Join-Path $probe $Name) $Work
     }
     finally {
-        $env:PI_CODING_AGENT_DIR = $savedAgentDir
         Remove-Item -Recurse -Force $probe -ErrorAction SilentlyContinue
     }
 }
 
+if ($SelfTest -and $SetupPath) {
+    # The installer is the artifact a user actually runs, and its failure mode is
+    # a payload that silently is not there, so install it for real, start what
+    # was installed, and then check the uninstaller removes it again.
+    Write-Step 'self test: install silently, run the installed app, uninstall'
+    $junk = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $installDir = Join-Path $Work "install-$junk"
+    $logPath = Join-Path $Work "install-$junk.log"
+    $setup = Start-Process -FilePath $SetupPath -PassThru -Wait -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+        "/DIR=$installDir", "/LOG=$logPath")
+    if ($setup.ExitCode -ne 0) { Stop-Build "setup exited with $($setup.ExitCode); see $logPath" }
+    Write-Host "    installed into $installDir"
+
+    foreach ($rel in @('rift-agent.exe', 'resources/node/node.exe', 'resources/pi/dist/bundle/cli.js')) {
+        if (-not (Test-Path (Join-Path $installDir $rel))) {
+            Stop-Build "the install is missing $rel"
+        }
+    }
+    Test-AppStartsFrom (Join-Path $installDir 'rift-agent.exe') $installDir $Work
+
+    $uninstaller = Join-Path $installDir 'unins000.exe'
+    if (-not (Test-Path $uninstaller)) { Stop-Build 'the installer left no uninstaller behind' }
+    Start-Process -FilePath $uninstaller -PassThru -Wait -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') | Out-Null
+    # The stub copies itself to %TEMP% and returns before the files are gone.
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    Start-Sleep -Seconds 1
+    if (Test-Path $installDir) { Stop-Build "the uninstaller left $installDir behind" }
+    Write-Host '    uninstalled cleanly'
+}
+
 Write-Step 'done'
-Write-Host "    folder: $Stage"
-Write-Host "    zip:    $ZipPath"
+Write-Host "    folder:  $Stage"
+Write-Host "    zip:     $ZipPath"
+if ($SetupPath) { Write-Host "    setup:   $SetupPath" }

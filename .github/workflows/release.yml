@@ -51,6 +51,11 @@ jobs:
         with:
           node-version: "22"
 
+      # The installer is the artifact a user actually double-clicks; the zip is
+      # for people who would rather unpack it somewhere by hand.
+      - name: install Inno Setup
+        run: choco install innosetup --no-progress -y
+
       - name: package
         shell: pwsh
         env:
@@ -62,7 +67,7 @@ jobs:
           # falls back to Cargo.toml, so the two can never disagree silently.
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
           $node = $(if ($env:NODE_VERSION) { $env:NODE_VERSION } else { '22.20.0' })
-          $args = @('-NodeVersion', $node)
+          $args = @('-NodeVersion', $node, '-Install')
           # No input means "whatever packaging/pi-version.txt pins": a tag build
           # must not silently bundle a newer pi than the one CI ran the probes
           # against.
