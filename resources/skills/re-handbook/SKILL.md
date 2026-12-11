@@ -61,7 +61,7 @@ Windows（PowerShell）：
 
 ```powershell
 $tools = "java","jadx","apktool","adb","frida","python","7z","x64dbg","ida64","ghidraRun"
-foreach ($t in $tools) { "{0,-10} {1}" -f $t, ((Get-Command $t -ErrorAction SilentlyContinue).Source ?? "-") }
+foreach ($t in $tools) { $c = Get-Command $t -ErrorAction SilentlyContinue; "{0,-10} {1}" -f $t, $(if ($c) { $c.Source } else { "-" }) }
 java -version 2>&1 | Select-Object -First 1
 python -c "import frida;print('frida-python',frida.__version__)" 2>$null
 ```
