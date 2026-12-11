@@ -218,12 +218,21 @@ Theme, font density, panel widths, and the 人设 rows are stored in `<agentDir>
 2. **Bundled resources next to the executable**:
    ```text
    <exe_dir>/
-   ├── rift-agent(.exe)
+   ├── rift-agent.exe
    └── resources/                  # Also checks ../Resources/ (macOS .app bundle) and ../resources/
-       ├── node(.exe)              # Or node/node.exe (Windows), node/bin/node (Unix)
-       └── pi/
-           └── cli.js              # Bundled @mariozechner/pi-coding-agent CLI entrypoint
+       ├── node/
+       │   ├── node.exe            # Unix: node / node/bin/node / node/node
+       │   └── LICENSE.txt
+       └── pi/                     # the @earendil-works/pi-coding-agent package, nothing renamed
+           ├── package.json
+           ├── dist/bundle/cli.js  # the file the npm package declares as its `bin`
+           └── node_modules/       # its runtime dependencies
    ```
+   `pi` is then started as `resources/node/node.exe resources/pi/dist/bundle/cli.js …`.
+   `BUNDLED_CLI_CANDIDATES` also accepts a hand-assembled `pi/cli.js` and the
+   unbundled `pi/dist/cli.js`, in that order, because a packaged install and a
+   hand-copied one should not need different code.
+
 3. **System `PATH`**: Falls back to `pi` (`pi.cmd`, `pi.exe`, `pi.bat`, `pi` on Windows; `pi` on Unix).
 
 ## Build & Run
@@ -264,10 +273,39 @@ in CI at both the version this repo was built against (1.7.0) and `latest`,
 because the client spawns whatever pi the user has. `.github/workflows/ci.yml`
 runs all of the above on every push and PR.
 
-### Release Build
+### Release Build (Windows)
 
-```bash
-cargo build --release
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging/package-windows.ps1 -SelfTest
 ```
 
-The compiled binary is written to `target/release/rift-agent` (or `target/release/rift-agent.exe` on Windows). Place the `resources/` directory alongside the binary to distribute a self-contained bundle.
+One command: `cargo build --release`, fetch the pinned node and the pinned `pi`,
+assemble `dist/Rift-Agent-<version>-win-x64/`, zip it, write
+`dist/SHA256SUMS.txt`, then unzip the result elsewhere and start it. Roughly
+225 MB on disk, 75 MB zipped.
+
+| parameter | default | meaning |
+| --- | --- | --- |
+| `-Version` | `Cargo.toml` | folder and zip name; the GitHub workflow passes the tag |
+| `-PiVersion` | `latest` | `@earendil-works/pi-coding-agent` to bundle |
+| `-NodeVersion` | `22.20.0` | exact node release; checked against pi's `engines.node` |
+| `-OutDir` | `dist` | where the folder, the zip and the sums land |
+| `-WorkDir` | `target/packaging` | downloads and the npm temp tree, never `%TEMP%` |
+| `-SkipBuild` | off | reuse an existing `target/release/rift-agent.exe` |
+| `-SelfTest` | off | run the packaged exe and assert which pi it started |
+
+The `-SelfTest` step exists because a package that forgot `resources/pi` would
+still run on the machine that built it — silently borrowing the developer's
+global `pi` from `PATH`. The test starts the unpacked exe with a throwaway
+`PI_CODING_AGENT_DIR`, reads the `node.exe` child's command line, and fails
+unless it points inside the extracted folder; it then closes the window and
+fails on a non-zero exit or a surviving child process.
+
+Personas, the `/rift` extension and the handbook are compiled into the exe with
+`include_str!`, so they need no files at runtime; only node and pi sit on disk.
+
+### Continuous packaging
+
+`.github/workflows/release.yml` packages on any `v*` tag (attaching the zip to
+the GitHub release) and on manual dispatch, where `pi_version`, `node_version`
+and `self_test` can be overridden.

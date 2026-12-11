@@ -1,0 +1,88 @@
+# Packaging is a job of its own because it is the only thing that produces what
+# a user actually downloads: `cargo build --release` alone yields an exe with no
+# node and no pi, which is why a release that skips this step only appears to
+# work — it borrows the builder's global `pi` from PATH.
+#
+# A `v*` tag packages and attaches the zip to the GitHub release. Manual
+# dispatch packages without releasing, so a broken bundle can be inspected
+# before it is published.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      pi_version:
+        description: pi to bundle (`latest` follows npm)
+        default: latest
+      node_version:
+        description: node release to bundle (must satisfy pi's engines.node)
+        default: "22.20.0"
+      self_test:
+        description: start the packaged exe and check which pi it started
+        type: choice
+        options: ["true", "false"]
+        default: "true"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: windows package
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # This node only provides npm: the node that ends up *inside* the package
+      # is downloaded by the script at the requested -NodeVersion, so the
+      # bundle does not depend on what the runner image ships.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: package
+        shell: pwsh
+        env:
+          PI_VERSION: ${{ inputs.pi_version }}
+          NODE_VERSION: ${{ inputs.node_version }}
+          SELF_TEST: ${{ inputs.self_test }}
+        run: |
+          # On a tag the version comes from the tag; on dispatch the script
+          # falls back to Cargo.toml, so the two can never disagree silently.
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
+          $pi = $(if ($env:PI_VERSION) { $env:PI_VERSION } else { 'latest' })
+          $node = $(if ($env:NODE_VERSION) { $env:NODE_VERSION } else { '22.20.0' })
+          $args = @('-PiVersion', $pi, '-NodeVersion', $node)
+          if ($version) { $args += @('-Version', $version) }
+          if ($env:SELF_TEST -ne 'false') { $args += '-SelfTest' }
+          Write-Host "packaging version='$version' pi=$pi node=$node self_test=$($env:SELF_TEST)"
+          ./packaging/package-windows.ps1 @args
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rift-Agent-windows-x64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
