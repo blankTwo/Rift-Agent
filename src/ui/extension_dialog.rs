@@ -1,7 +1,8 @@
 use gpui_kit::component::{
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     Icon, IconName, Sizable,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::glass::{glass_button, glass_emphasis, GLASS_GAP};
@@ -76,6 +77,7 @@ pub enum ExtensionDialogAction {
 pub fn render_extension_dialog<V: 'static>(
     dialog: &ActiveExtensionDialog,
     input_state: &Entity<InputState>,
+    editor_state: &Entity<TextareaState>,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, ExtensionDialogAction, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
@@ -114,6 +116,10 @@ pub fn render_extension_dialog<V: 'static>(
                 .occlude()
                 .w(px(460.0))
                 .max_w(px(540.0))
+                // A request can carry any number of options or a long message.
+                // Without a ceiling the card grew past the window and the
+                // footer buttons — the only way to answer — went off screen.
+                .max_h(px(560.0))
                 .rounded(radius_xl())
                 .bg(palette.elevated_bg)
                 .border_1()
@@ -197,52 +203,62 @@ pub fn render_extension_dialog<V: 'static>(
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().p_5().flex().flex_col().gap_2().children(
-                                options.iter().enumerate().map(|(idx, opt)| {
-                                    let opt_val = opt.clone();
-                                    let id_for_opt = req_id.clone();
-                                    let on_pick = on_action.clone();
-                                    div()
-                                        .id(("ext-select-opt", idx))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .px_3p5()
-                                        .py_2p5()
-                                        .rounded(radius_md())
-                                        .bg(palette.card_bg)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .text_sm()
-                                        .text_color(palette.text_primary)
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .hover(|s| {
-                                            s.bg(palette.selected_bg)
-                                                .border_color(palette.focus_border)
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_pick(
-                                                this,
-                                                ExtensionDialogAction::SelectOption {
-                                                    id: id_for_opt.clone(),
-                                                    value: opt_val.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(opt.clone())
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("选择"),
-                                        )
-                                }),
-                            ))
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .id("ext-select-options")
+                                    .p_5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .children(options.iter().enumerate().map(|(idx, opt)| {
+                                        let opt_val = opt.clone();
+                                        let id_for_opt = req_id.clone();
+                                        let on_pick = on_action.clone();
+                                        div()
+                                            .id(("ext-select-opt", idx))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_3p5()
+                                            .py_2p5()
+                                            .rounded(radius_md())
+                                            .bg(palette.card_bg)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .text_sm()
+                                            .text_color(palette.text_primary)
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .hover(|s| {
+                                                s.bg(palette.selected_bg)
+                                                    .border_color(palette.focus_border)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_pick(
+                                                    this,
+                                                    ExtensionDialogAction::SelectOption {
+                                                        id: id_for_opt.clone(),
+                                                        value: opt_val.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(opt.clone())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child("选择"),
+                                            )
+                                    })),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -371,7 +387,24 @@ pub fn render_extension_dialog<V: 'static>(
                                         .bg(palette.input_bg)
                                         .border_1()
                                         .border_color(palette.border_strong)
-                                        .child(Input::new(input_state).appearance(false)),
+                                        // `editor` is the multi-line kind: a
+                                        // one-line input hid the newlines the
+                                        // extension sent and could not produce
+                                        // any of its own.
+                                        .when(
+                                            matches!(dialog, ActiveExtensionDialog::Editor { .. }),
+                                            |el| {
+                                                el.child(
+                                                    Textarea::new(editor_state).appearance(false),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            matches!(dialog, ActiveExtensionDialog::Input { .. }),
+                                            |el| {
+                                                el.child(Input::new(input_state).appearance(false))
+                                            },
+                                        ),
                                 ),
                             )
                             .child(
@@ -385,12 +418,13 @@ pub fn render_extension_dialog<V: 'static>(
                                     .bg(palette.sidebar_bg)
                                     .border_t_1()
                                     .border_color(palette.border_subtle)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child("填写完成后点击提交"),
-                                    )
+                                    .child(div().text_xs().text_color(palette.text_muted).child(
+                                        if matches!(dialog, ActiveExtensionDialog::Editor { .. }) {
+                                            "Enter 换行，Ctrl+Enter 提交"
+                                        } else {
+                                            "填写完成后点击提交"
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .flex()

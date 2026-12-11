@@ -221,6 +221,7 @@ pub struct RiftAgentApp {
     composer_input: Entity<TextareaState>,
     composer_suggestion_index: usize,
     extension_input: Entity<InputState>,
+    extension_editor_input: Entity<TextareaState>,
     command_palette_open: bool,
     command_palette_input: Entity<InputState>,
     command_palette_selected_index: usize,
@@ -328,6 +329,14 @@ impl RiftAgentApp {
                 .submit_on_enter(true)
         });
         let extension_input = cx.new(|cx| InputState::new(window, cx));
+        // `editor` requests carry multi-line text (a plan, a diff, a file body).
+        // A one-line `InputState` collapsed the newlines: the user could not see
+        // what they were editing and submitting sent a single run-on line.
+        let extension_editor_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 12)
+                .placeholder("Ctrl+Enter 提交")
+        });
         let command_palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索命令、设置或会话..."));
         let model_picker_search_input =
@@ -398,18 +407,43 @@ impl RiftAgentApp {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
+                // Only the single-line `input` kind: plain Enter must submit
+                // there. `editor` uses the textarea below, where Enter is a
+                // newline.
                 InputEvent::PressEnter { shift, .. } if !shift => {
                     let id = this
                         .active_tab()
                         .active_extension_dialog
                         .as_ref()
-                        .filter(|dialog| {
-                            matches!(
-                                dialog,
-                                ActiveExtensionDialog::Input { .. }
-                                    | ActiveExtensionDialog::Editor { .. }
-                            )
-                        })
+                        .filter(|dialog| matches!(dialog, ActiveExtensionDialog::Input { .. }))
+                        .map(|dialog| dialog.request_id().to_string());
+                    if let Some(id) = id {
+                        this.handle_extension_dialog_action(
+                            ExtensionDialogAction::SubmitInput { id },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &extension_editor_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                // Ctrl/Cmd+Enter submits; plain Enter is a newline, which is the
+                // whole point of an `editor` request.
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    let id = this
+                        .active_tab()
+                        .active_extension_dialog
+                        .as_ref()
+                        .filter(|dialog| matches!(dialog, ActiveExtensionDialog::Editor { .. }))
                         .map(|dialog| dialog.request_id().to_string());
                     if let Some(id) = id {
                         this.handle_extension_dialog_action(
@@ -493,6 +527,7 @@ impl RiftAgentApp {
             composer_suggestion_index: 0,
             chat_scroll_handle: ScrollHandle::new(),
             extension_input,
+            extension_editor_input,
             command_palette_open: false,
             command_palette_input,
             command_palette_selected_index: 0,
@@ -2496,7 +2531,17 @@ impl RiftAgentApp {
                 ExtensionUiResponse::confirm(id, confirmed)
             }
             ExtensionDialogAction::SubmitInput { id } => {
-                let val = self.extension_input.read(cx).value().to_string();
+                let is_editor = self
+                    .active_tab()
+                    .active_extension_dialog
+                    .as_ref()
+                    .map(|dialog| matches!(dialog, ActiveExtensionDialog::Editor { .. }))
+                    .unwrap_or(false);
+                let val = if is_editor {
+                    self.extension_editor_input.read(cx).value().to_string()
+                } else {
+                    self.extension_input.read(cx).value().to_string()
+                };
                 ExtensionUiResponse::value(id, val)
             }
             ExtensionDialogAction::Cancel { id } => ExtensionUiResponse::cancel(id),
@@ -2506,6 +2551,9 @@ impl RiftAgentApp {
         // all of them must leave the shared buffer empty: a leftover answer from
         // one request would be submitted to an unrelated one.
         self.extension_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.extension_editor_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
 
@@ -4684,6 +4732,7 @@ impl RiftAgentApp {
         let applied = self.extension_seed_applied.clone();
         let mut next_applied: Option<String> = None;
         let mut seed: Option<ExtensionSeed> = None;
+        let mut multiline = false;
         {
             let Some(tab) = self.tab_by_id_mut(&active_id) else {
                 return;
@@ -4693,6 +4742,10 @@ impl RiftAgentApp {
                 .as_ref()
                 .map(|dialog| dialog.request_id().to_string())
             {
+                multiline = matches!(
+                    tab.active_extension_dialog,
+                    Some(ActiveExtensionDialog::Editor { .. })
+                );
                 let key = format!("{active_id}\u{0}{ident}");
                 seed = tab.extension_seed.take();
                 if seed.is_none() && applied.as_deref() != Some(key.as_str()) {
@@ -4713,14 +4766,22 @@ impl RiftAgentApp {
             self.extension_seed_applied = next_applied;
         }
         if let Some(seed) = seed {
-            self.extension_input.update(cx, |state, cx| {
-                state.set_placeholder(seed.placeholder, window, cx);
-                state.set_value(seed.value, window, cx);
-                // The dialog is the only thing on screen; leaving the caret in
-                // the composer behind it sends the user's typing into a box they
-                // cannot see.
-                state.focus(window, cx);
-            });
+            // The dialog is the only thing on screen; leaving the caret in the
+            // composer behind it sends the user's typing into a box they cannot
+            // see.
+            if multiline {
+                self.extension_editor_input.update(cx, |state, cx| {
+                    state.set_placeholder(seed.placeholder, window, cx);
+                    state.set_value(seed.value, window, cx);
+                    state.focus(window, cx);
+                });
+            } else {
+                self.extension_input.update(cx, |state, cx| {
+                    state.set_placeholder(seed.placeholder, window, cx);
+                    state.set_value(seed.value, window, cx);
+                    state.focus(window, cx);
+                });
+            }
         }
     }
 }
@@ -5303,6 +5364,7 @@ impl Render for RiftAgentApp {
                 this.child(render_extension_dialog(
                     dialog,
                     &self.extension_input,
+                    &self.extension_editor_input,
                     cx,
                     Self::handle_extension_dialog_action,
                 ))
