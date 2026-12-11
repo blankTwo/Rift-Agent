@@ -205,13 +205,23 @@ fn pathext() -> Vec<String> {
     if !cfg!(windows) {
         return vec![String::new()];
     }
-    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-    let mut exts = vec![String::new()];
-    for ext in raw.split(';') {
-        let ext = ext.trim();
-        if !ext.is_empty() {
-            exts.push(ext.to_string());
-        }
+    pathext_from(&std::env::var("PATHEXT").unwrap_or_default())
+}
+
+/// Parse a `PATHEXT` value.
+///
+/// A blank or all-separators value would otherwise leave nothing to try, and
+/// then `jadx.bat` on PATH would look like a missing tool: fall back to the
+/// value Windows itself defaults to.
+fn pathext_from(raw: &str) -> Vec<String> {
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(str::to_string)
+        .collect();
+    if exts.is_empty() {
+        exts.extend([".COM", ".EXE", ".BAT", ".CMD"].map(str::to_string));
     }
     exts
 }
@@ -227,10 +237,21 @@ pub fn find_in(path_var: &str, names: &[&str]) -> Option<PathBuf> {
             continue;
         }
         for name in names {
-            for ext in &exts {
-                let candidate = dir.join(format!("{name}{ext}"));
+            // On Windows, an extensionless file (e.g. a POSIX `jadx` shell
+            // script shipped beside `jadx.bat`) is not runnable by itself;
+            // only match a bare `name` when it already carries an extension.
+            if !cfg!(windows) || name.contains('.') {
+                let candidate = dir.join(name);
                 if candidate.is_file() {
                     return Some(candidate);
+                }
+            }
+            if cfg!(windows) && !name.contains('.') {
+                for ext in &exts {
+                    let candidate = dir.join(format!("{name}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -399,6 +420,51 @@ mod tests {
         // resolves it case-insensitively, and so do we.
         let name = hit.file_name().unwrap().to_string_lossy().to_lowercase();
         assert_eq!(name, if cfg!(windows) { "jadx.bat" } else { "jadx" });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extensionless_unix_script_is_not_treated_as_runnable_on_windows() {
+        let dir = TempDir::new("unix-script");
+        // Many Java/CLI zip releases (jadx, apktool) ship an extensionless
+        // POSIX script; without a `.bat`/`.exe` twin, Windows cannot run it.
+        touch(&dir.0, "jadx");
+        assert!(scan_with_dirs(&[&dir.0], &["jadx"]).is_none());
+        touch(&dir.0, "jadx.bat");
+        let hit = scan_with_dirs(&[&dir.0], &["jadx"]).expect("jadx.bat is runnable");
+        assert_eq!(
+            hit.file_name().unwrap().to_string_lossy().to_lowercase(),
+            "jadx.bat"
+        );
+    }
+
+    #[test]
+    fn a_blank_pathext_still_offers_the_usual_extensions() {
+        // `PATHEXT` set to something empty is a real Windows state (some
+        // installers clobber it). Nothing to try would mean "no tool found".
+        assert_eq!(
+            pathext_from(""),
+            vec![".COM", ".EXE", ".BAT", ".CMD"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pathext_from(" ; "), pathext_from(""));
+        assert_eq!(
+            pathext_from(" .EXE ; .CMD "),
+            vec![".EXE", ".CMD"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_name_that_already_carries_its_extension_is_matched_as_is() {
+        let dir = TempDir::new("dotted");
+        touch(&dir.0, "die.exe");
+        let hit = scan_with_dirs(&[&dir.0], &["die.exe"]).expect("die.exe is on PATH");
+        assert_eq!(hit.file_name().unwrap().to_string_lossy(), "die.exe");
     }
 
     #[test]
