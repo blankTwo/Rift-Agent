@@ -2159,15 +2159,34 @@ const TRUST_REQUIRING_PROJECT_ENTRIES: [&str; 7] = [
 ];
 
 /// 项目路径比较：`trust.json` 里的键是 pi 自己写下的绝对路径，大小写和分隔符
-/// 都可能与调用方手里的那串不同（Windows 上同一目录能存成两种大小写）。
+/// 都可能与调用方手里的那串不同（Windows 上同一目录能存成两种大小写，且
+/// `canonicalize` 可能带 `\\?\` 前缀）。
 fn same_project_path(a: &str, b: &str) -> bool {
-    let norm = |raw: &str| {
-        raw.trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
+    normalize_project_path(a) == normalize_project_path(b)
+}
+
+/// 统一分隔符、去掉 `canonicalize` 的 `\\?\` / `\\?\UNC\` 前缀，再按平台决定
+/// 要不要折叠大小写。
+///
+/// 前缀必须在统一分隔符之后才认：调用方可能给 `//?/C:/x`，也可能给
+/// `\\?\C:\x`，而它们是同一个目录。
+fn normalize_project_path(raw: &str) -> String {
+    let unified = raw.trim().replace('/', "\\");
+    let verbatim_unc = "\\\\?\\UNC\\";
+    let verbatim = "\\\\?\\";
+    let unprefixed = if let Some(rest) = unified.strip_prefix(verbatim_unc) {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = unified.strip_prefix(verbatim) {
+        rest.to_string()
+    } else {
+        unified
     };
-    norm(a) == norm(b)
+    let stripped = unprefixed.trim_end_matches('\\');
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
 }
 
 /// `<cwd>/.pi` 里有没有需要授权才生效的东西。
@@ -2678,6 +2697,31 @@ mod tests {
         let other = dir.path().join("other");
         fs::create_dir_all(&other).unwrap();
         assert_eq!(project_trust_decision(&agent, &other), None);
+    }
+
+    #[test]
+    fn a_verbatim_path_is_the_same_project() {
+        // `canonicalize` can hand us `\\?\C:\Work\App` while pi stored the
+        // plain path; treating them as two projects makes a trusted folder ask
+        // to be trusted again.
+        assert!(same_project_path(r"\\?\C:\Work\App", r"C:\Work\App"));
+        assert!(same_project_path("C:/Work/App/", r"C:\Work\App"));
+        assert!(same_project_path("//?/C:/Work/App", r"C:\Work\App"));
+        // A canonicalized share becomes `\\?\UNC\srv\share`,
+        // while pi stored the plain spelling of the same folder.
+        assert!(same_project_path(
+            r"\\?\UNC\srv\share\proj",
+            r"\\srv\share\proj"
+        ));
+        assert!(!same_project_path(r"C:\Work\App", r"C:\Work\Other"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_are_compared_without_case() {
+        // The same folder reaches us as `C:\Work` from one API and `c:\work`
+        // from another; only Windows folds case.
+        assert!(same_project_path(r"C:\Work\App", r"c:\work\app"));
     }
 
     #[test]
