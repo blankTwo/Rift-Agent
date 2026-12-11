@@ -29,7 +29,8 @@ use crate::rpc::{
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
 use crate::ui::chat_view::{
-    render_chat_view, ChatAction, ChatItem, ChatViewProps, ThinkingBlock, ToolCallItem, ToolStatus,
+    next_chat_follow, render_chat_view, ChatAction, ChatItem, ChatViewProps, ThinkingBlock,
+    ToolCallItem, ToolStatus,
 };
 use crate::ui::close_dialog::{render_close_dialog, CloseDialogAction};
 use crate::ui::composer::{
@@ -370,6 +371,14 @@ pub struct RiftAgentApp {
     status_toast: Option<(String, bool)>,
     prism_phase: f32,
     chat_scroll_handle: ScrollHandle,
+    /// Tab whose offset currently lives in `chat_scroll_handle`.
+    chat_scroll_tab: Option<String>,
+    /// Per-tab offset and follow flag, so a switch does not reuse another tab's pin.
+    chat_scroll_memory: HashMap<String, (f32, bool)>,
+    chat_follow_bottom: bool,
+    /// A send or jump-to-bottom asked to pin; keep following until that lands.
+    chat_pin_follow: bool,
+    chat_scroll_last_offset: f32,
     /// Fork candidates for the command palette, refreshed from `get_fork_messages`.
     fork_points: Vec<CommandPaletteForkPoint>,
     /// Last user interaction; keeps the prism animation ticking for a moment.
@@ -600,6 +609,11 @@ impl RiftAgentApp {
             composer_input,
             composer_suggestion_index: 0,
             chat_scroll_handle: ScrollHandle::new(),
+            chat_scroll_tab: None,
+            chat_scroll_memory: HashMap::new(),
+            chat_follow_bottom: false,
+            chat_pin_follow: false,
+            chat_scroll_last_offset: 0.0,
             extension_input,
             extension_editor_input,
             command_palette_open: false,
@@ -2587,6 +2601,8 @@ impl RiftAgentApp {
                 return;
             }
             ChatAction::ScrollToBottom => {
+                self.chat_follow_bottom = true;
+                self.chat_pin_follow = true;
                 self.chat_scroll_handle.scroll_to_bottom();
             }
         }
@@ -2965,6 +2981,8 @@ impl RiftAgentApp {
                 is_error: true,
             });
         }
+        self.chat_follow_bottom = true;
+        self.chat_pin_follow = true;
         self.chat_scroll_handle.scroll_to_bottom();
         cx.notify();
     }
@@ -5270,9 +5288,60 @@ impl RiftAgentApp {
     }
 }
 
+impl RiftAgentApp {
+    fn sync_chat_scroll(&mut self) {
+        let active = self.active_tab_id.clone();
+        if self.chat_scroll_tab.as_deref() != Some(active.as_str()) {
+            if let Some(prev) = self.chat_scroll_tab.clone() {
+                self.chat_scroll_memory.insert(
+                    prev,
+                    (
+                        f32::from(self.chat_scroll_handle.offset().y),
+                        self.chat_follow_bottom,
+                    ),
+                );
+            }
+            if let Some(&(offset_y, follow)) = self.chat_scroll_memory.get(&active) {
+                let mut offset = self.chat_scroll_handle.offset();
+                offset.y = px(offset_y);
+                self.chat_scroll_handle.set_offset(offset);
+                self.chat_follow_bottom = follow;
+                self.chat_pin_follow = follow;
+            } else {
+                self.chat_scroll_handle.set_offset(point(px(0.), px(0.)));
+                self.chat_follow_bottom = false;
+                self.chat_pin_follow = false;
+            }
+            self.chat_scroll_tab = Some(active);
+            self.chat_scroll_last_offset = f32::from(self.chat_scroll_handle.offset().y);
+            if self.chat_follow_bottom {
+                self.chat_scroll_handle.scroll_to_bottom();
+            }
+            return;
+        }
+
+        let offset_y = f32::from(self.chat_scroll_handle.offset().y);
+        let max_y = f32::from(self.chat_scroll_handle.max_offset().y);
+        let (follow, pin_pending) = next_chat_follow(
+            self.chat_follow_bottom,
+            self.chat_pin_follow,
+            self.chat_scroll_last_offset,
+            offset_y,
+            max_y,
+        );
+        self.chat_follow_bottom = follow;
+        self.chat_pin_follow = pin_pending;
+        self.chat_scroll_last_offset = offset_y;
+        if self.chat_follow_bottom {
+            self.chat_scroll_handle.scroll_to_bottom();
+        }
+    }
+}
+
 impl Render for RiftAgentApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_extension_seed(window, cx);
+        self.sync_chat_scroll();
         let palette = PiPalette::from_app(cx);
         let active_tab = self.active_tab();
         let active_session_path = active_tab

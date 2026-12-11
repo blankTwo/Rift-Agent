@@ -1938,9 +1938,95 @@ fn render_inline_markdown(
     styled
 }
 
+/// Distance from the bottom, in pixels, that still counts as pinned.
+/// GPUI stores the offset as a negative distance from the top, so the gap is
+/// `max_y + offset_y`.
+pub(crate) const CHAT_BOTTOM_SLACK: f32 = 8.0;
+
+pub(crate) fn chat_at_bottom(offset_y: f32, max_y: f32) -> bool {
+    max_y <= 1.0 || (max_y + offset_y) <= CHAT_BOTTOM_SLACK
+}
+
+/// Decide whether the chat should keep following the bottom.
+///
+/// Content growth leaves the offset where it is, so an unchanged offset must
+/// not drop follow. A user scroll, including a scrollbar drag, changes the
+/// offset: leaving the bottom stops following, and landing on the bottom
+/// starts it again. A programmatic pin keeps following until that pin lands.
+pub(crate) fn next_chat_follow(
+    follow: bool,
+    pin_pending: bool,
+    last_offset: f32,
+    offset_y: f32,
+    max_y: f32,
+) -> (bool, bool) {
+    let at_bottom = chat_at_bottom(offset_y, max_y);
+    if pin_pending {
+        return (true, !at_bottom);
+    }
+    let moved = (offset_y - last_offset).abs() > 0.5;
+    let next = if moved {
+        at_bottom
+    } else if !follow && max_y > 1.0 && at_bottom {
+        true
+    } else {
+        follow
+    };
+    (next, false)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_inline_spans, parse_markdown_blocks, InlineKind, MarkdownBlock};
+    use super::{
+        next_chat_follow, parse_inline_spans, parse_markdown_blocks, InlineKind, MarkdownBlock,
+    };
+
+    #[test]
+    fn scrolling_up_during_growth_stops_following_and_stays_put() {
+        // The user was following, then the offset moved upward.
+        let (follow, pending) = next_chat_follow(true, false, -900.0, -640.0, 900.0);
+        assert!(!follow);
+        assert!(!pending);
+
+        // Later tokens grow the content. The offset stays where the user left it,
+        // so follow must remain off instead of treating the growth as a return.
+        let (follow, _) = next_chat_follow(follow, false, -640.0, -640.0, 1280.0);
+        assert!(!follow);
+    }
+
+    #[test]
+    fn growth_while_pinned_keeps_following() {
+        let (follow, _) = next_chat_follow(true, false, -900.0, -900.0, 1180.0);
+        assert!(follow);
+    }
+
+    #[test]
+    fn returning_to_the_bottom_resumes_following() {
+        let (follow, _) = next_chat_follow(false, false, -640.0, -1272.0, 1280.0);
+        assert!(follow);
+    }
+
+    #[test]
+    fn a_programmatic_pin_keeps_following_until_it_lands() {
+        let (follow, pending) = next_chat_follow(false, true, -640.0, -640.0, 1280.0);
+        assert!(follow);
+        assert!(pending);
+
+        let (follow, pending) = next_chat_follow(follow, pending, -640.0, -1280.0, 1280.0);
+        assert!(follow);
+        assert!(!pending);
+    }
+
+    #[test]
+    fn sitting_at_the_bottom_starts_following() {
+        let (follow, _) = next_chat_follow(false, false, -500.0, -500.0, 500.0);
+        assert!(follow);
+
+        // An unmeasured view reports a zero max. That must not start following,
+        // or a session that later lays out at the top would jump to the bottom.
+        let (follow, _) = next_chat_follow(false, false, 0.0, 0.0, 0.0);
+        assert!(!follow);
+    }
 
     #[test]
     fn parses_blocks_headings_lists_quotes_hr_and_code() {
