@@ -144,6 +144,9 @@ pub struct McpServerEntry {
     pub source_path: PathBuf,
     /// A project entry that only overrides `enabled` / `exposure` of a global server.
     pub overridden: bool,
+    /// The file named `enabled` at all. Absent means "inherit the global value"
+    /// for a project override, which is not the same as `true`.
+    pub enabled_explicit: bool,
 }
 
 impl Default for McpServerEntry {
@@ -161,6 +164,7 @@ impl Default for McpServerEntry {
             scope: ResourceScope::Global,
             source_path: PathBuf::new(),
             overridden: false,
+            enabled_explicit: false,
         }
     }
 }
@@ -963,10 +967,8 @@ pub fn load_mcp_servers_at(path: &Path, scope: ResourceScope) -> Result<Vec<McpS
         env_keys.sort();
         let exposure = read_non_empty_str(entry_obj, "exposure");
         // Matches Pi SDK semantics: absent `enabled` means enabled (`enabled !== false`).
-        let enabled = entry_obj
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let enabled_raw = entry_obj.get("enabled").and_then(Value::as_bool);
+        let enabled = enabled_raw.unwrap_or(true);
         // A project entry without `command` or `url` can only override a global server.
         let overridden = scope == ResourceScope::Project && command.is_none() && url.is_none();
 
@@ -983,6 +985,7 @@ pub fn load_mcp_servers_at(path: &Path, scope: ResourceScope) -> Result<Vec<McpS
             scope,
             source_path: path.to_path_buf(),
             overridden,
+            enabled_explicit: enabled_raw.is_some(),
         });
     }
 
@@ -1003,11 +1006,24 @@ pub fn load_mcp_servers_scoped_in(agent_dir: &Path, cwd: &Path) -> Vec<McpServer
 
     for entry in project {
         match servers.iter().position(|base| base.name == entry.name) {
+            // A project entry that names a command or a URL is the whole
+            // definition — pi runs that one. Merging it onto the global entry
+            // kept the global command line, so the detail pane described a
+            // server nobody was running (and could show a stdio command next to
+            // the project's URL).
+            Some(index) if !entry.overridden => servers[index] = entry,
             Some(index) => {
                 let base = &servers[index];
                 servers[index] = McpServerEntry {
                     name: entry.name,
-                    enabled: entry.enabled,
+                    // No `enabled` in the project file means "inherit", not
+                    // "on": a project entry that only tweaks `exposure` used to
+                    // silently re-enable a server disabled globally.
+                    enabled: if entry.enabled_explicit {
+                        entry.enabled
+                    } else {
+                        base.enabled
+                    },
                     exposure: entry.exposure.or_else(|| base.exposure.clone()),
                     scope: ResourceScope::Project,
                     source_path: project_path.clone(),
@@ -2457,6 +2473,58 @@ mod tests {
         assert_eq!(local.scope, ResourceScope::Project);
         assert!(!local.overridden);
         assert_eq!(local.command_line().as_deref(), Some("local-mcp"));
+    }
+
+    #[test]
+    fn a_project_entry_that_names_a_command_replaces_the_global_one() {
+        let agent_dir = TempDir::new("mcp-replace-agent");
+        let cwd_dir = TempDir::new("mcp-replace-cwd");
+        fs::write(
+            agent_dir.path().join(MCP_FILE),
+            r#"{"mcpServers": {"fs": {"command": "global-fs", "args": ["--global"]}}}"#,
+        )
+        .unwrap();
+        let project_dir = cwd_dir.path().join(DEFAULT_CONFIG_DIR);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(MCP_FILE),
+            r#"{"mcpServers": {"fs": {"command": "local-fs", "args": ["--project"]}}}"#,
+        )
+        .unwrap();
+
+        let servers = load_mcp_servers_scoped_in(agent_dir.path(), cwd_dir.path());
+        assert_eq!(servers.len(), 1);
+        let fs = &servers[0];
+        // pi spawns the project's command; showing the global one described a
+        // server that is not running.
+        assert_eq!(fs.command_line().as_deref(), Some("local-fs --project"));
+        assert_eq!(fs.scope, ResourceScope::Project);
+        assert!(!fs.overridden);
+    }
+
+    #[test]
+    fn a_project_entry_that_only_sets_exposure_inherits_the_global_enabled() {
+        let agent_dir = TempDir::new("mcp-inherit-agent");
+        let cwd_dir = TempDir::new("mcp-inherit-cwd");
+        fs::write(
+            agent_dir.path().join(MCP_FILE),
+            r#"{"mcpServers": {"fs": {"command": "fs-mcp", "enabled": false}}}"#,
+        )
+        .unwrap();
+        let project_dir = cwd_dir.path().join(DEFAULT_CONFIG_DIR);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(MCP_FILE),
+            r#"{"mcpServers": {"fs": {"exposure": "direct"}}}"#,
+        )
+        .unwrap();
+
+        let servers = load_mcp_servers_scoped_in(agent_dir.path(), cwd_dir.path());
+        let fs = servers.iter().find(|s| s.name == "fs").unwrap();
+        // Absent `enabled` in the project file means "inherit", not "on".
+        assert!(!fs.enabled);
+        assert_eq!(fs.exposure_label(), "direct");
+        assert_eq!(fs.command.as_deref(), Some("fs-mcp"));
     }
 
     #[test]
