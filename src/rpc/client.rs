@@ -36,6 +36,19 @@ pub enum RpcClientError {
     Disconnected,
 }
 
+impl RpcClientError {
+    /// The message pi itself produced, without this client's framing.
+    ///
+    /// Callers that need to react to a specific refusal (a compaction of a
+    /// session that is too short, say) must not match on the wrapper text.
+    pub fn server_message(&self) -> Option<&str> {
+        match self {
+            Self::CommandFailed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for [`RpcClient`].
 #[derive(Debug, Clone)]
 pub struct RpcClientConfig {

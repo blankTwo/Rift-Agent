@@ -23,8 +23,8 @@ use crate::platform::tray::{self, TrayEvent};
 use crate::rpc::process::PiRuntime;
 use crate::rpc::{
     AgentEvent, AssistantMessageEvent, BashResult, ExtensionUiRequest, ExtensionUiResponse,
-    ForkMessagesData, ModelInfo, RpcClient, RpcClientConfig, RpcCommand, RpcNotification,
-    RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel, TreeData,
+    ForkMessagesData, ModelInfo, RpcClient, RpcClientConfig, RpcClientError, RpcCommand,
+    RpcNotification, RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel, TreeData,
 };
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
@@ -288,6 +288,17 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     // rules, or `C:/w` and `c:\w` would show up as two projects in the sidebar.
     pi_config::normalize_project_path(&a.to_string_lossy())
         == pi_config::normalize_project_path(&b.to_string_lossy())
+}
+
+/// pi declines a manual compaction when the session holds less than the recent
+/// tail it would keep -- there is nothing left to summarise. Red "压缩失败"
+/// for that is a lie: nothing failed, pi just had nothing to do.
+fn is_nothing_to_compact(err: &RpcClientError) -> bool {
+    err.server_message()
+        .map(|message| {
+            message.contains("session too small") || message.contains("Nothing to compact")
+        })
+        .unwrap_or(false)
 }
 
 /// Text a freshly requested extension dialog starts with.
@@ -2410,7 +2421,12 @@ impl RiftAgentApp {
                 AgentEvent::CompactionStart { .. } => {
                     tab.is_streaming = true;
                 }
-                AgentEvent::CompactionEnd { .. } => {
+                AgentEvent::CompactionEnd {
+                    reason,
+                    aborted,
+                    error_message,
+                    ..
+                } => {
                     // Same reset as every other terminal arm: a compaction that
                     // lands inside a thinking block would otherwise leave the
                     // timer running into the next turn's 已思考 Ns.
@@ -2418,7 +2434,18 @@ impl RiftAgentApp {
                     let id = tab.id.clone();
                     self.refresh_tab_stats(id.clone(), cx);
                     self.reload_tab_messages(id, cx);
-                    self.show_toast("上下文压缩完成", false, cx);
+                    // A manual compaction answers the request that asked for it,
+                    // token count included; a word from here as well would be the
+                    // same event reported twice.
+                    if reason != "manual" {
+                        match (aborted, error_message) {
+                            (true, _) => self.show_toast("上下文压缩已中断", false, cx),
+                            (false, Some(message)) => {
+                                self.show_toast(format!("自动压缩失败：{}", message), true, cx)
+                            }
+                            (false, None) => self.show_toast("上下文已自动压缩", false, cx),
+                        }
+                    }
                 }
                 AgentEvent::ThinkingLevelChanged { level } => {
                     tab.thinking_level = level;
@@ -3677,6 +3704,9 @@ impl RiftAgentApp {
                         );
                         app.refresh_tab_stats(tab_id.clone(), cx);
                         app.reload_tab_messages(tab_id, cx);
+                    }
+                    Err(err) if is_nothing_to_compact(&err) => {
+                        app.show_toast("会话还太短，pi 认为没有可压缩的内容", false, cx)
                     }
                     Err(err) => app.show_toast(format!("压缩失败：{}", err), true, cx),
                 });
@@ -7222,10 +7252,11 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::{
-        blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree,
+        blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree, is_nothing_to_compact,
         mark_running_tools_interrupted, parse_rift_status, same_folder, with_open_workspaces,
         RiftState, TabSession,
     };
+    use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
 
@@ -7538,6 +7569,22 @@ mod tests {
             blank_draft_for(std::slice::from_ref(&tab), dir.as_path()),
             Some(tab.id.clone())
         );
+    }
+
+    #[test]
+    fn a_session_too_short_to_compact_is_not_a_failure() {
+        let too_small = RpcClientError::CommandFailed {
+            command: "compact".to_string(),
+            message: "Nothing to compact (session too small)".to_string(),
+        };
+        assert!(is_nothing_to_compact(&too_small));
+        // Not the same thing as a compaction that really did fail.
+        let failed = RpcClientError::CommandFailed {
+            command: "compact".to_string(),
+            message: "summarisation provider rejected the request".to_string(),
+        };
+        assert!(!is_nothing_to_compact(&failed));
+        assert!(!is_nothing_to_compact(&RpcClientError::Disconnected));
     }
 
     #[test]
