@@ -296,7 +296,7 @@ pub struct RiftAgentApp {
     rift: crate::bundled_ext::RiftConfig,
     /// Bundled `re-handbook` skill pack (EXE/APK reverse engineering).
     re_handbook: bool,
-    /// `tab_id request_id` of the dialog the shared input buffer currently
+    /// `tab_id\0request_id` of the dialog the shared input buffer currently
     /// belongs to, so switching tabs (or opening a second dialog) re-seeds it
     /// instead of showing another request's text.
     extension_seed_applied: Option<String>,
