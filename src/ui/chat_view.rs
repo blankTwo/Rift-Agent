@@ -754,19 +754,19 @@ fn render_chat_item(
                 // seven-step turn is one line in a finished transcript.
                 .when(!steps.is_empty(), |this| {
                     this.child(
+                        // The whole line is a target, but the highlight is a pill
+                        // around the label: a fill across the row read as a table
+                        // row that had lost its columns, and it only appeared
+                        // under the pointer, so it looked like a glitch. The pill
+                        // hovers itself -- a group on the row does not reach it,
+                        // because the message already claims that slot.
                         div()
                             .id(("run-toggle", m_idx))
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(radius_md())
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .hover(|s| s.bg(palette.hover_bg))
                             .on_click(window.listener_for(entity, move |this, _, window, cx| {
                                 on_toggle_run(
                                     this,
@@ -776,26 +776,36 @@ fn render_chat_item(
                                 );
                             }))
                             .child(
-                                Icon::new(if *expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .xsmall()
-                                .text_color(palette.text_muted),
-                            )
-                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
-                                if *is_streaming {
-                                    palette.streaming_green
-                                } else {
-                                    palette.border_strong
-                                },
-                            ))
-                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .child(run_summary(steps, tool_count, elapsed)),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius_md())
+                                    .hover(|s| s.bg(palette.hover_bg))
+                                    .child(
+                                        Icon::new(if *expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(palette.text_muted),
+                                    )
+                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
+                                        if *is_streaming {
+                                            palette.streaming_green
+                                        } else {
+                                            palette.border_strong
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .child(run_summary(steps, tool_count, elapsed)),
+                                    ),
                             ),
                     )
                 })
