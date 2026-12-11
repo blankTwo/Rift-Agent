@@ -124,6 +124,9 @@ pub struct ChatViewProps<'a> {
     pub model_label: &'a str,
 }
 
+/// How much of a turn's thinking shows before it has to be asked for.
+const THINKING_PREVIEW_CHARS: usize = 320;
+
 const QUICK_PROMPTS: &[(&str, &str, &str)] = &[
     (
         "梳理代码架构",
@@ -625,103 +628,94 @@ fn render_chat_item(
                 .flex_col()
                 .gap_2p5()
                 .w_full()
-                // Collapsible Thinking accordion
+                // Thinking is prose, not a card. A bordered box per turn read
+                // as a second kind of tool step, so a long run looked like a
+                // stack of identical slabs: two boxes for every command.
                 .when_some(thinking.as_ref(), |this, tb| {
+                    if tb.text.is_empty() && !tb.is_streaming {
+                        return this;
+                    }
                     let label = if tb.is_streaming {
-                        "思考中...".to_string()
+                        "思考中".to_string()
                     } else if let Some(secs) = tb.duration_secs {
-                        format!("已思考 {:.1}s", secs)
+                        format!("思考了 {:.1} 秒", secs)
                     } else {
-                        "思考过程".to_string()
+                        "思考".to_string()
                     };
+                    // A turn can think for a thousand tokens; all of it pushes
+                    // the answer off screen, so the opening lines stand in
+                    // until somebody asks for the rest.
+                    let long = tb.text.chars().count() > THINKING_PREVIEW_CHARS;
+                    let shown: String = if tb.expanded || !long {
+                        tb.text.clone()
+                    } else {
+                        let mut cut: String =
+                            tb.text.chars().take(THINKING_PREVIEW_CHARS).collect();
+                        cut.push('\u{2026}');
+                        cut
+                    };
+                    let thinking_id = msg_id_thinking.clone();
 
                     this.child(
                         div()
                             .flex()
                             .flex_col()
-                            .rounded(radius_lg())
-                            .bg(palette.surface_subtle)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .overflow_hidden()
+                            .gap_1()
+                            .w_full()
                             .child(
                                 div()
-                                    .id(("thinking-toggle", m_idx))
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .px_3()
-                                    .py_2()
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .hover(|s| s.bg(palette.hover_bg))
-                                    .on_click(window.listener_for(
-                                        entity,
-                                        move |this, _, window, cx| {
-                                            on_toggle_thinking(
-                                                this,
-                                                ChatAction::ToggleThinking(msg_id_thinking.clone()),
-                                                window,
-                                                cx,
-                                            );
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
+                                        if tb.is_streaming {
+                                            palette.streaming_green
+                                        } else {
+                                            palette.border_strong
                                         },
                                     ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .text_xs()
-                                            .text_color(palette.text_secondary)
-                                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
-                                                if tb.is_streaming {
-                                                    palette.streaming_green
-                                                } else {
-                                                    palette.text_muted
-                                                },
-                                            ))
-                                            .child(
-                                                div().font_weight(FontWeight::MEDIUM).child(label),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(if tb.expanded { "收起" } else { "展开" })
-                                            .child(
-                                                Icon::new(if tb.expanded {
-                                                    IconName::ChevronDown
-                                                } else {
-                                                    IconName::ChevronRight
+                                    .child(div().child(label))
+                                    .when(long, |this| {
+                                        this.child(
+                                            div()
+                                                .id(("thinking-toggle", m_idx))
+                                                .px_1()
+                                                .rounded(radius_sm())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.hover_bg))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
                                                 })
-                                                .xsmall(),
-                                            ),
-                                    ),
+                                                .on_click(window.listener_for(
+                                                    entity,
+                                                    move |this, _, window, cx| {
+                                                        on_toggle_thinking(
+                                                            this,
+                                                            ChatAction::ToggleThinking(
+                                                                thinking_id.clone(),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(if tb.expanded {
+                                                    "收起"
+                                                } else {
+                                                    "展开"
+                                                }),
+                                        )
+                                    }),
                             )
-                            .when(tb.expanded && !tb.text.is_empty(), |this| {
+                            .when(!shown.is_empty(), |this| {
                                 this.child(
                                     div()
-                                        .px_3p5()
-                                        .py_2p5()
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
-                                        .bg(palette.card_bg)
-                                        .child(
-                                            div()
-                                                .pl_3()
-                                                .border_l_2()
-                                                .border_color(palette.border_strong)
-                                                .text_xs()
-                                                .line_height(relative(1.6))
-                                                .text_color(palette.text_secondary)
-                                                .child(tb.text.clone()),
-                                        ),
+                                        .text_xs()
+                                        .line_height(relative(1.65))
+                                        .text_color(palette.text_secondary)
+                                        .child(shown),
                                 )
                             }),
                     )
@@ -924,11 +918,7 @@ fn render_tool_call_card(
     div()
         .flex()
         .flex_col()
-        .rounded(radius_lg())
-        .bg(palette.card_bg)
-        .border_1()
-        .border_color(palette.border)
-        .overflow_hidden()
+        .rounded(radius_md())
         .child(
             div()
                 .id(("tool-toggle", m_idx * 1000 + t_idx))
@@ -936,8 +926,9 @@ fn render_tool_call_card(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .px_3()
-                .py_2()
+                .px_2()
+                .py_1p5()
+                .rounded(radius_md())
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -1027,7 +1018,9 @@ fn render_tool_call_card(
                     .gap_2p5()
                     .px_3()
                     .py_2p5()
-                    .border_t_1()
+                    .mt_1()
+                    .rounded(radius_md())
+                    .border_1()
                     .border_color(palette.border_subtle)
                     .bg(palette.surface_subtle)
                     .when(!tc.args_pretty.is_empty(), |this| {
