@@ -65,6 +65,11 @@ struct TabSession {
     title: String,
     cwd: PathBuf,
     session_path: Option<PathBuf>,
+    /// Opened by 新建会话 and nobody has said anything in it yet. Kept apart
+    /// from `session_path`, which pi fills in within a second of the child
+    /// starting — keyed off the path, every fresh tab stopped looking like a
+    /// draft the moment the handshake landed.
+    is_draft: bool,
     client: Option<Arc<RpcClient>>,
     is_streaming: bool,
     model_label: String,
@@ -165,6 +170,7 @@ impl TabSession {
             title: title.into(),
             cwd,
             session_path,
+            is_draft: false,
             client: None,
             is_streaming: false,
             model_label: if default_model.is_empty() {
@@ -212,12 +218,20 @@ impl TabSession {
             .unwrap_or_else(|| self.cwd.to_string_lossy().to_string())
     }
 
-    /// Nobody has said anything here yet: pi only writes a session file on the
-    /// first turn, so "no transcript and no path" *is* the draft state, and a
-    /// streaming turn is not a draft any more even before its first token is
-    /// drawn.
+    /// The tab behind 新建会话. The only two ways a draft comes into being are
+    /// the window's first tab and this constructor, so no other call site can
+    /// open an empty tab that a second click would then duplicate.
+    fn new_draft(cwd: PathBuf, default_model: &str, default_thinking: ThinkingLevel) -> Self {
+        let mut tab = Self::new(cwd, "新建会话", None, default_model, default_thinking);
+        tab.is_draft = true;
+        tab
+    }
+
+    /// Opened for writing and still untouched: the first turn is what turns a
+    /// draft into a session, and a turn already in flight is not untested
+    /// ground even if its first token has not been drawn yet.
     fn is_blank_draft(&self) -> bool {
-        self.session_path.is_none() && self.messages.is_empty() && !self.is_streaming
+        self.is_draft && self.messages.is_empty() && !self.is_streaming
     }
 }
 
@@ -357,13 +371,9 @@ impl RiftAgentApp {
         let initial_proxy = pi_settings.http_proxy.clone().unwrap_or_default();
         let proxy_enabled = !initial_proxy.is_empty();
 
-        let live_tab = TabSession::new(
-            cwd.clone(),
-            "新建会话",
-            None,
-            &default_model_label,
-            default_thinking,
-        );
+        // The window opens on an empty draft, so the first 新建会话 click must
+        // land on it instead of opening the second identical tab.
+        let live_tab = TabSession::new_draft(cwd.clone(), &default_model_label, default_thinking);
         let live_tab_id = live_tab.id.clone();
 
         let sidebar_search_input =
@@ -900,7 +910,7 @@ impl RiftAgentApp {
     }
 
     /// Open a brand-new live session tab in `cwd`.
-    fn open_new_tab(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+    fn open_new_tab(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Every blank tab looks the same -- same title, same empty transcript,
         // no session file -- so clicking 新建会话 twice produced two of them and
         // the button appeared to do nothing. Keep the one that is already there
@@ -910,22 +920,27 @@ impl RiftAgentApp {
             if self.inspector_tab == InspectorTab::Tree {
                 self.refresh_tree(cx);
             }
+            // Landing on the draft is invisible when it is already the tab on
+            // screen, so the caret is what says the click was taken: nothing
+            // else changes, and typing goes where the user meant it to.
+            self.focus_composer(window, cx);
             cx.notify();
             return;
         }
-        let tab = TabSession::new(
-            cwd,
-            "新建会话",
-            None,
-            &self.default_model_label,
-            self.default_thinking,
-        );
+        let tab = TabSession::new_draft(cwd, &self.default_model_label, self.default_thinking);
         let id = tab.id.clone();
         self.tabs.push(tab);
         self.active_tab_id = id.clone();
         self.connect_tab_rpc(id.clone(), cx);
         self.refresh_tab_workspace(id, cx);
+        self.focus_composer(window, cx);
         cx.notify();
+    }
+
+    fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_input.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
     }
 
     /// Focus the tab already showing `session_path`, or open it as a new tab.
@@ -2221,7 +2236,7 @@ impl RiftAgentApp {
             }
             TitlebarAction::NewTab => {
                 let cwd = self.active_tab().cwd.clone();
-                self.open_new_tab(cwd, cx);
+                self.open_new_tab(cwd, window, cx);
             }
             TitlebarAction::OpenCommandSearch | TitlebarAction::PickWorkspace => {
                 self.open_command_palette(window, cx);
@@ -2238,7 +2253,7 @@ impl RiftAgentApp {
         match action {
             SidebarAction::NewSession => {
                 let cwd = self.active_tab().cwd.clone();
-                self.open_new_tab(cwd, cx);
+                self.open_new_tab(cwd, window, cx);
             }
             SidebarAction::ToggleProject(key) => {
                 if !self.collapsed_projects.remove(&key) {
@@ -3248,7 +3263,7 @@ impl RiftAgentApp {
             CommandPaletteAction::Close => {}
             CommandPaletteAction::NewSession => {
                 let cwd = self.active_tab().cwd.clone();
-                self.open_new_tab(cwd, cx);
+                self.open_new_tab(cwd, window, cx);
             }
             CommandPaletteAction::OpenSession { path, cwd } => {
                 let cwd = if cwd.trim().is_empty() {
@@ -3290,7 +3305,7 @@ impl RiftAgentApp {
             }
             CommandPaletteAction::OpenWorkspace(cwd) => {
                 let path = PathBuf::from(&cwd);
-                self.open_new_tab(path, cx);
+                self.open_new_tab(path, window, cx);
                 self.show_toast(format!("已在新工作区开启会话：{}", cwd), false, cx);
             }
             CommandPaletteAction::CompactContext => {
@@ -7055,10 +7070,8 @@ mod tests {
         assert!(legacy.enabled);
     }
     fn draft_tab(cwd: &str) -> TabSession {
-        TabSession::new(
+        TabSession::new_draft(
             std::path::PathBuf::from(cwd),
-            "新建会话",
-            None,
             "p/m",
             crate::rpc::ThinkingLevel::Medium,
         )
@@ -7103,8 +7116,29 @@ mod tests {
         opening.is_streaming = true;
         assert!(!opening.is_blank_draft());
 
-        let mut restored = draft_tab("C:/w");
-        restored.session_path = Some(std::path::PathBuf::from("C:/w/.pi/sessions/a.jsonl"));
-        assert!(!restored.is_blank_draft());
+        // pi reports a session file a second after the child starts, before a
+        // word is typed. That must not end the draft -- that was the bug that
+        // made this fix miss: the first version keyed off `session_path`.
+        let mut handshaken = draft_tab("C:/w");
+        handshaken.session_path = Some(std::path::PathBuf::from("C:/w/.pi/sessions/a.jsonl"));
+        assert!(handshaken.is_blank_draft());
+        assert_eq!(
+            blank_draft_for(
+                std::slice::from_ref(&handshaken),
+                std::path::Path::new("C:/w")
+            ),
+            Some(handshaken.id.clone())
+        );
+
+        // A history session nobody ever wrote in is not a draft: clicking
+        // 新建会话 there has to open a new one, not adopt the old file.
+        let opened = TabSession::new(
+            std::path::PathBuf::from("C:/w"),
+            "历史会话",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        assert!(!opened.is_blank_draft());
     }
 }
