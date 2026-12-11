@@ -4312,9 +4312,14 @@ impl RiftAgentApp {
                     row.enabled = enabled;
                 }
                 self.persist_ui_prefs(cx);
-                // The row decides whether this very tab should be on.
-                let tab_id = self.active_tab_id.clone();
-                self.sync_session_rift(&tab_id, cx);
+                // The row decides for every open session whose model it covers,
+                // not just the one in front: the other tabs keep their live
+                // child and would otherwise stay on the old decision until they
+                // were reconnected. Tabs the row does not cover are a no-op.
+                let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
+                for tab_id in tab_ids {
+                    self.sync_session_rift(&tab_id, cx);
+                }
                 self.show_toast(
                     format!(
                         "{}：{}人设",
@@ -4421,8 +4426,12 @@ impl RiftAgentApp {
                 let raw = self.rift_source_input.read(cx).value().trim().to_string();
                 self.rift.custom_source = raw.clone();
                 self.persist_ui_prefs(cx);
-                let tab_id = self.active_tab_id.clone();
-                self.sync_session_rift(&tab_id, cx);
+                // Every session whose row points at the custom file needs the
+                // new path; the ones that do not are a no-op.
+                let tab_ids: Vec<String> = self.tabs.iter().map(|tab| tab.id.clone()).collect();
+                for tab_id in tab_ids {
+                    self.sync_session_rift(&tab_id, cx);
+                }
                 self.show_toast(
                     if raw.is_empty() {
                         "「自定义文件」的人设路径已清空：用到它的模型会自动关闭".to_string()
