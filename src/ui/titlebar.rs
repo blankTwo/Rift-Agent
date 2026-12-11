@@ -79,11 +79,15 @@ fn tab_strip<V: 'static>(
 ) -> impl IntoElement {
     let closable = tabs.len() > 1;
     div()
+        .id("titlebar-tabs")
         .flex()
         .items_center()
         .gap_1()
         .min_w_0()
-        .overflow_hidden()
+        // Tabs keep a readable width and the strip scrolls. Shrinking them to
+        // fit instead made every title a sliver once a handful were open, and
+        // the last ones were clipped away entirely — still open, unreachable.
+        .overflow_x_scroll()
         .children(tabs.iter().map(|tab| {
             let on_select = on_action.clone();
             let on_close = on_action.clone();
@@ -95,8 +99,8 @@ fn tab_strip<V: 'static>(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .flex_shrink_1()
-                .min_w_0()
+                .flex_shrink_0()
+                .max_w(px(220.0))
                 .h(px(26.0))
                 .px_2()
                 .rounded(radius_sm())
