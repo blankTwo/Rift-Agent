@@ -866,6 +866,16 @@ impl RiftAgentApp {
 
     /// Focus the tab already showing `session_path`, or open it as a new tab.
     fn open_session_tab(&mut self, cwd: PathBuf, session_path: PathBuf, cx: &mut Context<Self>) {
+        // Sessions written before pi recorded a cwd are grouped by their
+        // `encoded_dir`, which cannot be decoded back into a path. Opening one
+        // with an empty cwd produced a tab whose `pi` child could never start
+        // (nothing to pass as `--cwd`) and whose workspace pane was empty. Fall
+        // back to whatever is on screen instead.
+        let cwd = if cwd.as_os_str().is_empty() {
+            self.active_tab().cwd.clone()
+        } else {
+            cwd
+        };
         if let Some(existing) = self
             .tabs
             .iter()
@@ -2117,6 +2127,11 @@ impl RiftAgentApp {
                     if self.active_tab_id == id {
                         let next_idx = pos.min(self.tabs.len() - 1);
                         self.active_tab_id = self.tabs[next_idx].id.clone();
+                        // Same reason as `SelectTab`: the tree belongs to the
+                        // session, and closing a tab switches to another one.
+                        if self.inspector_tab == InspectorTab::Tree {
+                            self.refresh_tree(cx);
+                        }
                     }
                     cx.notify();
                 }
@@ -2151,10 +2166,21 @@ impl RiftAgentApp {
             SidebarAction::ToggleAllProjects => {
                 let all_keys: Vec<String> =
                     self.project_groups.iter().map(project_group_key).collect();
-                if self.collapsed_projects.len() < all_keys.len() {
-                    self.collapsed_projects.extend(all_keys);
+                // Ask "is every project on screen collapsed?", not "are there as
+                // many keys as projects?": the set also holds keys for projects
+                // that have since left disk, so the count could exceed the number
+                // of visible groups and the first click would expand instead of
+                // collapse. Only the visible keys are touched either way.
+                let all_collapsed = !all_keys.is_empty()
+                    && all_keys
+                        .iter()
+                        .all(|key| self.collapsed_projects.contains(key));
+                if all_collapsed {
+                    for key in &all_keys {
+                        self.collapsed_projects.remove(key);
+                    }
                 } else {
-                    self.collapsed_projects.clear();
+                    self.collapsed_projects.extend(all_keys);
                 }
                 cx.notify();
             }
