@@ -3072,10 +3072,14 @@ impl RiftAgentApp {
                 // No row covers this model (or its row is off): pi is left
                 // exactly as it is. The extension is still loaded, it just
                 // never touches the prompt.
-                if let Some(tab) = self.tab_by_id_mut(tab_id) {
-                    tab.rift_pending_spec = None;
-                }
-                if !switched_on {
+                let needs_off = self
+                    .tab_by_id_mut(tab_id)
+                    .map(|tab| {
+                        tab.rift_pending_spec = None;
+                        tab.rift_state.is_on() || tab.rift_requested == Some(true)
+                    })
+                    .unwrap_or(false);
+                if !needs_off {
                     return;
                 }
                 self.send_rift_command(
