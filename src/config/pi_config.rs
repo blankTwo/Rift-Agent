@@ -1536,13 +1536,27 @@ pub fn load_installed_packages_at(path: &Path) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(Value::as_str)
+                .filter_map(package_entry_source)
                 .map(str::trim)
                 .filter(|spec| !spec.is_empty())
                 .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The package source of one `packages[]` entry.
+///
+/// pi accepts both forms: a plain string, or `{"source": "...", "skills": [...]}`
+/// when the user restricted which resources to load. Reading only the string form
+/// reported such a package as not installed, so the Plugins row showed 已停用 and
+/// "enable" appended a second, string-shaped record for the same package.
+fn package_entry_source(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(spec) => Some(spec),
+        Value::Object(map) => map.get("source").and_then(Value::as_str),
+        _ => None,
+    }
 }
 
 /// Add or remove `spec` in `<path>`'s `packages` array.
@@ -1565,7 +1579,8 @@ pub fn set_package_listed_at(path: &Path, spec: &str, listed: bool) -> Result<bo
         Some(_) => return Ok(false),
     };
     let wanted = spec_identity(spec);
-    let matches = |value: &Value| value.as_str().is_some_and(|s| spec_identity(s) == wanted);
+    let matches =
+        |value: &Value| package_entry_source(value).is_some_and(|s| spec_identity(s) == wanted);
     let present = packages.iter().any(matches);
     if present == listed {
         return Ok(false);
@@ -1596,8 +1611,13 @@ pub(crate) fn spec_identity(spec: &str) -> &str {
     if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with("file:") {
         return spec;
     }
+    // Only a `@` after the last `/` can be a version. Taking the scoped-name
+    // separator instead (`npm:@scope/pkg`) collapsed every scoped package to
+    // `npm:`, so they all compared equal: removing one removed all of them, and
+    // "enable" saw it as already installed and wrote nothing.
+    let name_start = spec.rfind('/').map_or(0, |slash| slash + 1);
     match spec.rfind('@') {
-        Some(at) if at > 0 => &spec[..at],
+        Some(at) if at > 0 && at >= name_start => &spec[..at],
         _ => spec,
     }
 }
@@ -2484,9 +2504,11 @@ mod tests {
     fn toggling_one_package_keeps_object_entries_and_matches_the_version() {
         let dir = TempDir::new("ui-prefs");
         let path = dir.path().join(SETTINGS_FILE);
+        // The object form is pi's: `source` is the package, the rest filters
+        // which resources it loads.
         fs::write(
             &path,
-            r#"{"packages": ["npm:alpha@1.2.0", {"spec": "npm:beta", "source": "project"}, "npm:gamma"]}"#,
+            r#"{"packages": ["npm:alpha@1.2.0", {"source": "npm:beta", "skills": ["a"]}, "npm:gamma"]}"#,
         )
         .unwrap();
 
@@ -2496,7 +2518,8 @@ mod tests {
         let list = raw["packages"].as_array().unwrap();
         assert_eq!(list.len(), 2, "{list:?}");
         // The object entry survives verbatim.
-        assert_eq!(list[0]["spec"], "npm:beta");
+        assert_eq!(list[0]["source"], "npm:beta");
+        assert_eq!(list[0]["skills"][0], "a");
         assert!(!set_package_listed_at(&path, "npm:alpha", false).unwrap());
 
         // Re-enabling appends the plain spelling; the object stays put.
@@ -2504,10 +2527,59 @@ mod tests {
         let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let list = raw["packages"].as_array().unwrap();
         assert_eq!(list.len(), 3);
-        assert_eq!(list[0]["spec"], "npm:beta");
+        assert_eq!(list[0]["source"], "npm:beta");
         assert_eq!(
             load_installed_packages_at(&path),
-            vec!["npm:gamma".to_string(), "npm:alpha".to_string()]
+            vec![
+                "npm:beta".to_string(),
+                "npm:gamma".to_string(),
+                "npm:alpha".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scoped_package_is_not_confused_with_its_neighbours() {
+        let dir = TempDir::new("scoped-packages");
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::write(
+            &path,
+            r#"{"packages": ["npm:@a/one@1.0.0", "npm:@b/two", "npm:plain"]}"#,
+        )
+        .unwrap();
+
+        // Disabling one scoped package must leave the other entries alone.
+        assert!(set_package_listed_at(&path, "npm:@a/one", false).unwrap());
+        assert_eq!(
+            load_installed_packages_at(&path),
+            vec!["npm:@b/two".to_string(), "npm:plain".to_string()]
+        );
+        // And the survivor is still recognised as installed.
+        assert!(!set_package_listed_at(&path, "npm:@b/two@2.0.0", true).unwrap());
+    }
+
+    #[test]
+    fn disabling_an_object_package_removes_the_whole_entry() {
+        let dir = TempDir::new("object-packages");
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::write(
+            &path,
+            r#"{"packages": [{"source": "npm:alpha@1.2.3", "skills": ["a"]}, "npm:beta"]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_installed_packages_at(&path),
+            vec!["npm:alpha@1.2.3".to_string(), "npm:beta".to_string()]
+        );
+        // Already installed: appending a string form would be a second record.
+        assert!(!set_package_listed_at(&path, "npm:alpha", true).unwrap());
+        assert!(set_package_listed_at(&path, "npm:alpha", false).unwrap());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("alpha"), "{raw}");
+        assert_eq!(
+            load_installed_packages_at(&path),
+            vec!["npm:beta".to_string()]
         );
     }
 
@@ -2525,6 +2597,11 @@ mod tests {
             vec!["npm:alpha@1.2.3".to_string()]
         );
         assert_eq!(spec_identity("npm:alpha@1.2.3"), "npm:alpha");
+        // A scoped name is not a version. Taking the scope marker as one made
+        // every scoped package compare equal to `npm:`.
+        assert_eq!(spec_identity("npm:@scope/pkg"), "npm:@scope/pkg");
+        assert_eq!(spec_identity("npm:@scope/pkg@1.2.0"), "npm:@scope/pkg");
+        assert_eq!(spec_identity("@scope/pkg"), "@scope/pkg");
         // Already listed: nothing to write, and the verbatim entry survives.
         assert!(!set_package_listed_at(&path, "npm:alpha", true).unwrap());
         assert_eq!(
