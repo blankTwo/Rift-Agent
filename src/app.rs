@@ -6767,7 +6767,7 @@ fn summarize_args(args: &serde_json::Value) -> String {
                 return path.to_string();
             }
             if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
-                return cmd.lines().next().unwrap_or(cmd).to_string();
+                return shell_headline(cmd);
             }
             if let Some(query) = map.get("query").and_then(|v| v.as_str()) {
                 return query.to_string();
@@ -6777,6 +6777,58 @@ fn summarize_args(args: &serde_json::Value) -> String {
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// What a bash call is doing, in the width of one line.
+///
+/// The shell line is the honest summary -- the tool name says nothing -- but
+/// the same scaffolding sits in front of every call in a session: `cd` into the
+/// working directory, `timeout` for the cap, absolute paths into a tools
+/// folder. Repeating it pushes the part that differs off the end of the row.
+fn shell_headline(cmd: &str) -> String {
+    let line = cmd.lines().next().unwrap_or(cmd).trim();
+    let mut rest = line;
+    // `cd X &&` only moves the shell; `timeout N` only guards the run.
+    while let Some(after) = rest.strip_prefix("cd ") {
+        match after.find("&&") {
+            Some(pos) => rest = after[pos + 2..].trim_start(),
+            None => break,
+        }
+    }
+    if let Some(after) = rest.strip_prefix("timeout ") {
+        if let Some(pos) = after.find(|c: char| c.is_whitespace()) {
+            rest = after[pos..].trim_start();
+        }
+    }
+    shorten_paths(rest)
+}
+
+/// Keep the tail of a long absolute path: that is the part that tells two
+/// commands apart.
+fn shorten_paths(cmd: &str) -> String {
+    const LONG: usize = 24;
+    // The other separator, built rather than written, to keep this file's
+    // escaping ordinary.
+    let backslash = char::from(92u8);
+    cmd.split(' ')
+        .map(|token| {
+            let bare = token.trim_matches(|c| c == '"' || c == '\'');
+            let absolute = bare.starts_with('/')
+                || (bare.len() > 2
+                    && bare.as_bytes()[1] == b':'
+                    && bare.as_bytes()[0].is_ascii_alphabetic());
+            if !absolute || bare.len() <= LONG {
+                return token.to_string();
+            }
+            let slashed = bare.replace(backslash, "/");
+            let parts: Vec<&str> = slashed.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() < 3 {
+                return token.to_string();
+            }
+            format!("\u{2026}/{}", parts[parts.len() - 2..].join("/"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn format_tool_result(val: &serde_json::Value) -> String {
@@ -7280,8 +7332,8 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree, is_nothing_to_compact,
-        mark_running_tools_interrupted, parse_rift_status, same_folder, with_open_workspaces,
-        RiftState, TabSession,
+        mark_running_tools_interrupted, parse_rift_status, same_folder, shell_headline,
+        with_open_workspaces, RiftState, TabSession,
     };
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
@@ -7444,6 +7496,21 @@ mod tests {
         assert_eq!(tool_calls[0].duration_ms, Some(143));
         // No result, no recorded time: unknown, not zero.
         assert_eq!(tool_calls[1].duration_ms, None);
+    }
+
+    #[test]
+    fn a_bash_headline_drops_the_scaffolding_every_call_repeats() {
+        // The shape the app was showing: seven rows starting the same way.
+        assert_eq!(
+            shell_headline("cd /c/Users/blank/re/work && timeout 900 java -jar /c/Users/blank/re/tools/apktool.jar d -o app-mod-unsigned app.apk"),
+            "java -jar \u{2026}/tools/apktool.jar d -o app-mod-unsigned app.apk"
+        );
+        // Nothing to strip: the line is already the headline.
+        assert_eq!(shell_headline("make test"), "make test");
+        // `cd` without `&&` is the whole command, not scaffolding.
+        assert_eq!(shell_headline("cd /tmp"), "cd /tmp");
+        // A short absolute path still says more than its tail would.
+        assert_eq!(shell_headline("ls /c/work"), "ls /c/work");
     }
 
     #[test]
