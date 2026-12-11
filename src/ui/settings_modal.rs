@@ -11,6 +11,7 @@ use super::glass::{
 };
 use super::theme::{radius_lg, radius_md, radius_sm, radius_xl, PiPalette};
 use crate::config::model_discovery::DiscoveredModel;
+use crate::config::pi_config::CloseAction;
 
 // ============================================================================
 // Public Types & Props
@@ -398,6 +399,7 @@ pub enum SettingsModalAction {
     // Tab 1: Appearance
     SetDarkMode(bool),
     SetFontScale(UiFontScale),
+    SetCloseAction(CloseAction),
     // Tab 2: Models & Providers
     CycleDefaultModel,
     CycleDefaultThinking,
@@ -493,6 +495,7 @@ pub struct SettingsModalProps<'a> {
     // Tab 1: Appearance
     pub is_dark: bool,
     pub font_scale: UiFontScale,
+    pub close_action: CloseAction,
     // Tab 2: Models & Providers
     pub default_model: &'a str,
     pub default_thinking: &'a str,
@@ -944,6 +947,39 @@ fn render_appearance_tab<V: 'static>(
                         )
                     })
                     .collect(),
+            ),
+        ))
+        .child(setting_row_card(
+            "关闭窗口时",
+            "第一次关闭会询问；之后按这里保存的选择执行",
+            palette,
+            glass_segmented(
+                "settings-close-action",
+                props.close_action.segment_index(),
+                palette,
+                [
+                    (CloseAction::Ask, "每次询问"),
+                    (CloseAction::Quit, "退出程序"),
+                    (CloseAction::Tray, "最小化到托盘"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (action, label))| {
+                    let on_close = on_action.clone();
+                    GlassSegment::new(
+                        ("settings-close-action", idx),
+                        label,
+                        cx.listener(move |this, _, window, cx| {
+                            on_close(
+                                this,
+                                SettingsModalAction::SetCloseAction(action),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                })
+                .collect(),
             ),
         ))
 }

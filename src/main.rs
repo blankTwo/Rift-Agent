@@ -67,10 +67,26 @@ fn main() {
             let rt = tokio_rt.clone();
             cx.open_window(options, move |window, cx| {
                 // Intercept WM_CLOSE before Win32 destroys the HWND out from
-                // under GPUI's VSync thread: quit the app first so the render
-                // loop stops cleanly before PiProcess::drop runs taskkill.
-                window.on_window_should_close(cx, |_window, cx| {
-                    cx.quit();
+                // under GPUI's VSync thread. Returning false keeps the window
+                // alive so the first close can ask, and so hide-to-tray does
+                // not tear down the render loop or the pi child processes.
+                // A real quit still goes through `cx.quit()` first, matching
+                // the previous shutdown order before PiProcess::drop taskkill.
+                window.on_window_should_close(cx, |window, cx| {
+                    let app = window.root::<Root>().flatten().and_then(|root| {
+                        root.read(cx)
+                            .view()
+                            .clone()
+                            .downcast::<RiftAgentApp>()
+                            .ok()
+                    });
+                    if let Some(app) = app {
+                        app.update(cx, |app, cx| {
+                            app.handle_window_close_request(window, cx);
+                        });
+                    } else {
+                        cx.quit();
+                    }
                     false
                 });
                 let app_view = cx.new(|cx| RiftAgentApp::new(rt.clone(), window, cx));

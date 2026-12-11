@@ -15,10 +15,11 @@ use uuid::Uuid;
 use crate::bundled_ext::RiftState;
 use crate::config::model_discovery::{self, DiscoveredModel};
 use crate::config::pi_config::{
-    self, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind, McpServerEntry,
-    PiSettingsPatch, ResourceScope, RiftProfilePref, UiPreferences,
+    self, CloseAction, CustomModelConfig, CustomProviderConfig, DiscoveredResourceKind,
+    McpServerEntry, PiSettingsPatch, ResourceScope, RiftProfilePref, UiPreferences,
 };
 use crate::platform::clipboard;
+use crate::platform::tray::{self, TrayEvent};
 use crate::rpc::process::PiRuntime;
 use crate::rpc::{
     AgentEvent, AssistantMessageEvent, BashResult, ExtensionUiRequest, ExtensionUiResponse,
@@ -30,6 +31,7 @@ use crate::sessions::store::{self, ProjectGroup};
 use crate::ui::chat_view::{
     render_chat_view, ChatAction, ChatItem, ChatViewProps, ThinkingBlock, ToolCallItem, ToolStatus,
 };
+use crate::ui::close_dialog::{render_close_dialog, CloseDialogAction};
 use crate::ui::composer::{
     render_composer, ComposerAction, ComposerViewProps, FileRefSuggestion, SlashCommandSuggestion,
     COMPOSER_SUGGESTION_LIMIT,
@@ -240,7 +242,7 @@ impl TabSession {
 /// in some other project is not the tab the click was asking for.
 fn blank_draft_for(tabs: &[TabSession], cwd: &Path) -> Option<String> {
     tabs.iter()
-        .find(|tab| tab.is_blank_draft() && tab.cwd == cwd)
+        .find(|tab| tab.is_blank_draft() && same_folder(&tab.cwd, cwd))
         .map(|tab| tab.id.clone())
 }
 
@@ -296,6 +298,10 @@ pub struct RiftAgentApp {
     thinking_picker_open: bool,
     settings_modal_open: bool,
     settings_active_tab: SettingsTab,
+    /// Saved close-button behaviour (`desktop-ui.json` → `closeAction`).
+    close_action: CloseAction,
+    /// First-close confirmation is on screen.
+    close_confirm_open: bool,
     ui_font_scale: UiFontScale,
     custom_providers: Vec<CustomProviderItem>,
     custom_editing_id: Option<String>,
@@ -604,6 +610,8 @@ impl RiftAgentApp {
             thinking_picker_open: false,
             settings_modal_open: false,
             settings_active_tab: SettingsTab::Appearance,
+            close_action: ui_prefs.close_action,
+            close_confirm_open: false,
             ui_font_scale,
             custom_providers,
             custom_editing_id: None,
@@ -669,6 +677,7 @@ impl RiftAgentApp {
             last_activity: Instant::now(),
         };
 
+        app.start_tray_event_poll(window, cx);
         app.refresh_sessions(cx);
         app.reload_mcp_servers(&cwd);
         app.reload_plugins(&cwd);
@@ -677,6 +686,94 @@ impl RiftAgentApp {
         app.start_prism_animation(cx);
 
         app
+    }
+
+    fn start_tray_event_poll(&self, window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let keep_going = this.update_in(cx, |app, window, cx| {
+                    app.poll_tray_events(window, cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_tray_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for event in tray::take_events() {
+            match event {
+                TrayEvent::Show => {
+                    // The tray WndProc already showed the HWND outside this
+                    // App borrow. Finish activation from GPUI afterwards.
+                    tray::restore_window(window);
+                    cx.activate(true);
+                    cx.notify();
+                }
+                TrayEvent::Quit => {
+                    self.quit_application(cx);
+                }
+            }
+        }
+    }
+
+    /// Intercept the title-bar / Alt+F4 close. Returning keeps the HWND alive.
+    pub fn handle_window_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_open {
+            return;
+        }
+        match self.close_action {
+            CloseAction::Ask => {
+                self.close_confirm_open = true;
+                cx.notify();
+            }
+            CloseAction::Quit => self.quit_application(cx),
+            CloseAction::Tray => self.hide_to_tray(window, cx),
+        }
+    }
+
+    fn handle_close_dialog_action(
+        &mut self,
+        action: CloseDialogAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            CloseDialogAction::Dismiss => {
+                self.close_confirm_open = false;
+                cx.notify();
+            }
+            CloseDialogAction::Quit => {
+                self.close_confirm_open = false;
+                self.close_action = CloseAction::Quit;
+                self.persist_ui_prefs(cx);
+                self.quit_application(cx);
+            }
+            CloseDialogAction::Tray => {
+                self.close_confirm_open = false;
+                self.close_action = CloseAction::Tray;
+                self.persist_ui_prefs(cx);
+                self.hide_to_tray(window, cx);
+            }
+        }
+    }
+
+    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if tray::hide_to_tray(window) {
+            cx.notify();
+        } else {
+            self.show_toast("无法最小化到托盘，窗口保持打开", true, cx);
+        }
+    }
+
+    fn quit_application(&mut self, cx: &mut Context<Self>) {
+        tray::shutdown();
+        cx.quit();
     }
 
     fn start_prism_animation(&self, cx: &mut Context<Self>) {
@@ -916,6 +1013,33 @@ impl RiftAgentApp {
             }
         })
         .detach();
+    }
+
+    /// Open a draft in `cwd`, which may be a folder other than the active tab.
+    fn open_new_session_in_folder(
+        &mut self,
+        cwd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cwd.trim().is_empty() {
+            self.show_toast("无法定位该文件夹，不能在此新建会话", true, cx);
+            return;
+        }
+        let dir = PathBuf::from(cwd);
+        let previous = self.active_tab().cwd.clone();
+        let switched = !same_folder(&previous, &dir);
+        if switched {
+            // Trust banner, MCP servers and plugins all read the *active* tab's
+            // cwd, so they are loaded for the new folder, not the old one.
+            self.reload_mcp_servers(&dir);
+            self.reload_plugins(&dir);
+            self.refresh_sessions(cx);
+        }
+        self.open_new_tab(dir, window, cx);
+        if switched {
+            self.refresh_project_trust();
+        }
     }
 
     /// Open a brand-new live session tab in `cwd`.
@@ -1451,6 +1575,7 @@ impl RiftAgentApp {
             rift_normalize: self.rift.normalize,
             rift_anchor: self.rift.anchor,
             re_handbook: self.re_handbook,
+            close_action: self.close_action,
             rift_profiles: self
                 .rift
                 .bindings
@@ -2332,6 +2457,9 @@ impl RiftAgentApp {
             SidebarAction::NewSession => {
                 let cwd = self.active_tab().cwd.clone();
                 self.open_new_tab(cwd, window, cx);
+            }
+            SidebarAction::NewSessionIn { cwd } => {
+                self.open_new_session_in_folder(cwd, window, cx);
             }
             SidebarAction::OpenProject => {
                 self.pick_project_folder(window, cx);
@@ -3774,6 +3902,20 @@ impl RiftAgentApp {
                 apply_font_scale(scale, window, cx);
                 self.persist_ui_prefs(cx);
                 self.show_toast(format!("界面字号密度：{}", scale.label()), false, cx);
+                return;
+            }
+            SettingsModalAction::SetCloseAction(action) => {
+                self.close_action = action;
+                self.persist_ui_prefs(cx);
+                self.show_toast(
+                    match action {
+                        CloseAction::Ask => "关闭窗口时将再次询问",
+                        CloseAction::Quit => "关闭窗口时将退出程序",
+                        CloseAction::Tray => "关闭窗口时将最小化到托盘",
+                    },
+                    false,
+                    cx,
+                );
                 return;
             }
             SettingsModalAction::CycleDefaultModel => {
@@ -5357,6 +5499,11 @@ impl Render for RiftAgentApp {
                     // The extension dialog is the topmost layer; closing the
                     // settings page behind it makes the visible box disappear
                     // last, or never.
+                    if this.close_confirm_open {
+                        this.close_confirm_open = false;
+                        cx.notify();
+                        return;
+                    }
                     let dialog = this
                         .active_tab()
                         .active_extension_dialog
@@ -5753,6 +5900,7 @@ impl Render for RiftAgentApp {
                         active_tab: self.settings_active_tab,
                         is_dark,
                         font_scale: self.ui_font_scale,
+                        close_action: self.close_action,
                         default_model: default_model_display,
                         default_thinking: &default_thinking_str,
                         custom_providers: &self.custom_providers,
@@ -5810,6 +5958,9 @@ impl Render for RiftAgentApp {
                     cx,
                     Self::handle_settings_modal_action,
                 ))
+            })
+            .when(self.close_confirm_open, |this| {
+                this.child(render_close_dialog(cx, Self::handle_close_dialog_action))
             })
     }
 }
@@ -7224,6 +7375,21 @@ mod tests {
             crate::rpc::ThinkingLevel::Medium,
         );
         assert!(!opened.is_blank_draft());
+    }
+
+    #[test]
+    fn a_blank_draft_is_reused_when_the_same_folder_is_spelled_differently() {
+        let dir = std::env::temp_dir();
+        let spelled = format!("{}/.", dir.to_string_lossy().replace('\\', "/"));
+        let tab = draft_tab(&dir.to_string_lossy());
+        assert_eq!(
+            blank_draft_for(std::slice::from_ref(&tab), std::path::Path::new(&spelled)),
+            Some(tab.id.clone())
+        );
+        assert_eq!(
+            blank_draft_for(std::slice::from_ref(&tab), dir.as_path()),
+            Some(tab.id.clone())
+        );
     }
 
     #[test]

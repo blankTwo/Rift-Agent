@@ -1,4 +1,5 @@
 pub mod chat_view;
+pub mod close_dialog;
 pub mod composer;
 pub mod extension_dialog;
 pub mod glass;

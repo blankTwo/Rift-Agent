@@ -37,6 +37,8 @@ pub struct SidebarProjectGroup {
 #[derive(Clone, Debug)]
 pub enum SidebarAction {
     NewSession,
+    /// Open a draft whose cwd is this project folder, not the active tab.
+    NewSessionIn { cwd: String },
     ToggleProject(String),
     ToggleAllProjects,
     OpenSession {
@@ -236,7 +238,9 @@ pub fn render_sidebar<V: 'static>(
                             let is_collapsed =
                                 props.collapsed_projects.contains(&group.key) && !is_searching;
                             let key_toggle = group.key.clone();
+                            let folder_cwd = group.cwd.clone();
                             let on_toggle = on_action.clone();
+                            let on_new_in = on_action.clone();
 
                             Some(
                                 div()
@@ -301,13 +305,57 @@ pub fn render_sidebar<V: 'static>(
                                             )
                                             .child(
                                                 div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(radius_sm())
-                                                    .bg(palette.pill_bg)
-                                                    .text_xs()
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!("{}", filtered.len())),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id(("proj-new-session", g_idx))
+                                                            .flex_shrink_0()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .on_click(|_, _, cx| {
+                                                                cx.stop_propagation();
+                                                            })
+                                                            .child(
+                                                                glass_button(
+                                                                    ("sidebar-new-in", g_idx),
+                                                                    &palette,
+                                                                    cx,
+                                                                )
+                                                                .small()
+                                                                .icon(IconName::Plus)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        on_new_in(
+                                                                            this,
+                                                                            SidebarAction::NewSessionIn {
+                                                                                cwd: folder_cwd
+                                                                                    .clone(),
+                                                                            },
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(radius_sm())
+                                                            .bg(palette.pill_bg)
+                                                            .text_xs()
+                                                            .text_color(palette.text_muted)
+                                                            .child(format!("{}", filtered.len())),
+                                                    ),
                                             ),
                                     )
                                     .when(!is_collapsed, |this| {

@@ -241,6 +241,46 @@ pub struct RiftProfilePref {
     pub persona: String,
 }
 
+/// What closing the main window should do.
+///
+/// `Ask` is the unsaved default: the first close (and any later close while
+/// this is still selected) shows the quit / tray confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseAction {
+    #[default]
+    Ask,
+    Quit,
+    Tray,
+}
+
+impl CloseAction {
+    /// Stable lowercase key written to `desktop-ui.json`.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Quit => "quit",
+            Self::Tray => "tray",
+        }
+    }
+
+    /// Parse a persisted key. Unknown values fall back to asking again.
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quit" | "exit" => Self::Quit,
+            "tray" | "minimize" | "hide" => Self::Tray,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn segment_index(self) -> usize {
+        match self {
+            Self::Ask => 0,
+            Self::Quit => 1,
+            Self::Tray => 2,
+        }
+    }
+}
+
 /// Persisted desktop UI preferences.
 ///
 /// `font_scale` mirrors `ui::settings_modal::UiFontScale` as a lowercase string
@@ -252,6 +292,8 @@ pub struct UiPreferences {
     pub font_scale: String,
     pub sidebar_width: Option<f32>,
     pub inspector_width: Option<f32>,
+    /// Close-button behaviour. Persisted as `closeAction`.
+    pub close_action: CloseAction,
     /// Master switch for the bundled rift extension.
     pub rift_enabled: bool,
     /// Path used by rows whose persona is `custom`.
@@ -282,6 +324,7 @@ impl Default for UiPreferences {
             rift_anchor: true,
             rift_scope: "all".to_string(),
             re_handbook: true,
+            close_action: CloseAction::Ask,
         }
     }
 }
@@ -329,6 +372,9 @@ impl UiPreferences {
         if let Some(source) = text(&["riftSource", "purgeSource", "desktopPurgeSource"]) {
             prefs.rift_source = source.trim().to_string();
         }
+        if let Some(action) = text(&["closeAction", "desktopCloseAction"]) {
+            prefs.close_action = CloseAction::from_key(action);
+        }
         if let Some(profiles) = list(&["riftProfiles", "purgeProfiles", "desktopPurgeProfiles"]) {
             prefs.rift_profiles = profiles
                 .iter()
@@ -360,6 +406,10 @@ impl UiPreferences {
     fn to_object(&self) -> Map<String, Value> {
         let mut obj = Map::new();
         obj.insert("darkMode".to_string(), Value::Bool(self.dark_mode));
+        obj.insert(
+            "closeAction".to_string(),
+            Value::String(self.close_action.as_key().to_string()),
+        );
         obj.insert(
             "fontScale".to_string(),
             Value::String(self.font_scale.clone()),
@@ -3171,6 +3221,7 @@ mod tests {
         };
         save_ui_prefs_to(&path, &prefs).unwrap();
         assert_eq!(load_ui_prefs_from(&path), prefs);
+        assert_eq!(load_ui_prefs_from(&path).close_action, CloseAction::Ask);
 
         // An unrelated writer keeps our keys intact.
         let mut obj = read_json_object_or_empty(&path, true).unwrap();
@@ -3255,6 +3306,52 @@ mod tests {
         });
         fs::write(&path, serde_json::to_string_pretty(&both).unwrap()).unwrap();
         assert!(load_ui_prefs_from(&path).rift_enabled);
+    }
+
+    #[test]
+    fn close_action_round_trips_and_honours_the_legacy_key() {
+        let dir = TempDir::new("ui-prefs-close");
+        let path = dir.path().join(DESKTOP_UI_FILE);
+
+        assert_eq!(
+            load_ui_prefs_from(&path).close_action,
+            CloseAction::Ask,
+            "a missing file still asks on the first close"
+        );
+
+        let prefs = UiPreferences {
+            close_action: CloseAction::Tray,
+            ..UiPreferences::default()
+        };
+        save_ui_prefs_to(&path, &prefs).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"closeAction\""));
+        assert!(raw.contains("\"tray\""));
+        assert_eq!(load_ui_prefs_from(&path).close_action, CloseAction::Tray);
+
+        let quit = UiPreferences {
+            close_action: CloseAction::Quit,
+            ..UiPreferences::default()
+        };
+        save_ui_prefs_to(&path, &quit).unwrap();
+        assert_eq!(load_ui_prefs_from(&path).close_action, CloseAction::Quit);
+
+        fs::write(&path, r#"{"desktopCloseAction": "tray"}"#).unwrap();
+        assert_eq!(load_ui_prefs_from(&path).close_action, CloseAction::Tray);
+
+        fs::write(
+            &path,
+            r#"{"closeAction": "quit", "desktopCloseAction": "tray"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_ui_prefs_from(&path).close_action,
+            CloseAction::Quit,
+            "the newest key wins when both generations are present"
+        );
+
+        fs::write(&path, r#"{"closeAction": "nope"}"#).unwrap();
+        assert_eq!(load_ui_prefs_from(&path).close_action, CloseAction::Ask);
     }
 
     #[test]
