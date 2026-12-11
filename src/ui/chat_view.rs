@@ -42,6 +42,116 @@ pub struct ThinkingBlock {
     pub expanded: bool,
 }
 
+/// One thing the assistant did inside a run, in the order it happened.
+///
+/// A run that calls a tool is several assistant messages in pi's history:
+/// think, call, read the result, think again. Giving each message its own row
+/// drew a slab per step -- seven commands became seven two-line entries with
+/// the same shape. A row now groups the steps of one run, so the transcript
+/// keeps one entry per prompt.
+#[derive(Clone, Debug)]
+pub enum TurnStep {
+    Thinking(ThinkingBlock),
+    Tool(ToolCallItem),
+}
+
+impl TurnStep {
+    pub fn as_tool(&self) -> Option<&ToolCallItem> {
+        match self {
+            TurnStep::Tool(tc) => Some(tc),
+            TurnStep::Thinking(_) => None,
+        }
+    }
+}
+
+/// The tool step with this id, if this run recorded one.
+pub(crate) fn tool_step_mut<'a>(
+    steps: &'a mut [TurnStep],
+    id: &str,
+) -> Option<&'a mut ToolCallItem> {
+    steps.iter_mut().find_map(|step| match step {
+        TurnStep::Tool(tc) if tc.id == id => Some(tc),
+        _ => None,
+    })
+}
+
+/// The tool step for `id`, created as a running placeholder when missing.
+pub(crate) fn add_tool_step<'a>(
+    steps: &'a mut Vec<TurnStep>,
+    id: &str,
+    name: &str,
+) -> &'a mut ToolCallItem {
+    let mut index = steps
+        .iter()
+        .position(|step| matches!(step, TurnStep::Tool(tc) if tc.id == id));
+    if index.is_none() {
+        steps.push(TurnStep::Tool(ToolCallItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            args_summary: String::new(),
+            args_pretty: String::new(),
+            output: String::new(),
+            duration_ms: None,
+            status: ToolStatus::Running,
+            expanded: false,
+        }));
+        index = Some(steps.len() - 1);
+    }
+    match steps.get_mut(index.unwrap_or_default()) {
+        Some(TurnStep::Tool(tc)) => tc,
+        _ => unreachable!("the tool step was found or just pushed"),
+    }
+}
+
+/// Record a call the agent is about to execute.
+pub(crate) fn upsert_tool_step(
+    steps: &mut Vec<TurnStep>,
+    id: &str,
+    name: &str,
+    args_summary: String,
+    args_pretty: String,
+) {
+    if tool_step_mut(steps, id).is_some() {
+        let tc = add_tool_step(steps, id, name);
+        tc.name = name.to_string();
+        tc.args_summary = args_summary;
+        tc.args_pretty = args_pretty;
+        tc.status = ToolStatus::Running;
+        return;
+    }
+    // The streamed placeholder never received the final id (e.g. after a
+    // dropped tool_call_end): upgrade it in place instead of appending a
+    // duplicate row.
+    let placeholder = steps.iter_mut().find_map(|step| match step {
+        TurnStep::Tool(tc)
+            if tc.name == name
+                && tc.status == ToolStatus::Running
+                && tc.output.is_empty()
+                && tc.args_summary.is_empty() =>
+        {
+            Some(tc)
+        }
+        _ => None,
+    });
+    if let Some(tc) = placeholder {
+        tc.id = id.to_string();
+        tc.args_summary = args_summary;
+        tc.args_pretty = args_pretty;
+        return;
+    }
+    let tc = add_tool_step(steps, id, name);
+    tc.args_summary = args_summary;
+    tc.args_pretty = args_pretty;
+}
+
+/// Now, in the same unit the stored messages carry.
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Debug)]
 pub enum ChatItem {
     User {
@@ -52,10 +162,16 @@ pub enum ChatItem {
     },
     Assistant {
         id: String,
-        thinking: Option<ThinkingBlock>,
-        tool_calls: Vec<ToolCallItem>,
+        /// Everything that happened before the answer, in order.
+        steps: Vec<TurnStep>,
         text: String,
         is_streaming: bool,
+        /// When the run's first step arrived: the run's clock.
+        started_ms: i64,
+        /// Set when the run stops; `None` while it is still going.
+        ended_ms: Option<i64>,
+        /// A finished run keeps one header line and unfolds on a click.
+        expanded: bool,
     },
     SystemNotice {
         #[allow(dead_code)]
@@ -67,9 +183,17 @@ pub enum ChatItem {
 
 #[derive(Clone, Debug)]
 pub enum ChatAction {
-    ToggleThinking(String),
-    ToggleToolCall { message_id: String, tool_id: String },
-    ToggleAllTools(String),
+    /// Unfold the steps of a run (the answer stays visible either way).
+    ToggleRun(String),
+    /// A run can think more than once, so the step says which thought.
+    ToggleThinking {
+        message_id: String,
+        step_index: usize,
+    },
+    ToggleToolCall {
+        message_id: String,
+        tool_id: String,
+    },
     CopyCode(String),
     CopyMessage(String),
     QuickPrompt(String),
@@ -604,23 +728,20 @@ fn render_chat_item(
 
         ChatItem::Assistant {
             id,
-            thinking,
-            tool_calls,
+            steps,
             text,
             is_streaming,
+            started_ms,
+            ended_ms,
+            expanded,
         } => {
-            let msg_id_thinking = id.clone();
-            let msg_id_all_tools = id.clone();
+            let msg_id_run = id.clone();
             let text_for_copy = text.clone();
-            let on_toggle_thinking = dispatch;
-            let on_toggle_all_tools = dispatch;
+            let on_toggle_run = dispatch;
             let on_copy_msg = dispatch;
             let asst_group: SharedString = format!("asst-msg-{}", m_idx).into();
-            // Label and action must come from the same predicate: "any expanded"
-            // for the label against "any collapsed" for the click meant two of
-            // four open cards rendered "全部收起" and expanded the other two.
-            let all_tools_expanded =
-                !tool_calls.is_empty() && tool_calls.iter().all(|t| t.expanded);
+            let tool_count = steps.iter().filter(|s| s.as_tool().is_some()).count();
+            let elapsed = (*ended_ms).unwrap_or_else(now_ms) - *started_ms;
 
             div()
                 .group(asst_group.clone())
@@ -628,161 +749,70 @@ fn render_chat_item(
                 .flex_col()
                 .gap_2p5()
                 .w_full()
-                // Thinking is prose, not a card. A bordered box per turn read
-                // as a second kind of tool step, so a long run looked like a
-                // stack of identical slabs: two boxes for every command.
-                .when_some(thinking.as_ref(), |this, tb| {
-                    if tb.text.is_empty() && !tb.is_streaming {
-                        return this;
-                    }
-                    let label = if tb.is_streaming {
-                        "思考中".to_string()
-                    } else if let Some(secs) = tb.duration_secs {
-                        format!("思考了 {:.1} 秒", secs)
-                    } else {
-                        "思考".to_string()
-                    };
-                    // A turn can think for a thousand tokens; all of it pushes
-                    // the answer off screen, so the opening lines stand in
-                    // until somebody asks for the rest.
-                    let long = tb.text.chars().count() > THINKING_PREVIEW_CHARS;
-                    let shown: String = if tb.expanded || !long {
-                        tb.text.clone()
-                    } else {
-                        let mut cut: String =
-                            tb.text.chars().take(THINKING_PREVIEW_CHARS).collect();
-                        cut.push('\u{2026}');
-                        cut
-                    };
-                    let thinking_id = msg_id_thinking.clone();
-
+                // A run of tools is one entry, not one entry per command. The
+                // header says what the run did and how long it took, so a
+                // seven-step turn is one line in a finished transcript.
+                .when(!steps.is_empty(), |this| {
                     this.child(
                         div()
+                            .id(("run-toggle", m_idx))
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(radius_md())
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .hover(|s| s.bg(palette.hover_bg))
+                            .on_click(window.listener_for(entity, move |this, _, window, cx| {
+                                on_toggle_run(
+                                    this,
+                                    ChatAction::ToggleRun(msg_id_run.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                Icon::new(if *expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(palette.text_muted),
+                            )
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
+                                if *is_streaming {
+                                    palette.streaming_green
+                                } else {
+                                    palette.border_strong
+                                },
+                            ))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
                                     .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
-                                        if tb.is_streaming {
-                                            palette.streaming_green
-                                        } else {
-                                            palette.border_strong
-                                        },
-                                    ))
-                                    .child(div().child(label))
-                                    .when(long, |this| {
-                                        this.child(
-                                            div()
-                                                .id(("thinking-toggle", m_idx))
-                                                .px_1()
-                                                .rounded(radius_sm())
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(palette.hover_bg))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(window.listener_for(
-                                                    entity,
-                                                    move |this, _, window, cx| {
-                                                        on_toggle_thinking(
-                                                            this,
-                                                            ChatAction::ToggleThinking(
-                                                                thinking_id.clone(),
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(if tb.expanded {
-                                                    "收起"
-                                                } else {
-                                                    "展开"
-                                                }),
-                                        )
-                                    }),
-                            )
-                            .when(!shown.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .line_height(relative(1.65))
-                                        .text_color(palette.text_secondary)
-                                        .child(shown),
-                                )
-                            }),
+                                    .text_color(palette.text_secondary)
+                                    .child(run_summary(steps, tool_count, elapsed)),
+                            ),
                     )
                 })
-                // Tool call step cards (Apple Liquid Glass)
-                .when(!tool_calls.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .when(tool_calls.len() > 1, |col| {
-                                col.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .px_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child(format!("{} 次工具调用", tool_calls.len())),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("toggle-all-tools", m_idx))
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(radius_sm())
-                                                .text_xs()
-                                                .text_color(palette.text_secondary)
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(palette.hover_bg)
-                                                        .text_color(palette.text_primary)
-                                                })
-                                                .on_click(window.listener_for(
-                                                    entity,
-                                                    move |this, _, window, cx| {
-                                                        on_toggle_all_tools(
-                                                            this,
-                                                            ChatAction::ToggleAllTools(
-                                                                msg_id_all_tools.clone(),
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(if all_tools_expanded {
-                                                    "全部收起"
-                                                } else {
-                                                    "全部展开"
-                                                }),
-                                        ),
+                .when(*expanded && !steps.is_empty(), |this| {
+                    this.child(div().flex().flex_col().gap_2().pl_2().children(
+                        steps.iter().enumerate().map(|(s_idx, step)| {
+                            match step {
+                                TurnStep::Thinking(tb) => render_thinking_block(
+                                    m_idx, s_idx, id, tb, palette, entity, window,
+                                ),
+                                TurnStep::Tool(tc) => render_tool_call_card(
+                                    m_idx, s_idx, id, tc, palette, mono_font, entity, window,
                                 )
-                            })
-                            .children(tool_calls.iter().enumerate().map(|(t_idx, tc)| {
-                                render_tool_call_card(
-                                    m_idx, t_idx, id, tc, palette, mono_font, entity, window,
-                                )
-                            })),
-                    )
+                                .into_any_element(),
+                            }
+                        }),
+                    ))
                 })
                 // Real Streaming Markdown response
                 .when(!text.is_empty(), |this| {
@@ -852,6 +882,164 @@ fn render_chat_item(
                 .into_any_element()
         }
     }
+}
+
+/// What a run did, in the width of the header line.
+///
+/// It counts by kind rather than listing every command: the list is one click
+/// away, and the line has to stay a line.
+fn run_summary(steps: &[TurnStep], tool_count: usize, elapsed_ms: i64) -> String {
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for step in steps {
+        if let TurnStep::Tool(tc) = step {
+            let kind = tool_kind(&tc.name).to_string();
+            match kinds.iter_mut().find(|(name, _)| *name == kind) {
+                Some((_, count)) => *count += 1,
+                None => kinds.push((kind, 1)),
+            }
+        }
+    }
+    let mut parts: Vec<String> = kinds
+        .iter()
+        .take(3)
+        .map(|(kind, count)| format!("{} 个{}", count, kind))
+        .collect();
+    if kinds.len() > 3 {
+        let rest: usize = kinds.iter().skip(3).map(|(_, count)| count).sum();
+        parts.push(format!("{} 个其他", rest));
+    }
+    if tool_count == 0 {
+        // Nothing ran yet: the run is still thinking, and saying so is the
+        // whole of what happened.
+        return if elapsed_ms > 0 {
+            format!("思考 · 用时 {}", format_elapsed(elapsed_ms))
+        } else {
+            "思考".to_string()
+        };
+    }
+    if elapsed_ms > 0 {
+        parts.push(format!("用时 {}", format_elapsed(elapsed_ms)));
+    }
+    parts.join(" · ")
+}
+
+fn tool_kind(name: &str) -> &str {
+    match name {
+        "bash" | "shell" => "命令",
+        "rg" | "grep" | "search" | "glob" => "搜索",
+        "read" | "view" | "cat" => "读取",
+        "edit" | "write" | "patch" => "编辑",
+        other => other,
+    }
+}
+
+fn format_elapsed(ms: i64) -> String {
+    if ms < 1000 {
+        return format!("{} 毫秒", ms.max(0));
+    }
+    let secs = ms / 1000;
+    if secs < 60 {
+        return format!("{} 秒", secs);
+    }
+    format!("{} 分 {:02} 秒", secs / 60, secs % 60)
+}
+
+/// Thinking is prose, not a card. A bordered box per turn read as a second kind
+/// of tool step, so a long run looked like a stack of identical slabs.
+#[allow(clippy::too_many_arguments)]
+fn render_thinking_block(
+    m_idx: usize,
+    step_index: usize,
+    message_id: &str,
+    tb: &ThinkingBlock,
+    palette: &PiPalette,
+    entity: &Entity<RiftAgentApp>,
+    window: &mut Window,
+) -> AnyElement {
+    // `ThinkingStart` opens a block before any text exists. An empty one that
+    // has stopped is nothing that happened.
+    if tb.text.is_empty() && !tb.is_streaming {
+        return div().into_any_element();
+    }
+    let label = if tb.is_streaming {
+        "思考中".to_string()
+    } else if let Some(secs) = tb.duration_secs {
+        format!("思考了 {:.1} 秒", secs)
+    } else {
+        "思考".to_string()
+    };
+    // A turn can think for a thousand tokens; all of it pushes the answer off
+    // screen, so the opening lines stand in until somebody asks for the rest.
+    let long = tb.text.chars().count() > THINKING_PREVIEW_CHARS;
+    let shown: String = if tb.expanded || !long {
+        tb.text.clone()
+    } else {
+        let mut cut: String = tb.text.chars().take(THINKING_PREVIEW_CHARS).collect();
+        cut.push('\u{2026}');
+        cut
+    };
+    let thinking_id = message_id.to_string();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(if tb.is_streaming {
+                            palette.streaming_green
+                        } else {
+                            palette.border_strong
+                        }),
+                )
+                .child(div().child(label))
+                .when(long, |this| {
+                    this.child(
+                        div()
+                            .id(("thinking-toggle", m_idx * 1000 + step_index))
+                            .px_1()
+                            .rounded(radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(window.listener_for(entity, move |this, _, window, cx| {
+                                dispatch(
+                                    this,
+                                    ChatAction::ToggleThinking {
+                                        message_id: thinking_id.clone(),
+                                        step_index,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(if tb.expanded { "收起" } else { "展开" }),
+                    )
+                }),
+        )
+        .when(!shown.is_empty(), |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .line_height(relative(1.65))
+                    .text_color(palette.text_secondary)
+                    .child(shown),
+            )
+        })
+        .into_any_element()
 }
 
 /// Calm, restrained streaming indicator.

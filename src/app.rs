@@ -30,8 +30,9 @@ use crate::rpc::{
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
 use crate::ui::chat_view::{
-    list_sync, render_chat_view, ChatAction, ChatItem, ChatViewProps, ListSync, ThinkingBlock,
-    ToolCallItem, ToolStatus, Transcript,
+    add_tool_step, list_sync, now_ms, render_chat_view, tool_step_mut, upsert_tool_step,
+    ChatAction, ChatItem, ChatViewProps, ListSync, ThinkingBlock, ToolCallItem, ToolStatus,
+    Transcript, TurnStep,
 };
 use crate::ui::close_dialog::{render_close_dialog, CloseDialogAction};
 use crate::ui::composer::{
@@ -2125,19 +2126,12 @@ impl RiftAgentApp {
             },
             RpcNotification::Event(event) => match event {
                 AgentEvent::AgentStart { .. } => {
-                    close_live_assistant(tab);
                     tab.is_streaming = true;
                     tab.stream_tool_slots.clear();
                     tab.thinking_started_at = None;
-                    let msg_id = Uuid::new_v4().to_string();
-                    tab.streaming_msg_id = Some(msg_id.clone());
-                    tab.messages.push(ChatItem::Assistant {
-                        id: msg_id,
-                        thinking: None,
-                        tool_calls: Vec::new(),
-                        text: String::new(),
-                        is_streaming: true,
-                    });
+                    // One assistant message per step: the run may already be
+                    // open, and then this start is its next step.
+                    ensure_streaming_assistant(tab);
                 }
                 AgentEvent::MessageUpdate {
                     assistant_message_event,
@@ -2162,12 +2156,8 @@ impl RiftAgentApp {
                     // below keeps writing to other tab fields.
                     let transcript = tab.messages.clone();
                     let mut rows = transcript.borrow_mut();
-                    let Some(ChatItem::Assistant {
-                        thinking,
-                        tool_calls,
-                        text,
-                        ..
-                    }) = live_assistant_in(&mut rows, live_id.as_deref())
+                    let Some(ChatItem::Assistant { steps, text, .. }) =
+                        live_assistant_in(&mut rows, live_id.as_deref())
                     else {
                         return;
                     };
@@ -2175,41 +2165,23 @@ impl RiftAgentApp {
                     match assistant_message_event {
                         AssistantMessageEvent::ThinkingStart { .. } => {
                             tab.thinking_started_at = Some(Instant::now());
-                            if thinking.is_none() {
-                                *thinking = Some(ThinkingBlock {
-                                    text: String::new(),
-                                    duration_secs: None,
-                                    is_streaming: true,
-                                    expanded: false,
-                                });
-                            }
+                            open_thinking_step(steps);
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                            if thinking.is_none() {
-                                tab.thinking_started_at = Some(Instant::now());
-                                *thinking = Some(ThinkingBlock {
-                                    text: String::new(),
-                                    duration_secs: None,
-                                    is_streaming: true,
-                                    expanded: false,
-                                });
-                            }
-                            if let Some(tb) = thinking.as_mut() {
-                                tb.text.push_str(&delta);
-                            }
+                            tab.thinking_started_at.get_or_insert_with(Instant::now);
+                            open_thinking_step(steps).text.push_str(&delta);
                         }
                         AssistantMessageEvent::ThinkingEnd { content, .. } => {
                             let elapsed = tab
                                 .thinking_started_at
                                 .take()
                                 .map(|t| t.elapsed().as_secs_f32());
-                            if let Some(tb) = thinking.as_mut() {
-                                if tb.text.is_empty() && !content.is_empty() {
-                                    tb.text = content;
-                                }
-                                tb.is_streaming = false;
-                                tb.duration_secs = elapsed;
+                            let tb = open_thinking_step(steps);
+                            if tb.text.is_empty() && !content.is_empty() {
+                                tb.text = content;
                             }
+                            tb.is_streaming = false;
+                            tb.duration_secs = elapsed;
                         }
                         AssistantMessageEvent::TextStart { .. } => {
                             if !text.is_empty() && !text.ends_with('\n') {
@@ -2234,18 +2206,7 @@ impl RiftAgentApp {
                             // Record the content-index -> id mapping first so every
                             // later delta lands in this call deterministically.
                             tab.stream_tool_slots.insert(content_index, tc_id.clone());
-                            if !tool_calls.iter().any(|tc| tc.id == tc_id) {
-                                tool_calls.push(ToolCallItem {
-                                    id: tc_id,
-                                    name: tc_name,
-                                    args_summary: String::new(),
-                                    args_pretty: String::new(),
-                                    output: String::new(),
-                                    duration_ms: None,
-                                    status: ToolStatus::Running,
-                                    expanded: false,
-                                });
-                            }
+                            add_tool_step(steps, &tc_id, &tc_name);
                         }
                         AssistantMessageEvent::ToolcallDelta {
                             content_index,
@@ -2256,24 +2217,14 @@ impl RiftAgentApp {
                                 .get(&content_index)
                                 .cloned()
                                 .unwrap_or_else(|| format!("stream-tc-{content_index}"));
-                            if !tool_calls.iter().any(|tc| tc.id == slot_id) {
-                                // Deltas before a matching start event: create the
-                                // placeholder once, keyed by this content index.
+                            // Deltas before a matching start event: create the
+                            // placeholder once, keyed by this content index.
+                            if tool_step_mut(steps, &slot_id).is_none() {
                                 tab.stream_tool_slots.insert(content_index, slot_id.clone());
-                                tool_calls.push(ToolCallItem {
-                                    id: slot_id.clone(),
-                                    name: "tool".to_string(),
-                                    args_summary: String::new(),
-                                    args_pretty: String::new(),
-                                    output: String::new(),
-                                    duration_ms: None,
-                                    status: ToolStatus::Running,
-                                    expanded: false,
-                                });
                             }
-                            if let Some(tc) = tool_calls.iter_mut().find(|tc| tc.id == slot_id) {
-                                tc.args_pretty.push_str(&delta);
-                            }
+                            add_tool_step(steps, &slot_id, "tool")
+                                .args_pretty
+                                .push_str(&delta);
                         }
                         AssistantMessageEvent::ToolcallEnd {
                             content_index,
@@ -2297,48 +2248,44 @@ impl RiftAgentApp {
                                 .or_else(|| tool_call.get("args"))
                                 .cloned();
 
-                            let idx = tool_calls.iter().position(|tc| {
-                                tc.id == slot_id
-                                    || real_id.as_deref().map(|rid| tc.id == rid).unwrap_or(false)
-                            });
-
-                            if let Some(i) = idx {
-                                let tc = &mut tool_calls[i];
-                                if let Some(rid) = real_id.clone() {
-                                    tc.id = rid;
-                                }
-                                if let Some(rname) = real_name.clone() {
-                                    tc.name = rname;
-                                }
-                                if let Some(args) = args_val.clone() {
-                                    tc.args_pretty = serde_json::to_string_pretty(&args)
-                                        .unwrap_or_else(|_| tc.args_pretty.clone());
-                                    tc.args_summary = summarize_args(&args);
-                                }
-                                let final_id = tc.id.clone();
-                                tab.stream_tool_slots.insert(content_index, final_id);
-                            } else {
+                            if tool_step_mut(steps, &slot_id).is_none()
+                                && real_id
+                                    .as_deref()
+                                    .is_none_or(|rid| tool_step_mut(steps, rid).is_none())
+                            {
                                 // No slot at all (e.g. after a reconnect): never drop
                                 // the tool call, materialise it from the end event.
-                                let args_pretty = args_val
-                                    .as_ref()
-                                    .and_then(|a| serde_json::to_string_pretty(a).ok())
-                                    .unwrap_or_default();
-                                let args_summary =
-                                    args_val.as_ref().map(summarize_args).unwrap_or_default();
-                                let final_id = real_id.clone().unwrap_or(slot_id);
-                                tool_calls.push(ToolCallItem {
-                                    id: final_id.clone(),
-                                    name: real_name.unwrap_or_else(|| "tool".to_string()),
-                                    args_summary,
-                                    args_pretty,
-                                    output: String::new(),
-                                    duration_ms: None,
-                                    status: ToolStatus::Running,
-                                    expanded: false,
-                                });
-                                tab.stream_tool_slots.insert(content_index, final_id);
+                                add_tool_step(
+                                    steps,
+                                    real_id.as_deref().unwrap_or(&slot_id),
+                                    real_name.as_deref().unwrap_or("tool"),
+                                );
                             }
+                            let landed = steps.iter_mut().find_map(|step| match step {
+                                TurnStep::Tool(tc)
+                                    if tc.id == slot_id
+                                        || real_id.as_deref().is_some_and(|rid| tc.id == rid) =>
+                                {
+                                    Some(tc)
+                                }
+                                _ => None,
+                            });
+                            let Some(tc) = landed else {
+                                return;
+                            };
+                            if let Some(rid) = real_id {
+                                tc.id = rid;
+                            }
+                            if let Some(rname) = real_name {
+                                tc.name = rname;
+                            }
+                            if let Some(args) = args_val {
+                                tc.args_pretty = serde_json::to_string_pretty(&args)
+                                    .unwrap_or_else(|_| tc.args_pretty.clone());
+                                tc.args_summary = summarize_args(&args);
+                            }
+                            let final_id = tc.id.clone();
+                            tab.stream_tool_slots.insert(content_index, final_id);
                         }
                         AssistantMessageEvent::Start
                         | AssistantMessageEvent::Done { .. }
@@ -2354,42 +2301,17 @@ impl RiftAgentApp {
                     ensure_streaming_assistant(tab);
                     let transcript = tab.messages.clone();
                     let mut rows = transcript.borrow_mut();
-                    if let Some(ChatItem::Assistant { tool_calls, .. }) =
+                    if let Some(ChatItem::Assistant { steps, .. }) =
                         live_assistant_in(&mut rows, tab.streaming_msg_id.as_deref())
                     {
                         let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
-                        let args_summary = summarize_args(&args);
-                        if let Some(existing) =
-                            tool_calls.iter_mut().find(|tc| tc.id == tool_call_id)
-                        {
-                            existing.name = tool_name;
-                            existing.args_summary = args_summary;
-                            existing.args_pretty = args_pretty;
-                            existing.status = ToolStatus::Running;
-                        } else if let Some(existing) = tool_calls.iter_mut().find(|tc| {
-                            tc.name == tool_name
-                                && matches!(tc.status, ToolStatus::Running)
-                                && tc.output.is_empty()
-                                && tc.args_summary.is_empty()
-                        }) {
-                            // The streamed placeholder never received the final id
-                            // (e.g. after a dropped tool_call_end): upgrade it in place
-                            // instead of appending a duplicate card.
-                            existing.id = tool_call_id.clone();
-                            existing.args_summary = args_summary;
-                            existing.args_pretty = args_pretty;
-                        } else {
-                            tool_calls.push(ToolCallItem {
-                                id: tool_call_id,
-                                name: tool_name,
-                                args_summary,
-                                args_pretty,
-                                output: String::new(),
-                                duration_ms: None,
-                                status: ToolStatus::Running,
-                                expanded: false,
-                            });
-                        }
+                        upsert_tool_step(
+                            steps,
+                            &tool_call_id,
+                            &tool_name,
+                            summarize_args(&args),
+                            args_pretty,
+                        );
                     }
                 }
                 AgentEvent::ToolExecutionUpdate {
@@ -2656,17 +2578,31 @@ impl RiftAgentApp {
         cx: &mut Context<Self>,
     ) {
         match action {
-            ChatAction::ToggleThinking(msg_id) => {
+            ChatAction::ToggleRun(msg_id) => {
                 let tab = self.active_tab_mut();
-                if let Some(ChatItem::Assistant {
-                    thinking: Some(tb), ..
-                }) = tab
+                if let Some(ChatItem::Assistant { expanded, .. }) = tab
                     .messages
                     .borrow_mut()
                     .iter_mut()
                     .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == msg_id.as_str()))
                 {
-                    tb.expanded = !tb.expanded;
+                    *expanded = !*expanded;
+                }
+            }
+            ChatAction::ToggleThinking {
+                message_id,
+                step_index,
+            } => {
+                let tab = self.active_tab_mut();
+                if let Some(ChatItem::Assistant { steps, .. }) = tab
+                    .messages
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
+                {
+                    if let Some(TurnStep::Thinking(tb)) = steps.get_mut(step_index) {
+                        tb.expanded = !tb.expanded;
+                    }
                 }
             }
             ChatAction::ToggleToolCall {
@@ -2674,13 +2610,13 @@ impl RiftAgentApp {
                 tool_id,
             } => {
                 let tab = self.active_tab_mut();
-                if let Some(ChatItem::Assistant { tool_calls, .. }) = tab
+                if let Some(ChatItem::Assistant { steps, .. }) = tab
                     .messages
                     .borrow_mut()
                     .iter_mut()
                     .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
                 {
-                    if let Some(tc) = tool_calls.iter_mut().find(|t| t.id == tool_id) {
+                    if let Some(tc) = tool_step_mut(steps, &tool_id) {
                         tc.expanded = !tc.expanded;
                     }
                 }
@@ -2700,23 +2636,6 @@ impl RiftAgentApp {
                     self.show_toast("复制失败：无法访问系统剪贴板", true, cx);
                 }
                 return;
-            }
-            ChatAction::ToggleAllTools(msg_id) => {
-                let tab = self.active_tab_mut();
-                if let Some(ChatItem::Assistant { tool_calls, .. }) = tab
-                    .messages
-                    .borrow_mut()
-                    .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == msg_id.as_str()))
-                {
-                    // One predicate for both directions: everything open means
-                    // collapse, anything closed means open.
-                    let all_expanded =
-                        !tool_calls.is_empty() && tool_calls.iter().all(|t| t.expanded);
-                    for tc in tool_calls.iter_mut() {
-                        tc.expanded = !all_expanded;
-                    }
-                }
             }
             ChatAction::QuickPrompt(prompt) => {
                 self.submit_prompt(prompt, PromptDispatch::Prompt, cx);
@@ -6690,9 +6609,7 @@ fn tool_call_in<'a>(
     tool_call_id: &str,
 ) -> Option<&'a mut ToolCallItem> {
     messages.iter_mut().rev().find_map(|item| match item {
-        ChatItem::Assistant { tool_calls, .. } => {
-            tool_calls.iter_mut().find(|tc| tc.id == tool_call_id)
-        }
+        ChatItem::Assistant { steps, .. } => tool_step_mut(steps, tool_call_id),
         _ => None,
     })
 }
@@ -6702,10 +6619,12 @@ fn tool_call_in<'a>(
 /// session. A steered turn spans two bubbles, so every message is swept.
 fn mark_running_tools_interrupted(messages: &mut [ChatItem]) {
     for item in messages.iter_mut() {
-        if let ChatItem::Assistant { tool_calls, .. } = item {
-            for tc in tool_calls.iter_mut() {
-                if tc.status == ToolStatus::Running {
-                    tc.status = ToolStatus::Interrupted;
+        if let ChatItem::Assistant { steps, .. } = item {
+            for step in steps.iter_mut() {
+                if let TurnStep::Tool(tc) = step {
+                    if tc.status == ToolStatus::Running {
+                        tc.status = ToolStatus::Interrupted;
+                    }
                 }
             }
         }
@@ -6727,6 +6646,27 @@ fn close_live_assistant(tab: &mut TabSession) {
 /// A turn reached a terminal event: spinner off, timers off, nothing dangling.
 fn end_stream(tab: &mut TabSession) {
     mark_running_tools_interrupted(&mut tab.messages.borrow_mut());
+    // Stop the run's clock before the id is released, and fold the steps away
+    // when the message that closed the run carries the answer: a finished run
+    // should read as one line, not as a log. A tool-only turn keeps its steps
+    // open -- the run is not over, it is waiting for the next one.
+    let transcript = tab.messages.clone();
+    {
+        let mut rows = transcript.borrow_mut();
+        if let Some(ChatItem::Assistant {
+            steps,
+            text,
+            ended_ms,
+            expanded,
+            ..
+        }) = live_assistant_in(&mut rows, tab.streaming_msg_id.as_deref())
+        {
+            ended_ms.get_or_insert_with(now_ms);
+            if !text.is_empty() && steps.len() > 1 {
+                *expanded = false;
+            }
+        }
+    }
     close_live_assistant(tab);
     tab.is_streaming = false;
     tab.stream_tool_slots.clear();
@@ -6745,19 +6685,73 @@ fn ensure_streaming_assistant(tab: &mut TabSession) {
     if has_live {
         return;
     }
+    open_run(tab);
+}
+
+/// Open the row a new assistant message writes into, or continue the open run.
+///
+/// A run with tools is one assistant message per step, and only the last one
+/// carries the answer. Reusing the open row while it has no answer yet keeps
+/// the run in one entry; the row it lands in was opened by an earlier step, so
+/// its clock keeps running from the first step rather than from this one.
+fn open_run(tab: &mut TabSession) {
     // The newest bubble may still be flagged as streaming (a steer, an error
     // notice): close it before opening the next one so the transcript stays in
     // order and no old spinner is left behind.
     close_live_assistant(tab);
+    let transcript = tab.messages.clone();
+    let mut rows = transcript.borrow_mut();
+    // A `ChatItem::User` between two runs means a new prompt started; it is
+    // never the last row inside a run, so this check cannot merge two prompts.
+    let continues_run = matches!(
+        rows.last(),
+        Some(ChatItem::Assistant { steps, text, .. }) if text.is_empty() && !steps.is_empty()
+    );
+    if continues_run {
+        if let Some(ChatItem::Assistant {
+            id,
+            is_streaming,
+            ended_ms,
+            ..
+        }) = rows.last_mut()
+        {
+            *is_streaming = true;
+            *ended_ms = None;
+            tab.streaming_msg_id = Some(id.clone());
+        }
+        return;
+    }
     let msg_id = Uuid::new_v4().to_string();
     tab.streaming_msg_id = Some(msg_id.clone());
-    tab.messages.push(ChatItem::Assistant {
+    rows.push(ChatItem::Assistant {
         id: msg_id,
-        thinking: None,
-        tool_calls: Vec::new(),
+        steps: Vec::new(),
         text: String::new(),
         is_streaming: true,
+        started_ms: now_ms(),
+        ended_ms: None,
+        expanded: true,
     });
+}
+
+/// The thought a delta belongs to: the run's open one, or a new step.
+///
+/// A tool call closes the thought before it, so the next delta starts a step of
+/// its own instead of appending into text the reader has already passed.
+fn open_thinking_step(steps: &mut Vec<TurnStep>) -> &mut ThinkingBlock {
+    let open = matches!(steps.last(), Some(TurnStep::Thinking(tb)) if tb.is_streaming);
+    if !open {
+        steps.push(TurnStep::Thinking(ThinkingBlock {
+            text: String::new(),
+            duration_secs: None,
+            is_streaming: true,
+            expanded: false,
+        }));
+    }
+    match steps.last_mut() {
+        Some(TurnStep::Thinking(tb)) => tb,
+        _ => unreachable!("just pushed a thinking step"),
+    }
 }
 
 fn summarize_args(args: &serde_json::Value) -> String {
@@ -6985,13 +6979,18 @@ fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
                 text,
                 timestamp: None,
             }),
-            "assistant" => items.push(ChatItem::Assistant {
-                id,
-                thinking: None,
-                tool_calls: Vec::new(),
-                text,
-                is_streaming: false,
-            }),
+            "assistant" => {
+                let started = now_ms();
+                items.push(ChatItem::Assistant {
+                    id,
+                    steps: Vec::new(),
+                    text,
+                    is_streaming: false,
+                    started_ms: started,
+                    ended_ms: Some(started),
+                    expanded: false,
+                })
+            }
             _ => {}
         }
     }
@@ -7152,69 +7151,107 @@ fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem>
                 }
             }
             "assistant" => {
-                let thinking = parts
-                    .iter()
-                    .find(|part| {
-                        matches!(
-                            part.get("type").and_then(|t| t.as_str()),
-                            Some("thinking") | Some("reasoning")
-                        )
-                    })
-                    .map(|part| ThinkingBlock {
-                        text: part
-                            .get("thinking")
-                            .or_else(|| part.get("text"))
-                            .and_then(|t| t.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        duration_secs: None,
-                        is_streaming: false,
-                        expanded: false,
-                    })
-                    .filter(|block| !block.text.trim().is_empty());
-
-                let tool_calls: Vec<ToolCallItem> = parts
-                    .iter()
-                    .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("toolCall"))
-                    .map(|part| {
-                        let tool_id = part
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let args = part.get("arguments").cloned().unwrap_or_default();
-                        let result = results.get(&tool_id);
-                        ToolCallItem {
-                            id: tool_id.clone(),
-                            name: part
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool")
-                                .to_string(),
-                            args_summary: summarize_args(&args),
-                            args_pretty: serde_json::to_string_pretty(&args).unwrap_or_default(),
-                            output: result.map(|(out, _)| out.clone()).unwrap_or_default(),
-                            duration_ms: durations.get(&tool_id).copied(),
-                            // No recorded result: the call happened, nothing came
-                            // back to show. `Running` would be a lie forever.
-                            status: match result.map(|(_, is_error)| *is_error) {
-                                Some(true) => ToolStatus::Error,
-                                _ => ToolStatus::Done,
-                            },
-                            expanded: false,
+                // Steps in the order the model produced them: a thought and
+                // the calls that followed it are one sequence, not two columns.
+                let mut steps: Vec<TurnStep> = Vec::new();
+                for part in parts.iter() {
+                    match part.get("type").and_then(|t| t.as_str()) {
+                        Some("thinking") | Some("reasoning") => {
+                            let thought = part
+                                .get("thinking")
+                                .or_else(|| part.get("text"))
+                                .and_then(|t| t.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if thought.trim().is_empty() {
+                                continue;
+                            }
+                            steps.push(TurnStep::Thinking(ThinkingBlock {
+                                text: thought,
+                                duration_secs: None,
+                                is_streaming: false,
+                                expanded: false,
+                            }));
                         }
-                    })
-                    .collect();
+                        Some("toolCall") => {
+                            let tool_id = part
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let args = part.get("arguments").cloned().unwrap_or_default();
+                            let result = results.get(&tool_id);
+                            steps.push(TurnStep::Tool(ToolCallItem {
+                                id: tool_id.clone(),
+                                name: part
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("tool")
+                                    .to_string(),
+                                args_summary: summarize_args(&args),
+                                args_pretty: serde_json::to_string_pretty(&args)
+                                    .unwrap_or_default(),
+                                output: result.map(|(out, _)| out.clone()).unwrap_or_default(),
+                                duration_ms: durations.get(&tool_id).copied(),
+                                // No recorded result: the call happened, nothing
+                                // came back to show. `Running` would be a lie
+                                // forever.
+                                status: match result.map(|(_, is_error)| *is_error) {
+                                    Some(true) => ToolStatus::Error,
+                                    _ => ToolStatus::Done,
+                                },
+                                expanded: false,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
 
-                if text.trim().is_empty() && thinking.is_none() && tool_calls.is_empty() {
+                if text.trim().is_empty() && steps.is_empty() {
                     continue;
                 }
+                // The stored messages carry the run's clock: a resumed session
+                // would otherwise restart every header at zero.
+                let started = msg
+                    .get("timestamp")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(now_ms);
+                let ended =
+                    started + msg.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
+                // A message after a tool-only step is that run's next step, or
+                // the answer that closes it -- either way it belongs to the same
+                // row. A run that already has text is over, so the row after it
+                // starts fresh.
+                let continues = match items.last_mut() {
+                    Some(ChatItem::Assistant {
+                        steps: open,
+                        text: open_text,
+                        ended_ms,
+                        expanded,
+                        ..
+                    }) if open_text.is_empty() && !open.is_empty() => {
+                        open.append(&mut steps);
+                        if !text.trim().is_empty() {
+                            *open_text = text.clone();
+                        }
+                        *ended_ms = Some(ended);
+                        *expanded = open.len() <= 1;
+                        true
+                    }
+                    _ => false,
+                };
+                if continues {
+                    continue;
+                }
+                let expanded = steps.len() <= 1;
                 items.push(ChatItem::Assistant {
                     id,
-                    thinking,
-                    tool_calls,
+                    steps,
                     text,
                     is_streaming: false,
+                    started_ms: started,
+                    ended_ms: Some(ended),
+                    expanded,
                 });
             }
             _ => {}
@@ -7337,7 +7374,7 @@ mod tests {
     };
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
-    use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
+    use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus, TurnStep};
 
     #[test]
     fn a_requested_persona_is_not_the_applied_one_until_the_child_confirms() {
@@ -7421,8 +7458,7 @@ mod tests {
         assert!(matches!(&items[0], ChatItem::User { text, .. } if text == "看看这个文件"));
 
         let ChatItem::Assistant {
-            thinking,
-            tool_calls,
+            steps,
             text,
             is_streaming,
             ..
@@ -7432,13 +7468,21 @@ mod tests {
         };
         assert_eq!(text, "我读一下。");
         assert!(!is_streaming);
-        assert_eq!(
-            thinking.as_ref().map(|t| t.text.as_str()),
-            Some("先读文件"),
-            "思考块在重载后必须还在"
+        let thoughts: Vec<&str> = steps
+            .iter()
+            .filter_map(|step| match step {
+                TurnStep::Thinking(tb) => Some(tb.text.as_str()),
+                TurnStep::Tool(_) => None,
+            })
+            .collect();
+        assert_eq!(thoughts, vec!["先读文件"], "思考块在重载后必须还在");
+        let calls: Vec<&ToolCallItem> = steps.iter().filter_map(|s| s.as_tool()).collect();
+        assert_eq!(calls.len(), 1, "工具调用在重载后必须还在");
+        assert!(
+            matches!(steps[0], TurnStep::Thinking(_)),
+            "步骤要按模型产生的顺序排，思考在调用之前"
         );
-        assert_eq!(tool_calls.len(), 1, "工具卡片在重载后必须还在");
-        let card = &tool_calls[0];
+        let card = calls[0];
         assert_eq!(card.id, "call-1");
         assert_eq!(card.name, "read");
         assert_eq!(card.args_summary, "a.txt");
@@ -7458,12 +7502,13 @@ mod tests {
             }
         ]);
         let items = chat_items_from_rpc_messages(raw.as_array().unwrap());
-        let ChatItem::Assistant { tool_calls, .. } = &items[0] else {
+        let ChatItem::Assistant { steps, .. } = &items[0] else {
             panic!("tool-only assistant turns must survive the projection");
         };
-        assert_eq!(tool_calls[0].status, ToolStatus::Done);
-        assert_eq!(tool_calls[0].args_summary, "make");
-        assert!(tool_calls[0].output.is_empty());
+        let card = steps[0].as_tool().expect("one call");
+        assert_eq!(card.status, ToolStatus::Done);
+        assert_eq!(card.args_summary, "make");
+        assert!(card.output.is_empty());
     }
 
     #[test]
@@ -7490,12 +7535,81 @@ mod tests {
             }
         ]);
         let items = chat_items_from_rpc_messages(raw.as_array().unwrap());
-        let ChatItem::Assistant { tool_calls, .. } = &items[0] else {
+        let ChatItem::Assistant { steps, .. } = &items[0] else {
             panic!("tool-only assistant turns must survive the projection");
         };
-        assert_eq!(tool_calls[0].duration_ms, Some(143));
+        let calls: Vec<&ToolCallItem> = steps.iter().filter_map(|s| s.as_tool()).collect();
+        assert_eq!(calls[0].duration_ms, Some(143));
         // No result, no recorded time: unknown, not zero.
-        assert_eq!(tool_calls[1].duration_ms, None);
+        assert_eq!(calls[1].duration_ms, None);
+    }
+
+    #[test]
+    fn a_run_of_tool_turns_reloads_as_one_row() {
+        // pi stores one assistant message per step. Reading each of them as its
+        // own row is what made a reloaded seven-step turn look like a log.
+        let raw = serde_json::json!([
+            {
+                "role": "assistant",
+                "timestamp": 1_000i64,
+                "durationMs": 2_000i64,
+                "content": [
+                    { "type": "thinking", "thinking": "先看看目录" },
+                    { "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "ls" } }
+                ]
+            },
+            {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "isError": false,
+                "durationMs": 30i64,
+                "content": [{ "type": "text", "text": "src" }]
+            },
+            {
+                "role": "assistant",
+                "timestamp": 4_000i64,
+                "durationMs": 1_000i64,
+                "content": [
+                    { "type": "toolCall", "id": "c2", "name": "bash", "arguments": { "command": "git status" } }
+                ]
+            },
+            {
+                "role": "toolResult",
+                "toolCallId": "c2",
+                "isError": false,
+                "durationMs": 20i64,
+                "content": [{ "type": "text", "text": "clean" }]
+            },
+            {
+                "role": "assistant",
+                "timestamp": 6_000i64,
+                "durationMs": 500i64,
+                "content": [{ "type": "text", "text": "工作区是干净的。" }]
+            }
+        ]);
+        let items = chat_items_from_rpc_messages(raw.as_array().unwrap());
+        assert_eq!(items.len(), 1, "一整轮应当只有一行");
+        let ChatItem::Assistant {
+            steps,
+            text,
+            started_ms,
+            ended_ms,
+            expanded,
+            ..
+        } = &items[0]
+        else {
+            panic!("the run is one assistant row");
+        };
+        assert_eq!(text, "工作区是干净的。");
+        let calls: Vec<&ToolCallItem> = steps.iter().filter_map(|s| s.as_tool()).collect();
+        assert_eq!(calls.len(), 2, "两个命令都留着");
+        assert_eq!(calls[0].output, "src");
+        assert_eq!(calls[1].output, "clean");
+        // The run's clock spans the steps, not the last message alone.
+        assert_eq!(*started_ms, 1_000);
+        assert_eq!(*ended_ms, Some(6_500));
+        // A finished run of several steps folds to its header line.
+        assert!(!*expanded);
     }
 
     #[test]
@@ -7546,25 +7660,33 @@ mod tests {
         let mut messages = vec![
             ChatItem::Assistant {
                 id: "a1".to_string(),
-                thinking: None,
-                tool_calls: vec![tool("t1", ToolStatus::Running)],
+                steps: vec![TurnStep::Tool(tool("t1", ToolStatus::Running))],
                 text: String::new(),
                 is_streaming: false,
+                started_ms: 0,
+                ended_ms: None,
+                expanded: true,
             },
             ChatItem::Assistant {
                 id: "a2".to_string(),
-                thinking: None,
-                tool_calls: vec![tool("t2", ToolStatus::Done), tool("t3", ToolStatus::Error)],
+                steps: vec![
+                    TurnStep::Tool(tool("t2", ToolStatus::Done)),
+                    TurnStep::Tool(tool("t3", ToolStatus::Error)),
+                ],
                 text: String::new(),
                 is_streaming: true,
+                started_ms: 0,
+                ended_ms: None,
+                expanded: true,
             },
         ];
         mark_running_tools_interrupted(&mut messages);
         let statuses: Vec<ToolStatus> = messages
             .iter()
             .flat_map(|item| match item {
-                ChatItem::Assistant { tool_calls, .. } => tool_calls
+                ChatItem::Assistant { steps, .. } => steps
                     .iter()
+                    .filter_map(|step| step.as_tool())
                     .map(|tc| tc.status.clone())
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
