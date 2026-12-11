@@ -37,6 +37,15 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::component::init(cx);
+            // Quit the application cleanly when the last window closes so the
+            // Windows message loop / accessibility hooks stop polling a
+            // destroyed HWND (0x80070578).
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             // Restore the persisted appearance instead of always starting light.
             let ui_prefs = crate::config::pi_config::load_ui_prefs();
             crate::ui::theme::apply_theme_mode(ui_prefs.dark_mode, cx);
@@ -57,6 +66,13 @@ fn main() {
 
             let rt = tokio_rt.clone();
             cx.open_window(options, move |window, cx| {
+                // Intercept WM_CLOSE before Win32 destroys the HWND out from
+                // under GPUI's VSync thread: quit the app first so the render
+                // loop stops cleanly before PiProcess::drop runs taskkill.
+                window.on_window_should_close(cx, |_window, cx| {
+                    cx.quit();
+                    false
+                });
                 let app_view = cx.new(|cx| RiftAgentApp::new(rt.clone(), window, cx));
                 cx.new(|cx| Root::new(app_view, window, cx))
             })
