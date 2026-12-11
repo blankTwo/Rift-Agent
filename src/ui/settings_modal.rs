@@ -133,6 +133,9 @@ pub enum ProviderProtocol {
     OpenAiCompletions,
     AnthropicMessages,
     OpenAiResponses,
+    /// pi accepts this one too; leaving it out of the picker meant a
+    /// `google-generative-ai` provider displayed as "OpenAI Completions".
+    GoogleGenerativeAi,
 }
 
 impl ProviderProtocol {
@@ -141,6 +144,7 @@ impl ProviderProtocol {
             Self::OpenAiCompletions => "OpenAI Completions",
             Self::AnthropicMessages => "Anthropic Messages",
             Self::OpenAiResponses => "OpenAI Responses",
+            Self::GoogleGenerativeAi => "Google Generative AI",
         }
     }
 
@@ -149,6 +153,7 @@ impl ProviderProtocol {
             Self::OpenAiCompletions => "openai-completions",
             Self::AnthropicMessages => "anthropic-messages",
             Self::OpenAiResponses => "openai-responses",
+            Self::GoogleGenerativeAi => "google-generative-ai",
         }
     }
 
@@ -156,6 +161,7 @@ impl ProviderProtocol {
         match api.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("anthropic-messages") | Some("anthropic") => Self::AnthropicMessages,
             Some("openai-responses") => Self::OpenAiResponses,
+            Some("google-generative-ai") => Self::GoogleGenerativeAi,
             _ => Self::OpenAiCompletions,
         }
     }
@@ -1044,6 +1050,7 @@ fn render_custom_providers_section<V: 'static>(
         ProviderProtocol::OpenAiCompletions,
         ProviderProtocol::AnthropicMessages,
         ProviderProtocol::OpenAiResponses,
+        ProviderProtocol::GoogleGenerativeAi,
     ];
 
     let on_toggle_reasoning = on_action.clone();
