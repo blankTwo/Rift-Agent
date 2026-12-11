@@ -56,6 +56,8 @@ pub struct CommandPaletteForkPoint {
 pub enum CommandPaletteAction {
     Close,
     NewSession,
+    /// Ask for a folder and open a session rooted there.
+    OpenProjectPicker,
     OpenSession {
         path: String,
         cwd: String,
@@ -155,6 +157,12 @@ fn static_commands(
             desc: "创建一个新的 Agent 会话",
             category: "会话",
             action: CommandPaletteAction::NewSession,
+        },
+        PaletteCommandEntry {
+            title: "打开项目…",
+            desc: "选择一个本地文件夹，在新工作区里开始会话",
+            category: "会话",
+            action: CommandPaletteAction::OpenProjectPicker,
         },
         PaletteCommandEntry {
             title: theme_label,

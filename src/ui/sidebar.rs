@@ -44,6 +44,9 @@ pub enum SidebarAction {
         cwd: String,
     },
     OpenSettings,
+    /// Pick a folder and work in it. The client otherwise only ever knew the
+    /// directory it was launched from.
+    OpenProject,
     RefreshSessions,
     ClearSearch,
     /// Restart the RPC child process for the active tab (manual recovery).
@@ -84,6 +87,7 @@ pub fn render_sidebar<V: 'static>(
     }
 
     let on_new = on_action.clone();
+    let on_open_project = on_action.clone();
     let on_toggle_all = on_action.clone();
     let on_refresh = on_action.clone();
     let on_settings = on_action.clone();
@@ -122,6 +126,14 @@ pub fn render_sidebar<V: 'static>(
                                 .label("新建会话")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_new(this, SidebarAction::NewSession, window, cx);
+                                })),
+                        )
+                        .child(
+                            glass_button("sidebar-open-project", &palette, cx)
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_open_project(this, SidebarAction::OpenProject, window, cx);
                                 })),
                         )
                         .child(

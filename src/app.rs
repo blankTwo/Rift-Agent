@@ -244,6 +244,15 @@ fn blank_draft_for(tabs: &[TabSession], cwd: &Path) -> Option<String> {
         .map(|tab| tab.id.clone())
 }
 
+/// The same folder spelled two ways: the picker hands back the canonical path
+/// the shell resolved, which need not match the one a launch argument carried.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Text a freshly requested extension dialog starts with.
 ///
 /// Kept out of `ActiveExtensionDialog` because that type describes *what was
@@ -941,6 +950,75 @@ impl RiftAgentApp {
         self.composer_input.update(cx, |state, cx| {
             state.focus(window, cx);
         });
+    }
+
+    /// Ask the shell for a folder, then work in it.
+    ///
+    /// Until this existed the only workspace the client ever knew was the
+    /// directory it happened to be launched from; opening another project meant
+    /// quitting and starting it there again.
+    fn pick_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("打开项目".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let dir = match picked.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                // `None` is the dialog being cancelled, which is not an error.
+                Ok(Ok(None)) => None,
+                Ok(Err(err)) => {
+                    let _ = this.update_in(cx, |app, _, cx| {
+                        app.show_toast(format!("打开目录选择器失败：{err}"), true, cx);
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let _ = this.update_in(cx, |app, _, cx| {
+                        app.show_toast(format!("目录选择器没有回应：{err}"), true, cx);
+                    });
+                    return;
+                }
+            };
+            let Some(dir) = dir else { return };
+            let _ = this.update_in(cx, |app, window, cx| app.open_project(dir, window, cx));
+        })
+        .detach();
+    }
+
+    /// Switch to the project at `dir`, refreshing everything that is scoped to
+    /// a folder before the tab using it is on screen.
+    fn open_project(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !dir.is_dir() {
+            self.show_toast(format!("目录不存在：{}", dir.display()), true, cx);
+            return;
+        }
+        // A project that is already open is a switch, not a request for one
+        // more tab in it. A draft does not count: it is where 新建会话 lands.
+        let existing = self
+            .tabs
+            .iter()
+            .find(|tab| !tab.is_blank_draft() && same_folder(&tab.cwd, &dir))
+            .map(|tab| tab.id.clone());
+        if let Some(id) = existing {
+            self.active_tab_id = id;
+            self.reload_mcp_servers(&dir);
+            self.reload_plugins(&dir);
+            self.refresh_sessions(cx);
+            self.refresh_project_trust();
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        // Trust banner, MCP servers and plugins all read the *active* tab's
+        // cwd, so they are loaded for the new folder, not the old one.
+        self.reload_mcp_servers(&dir);
+        self.reload_plugins(&dir);
+        self.refresh_sessions(cx);
+        self.open_new_tab(dir, window, cx);
+        self.refresh_project_trust();
     }
 
     /// Focus the tab already showing `session_path`, or open it as a new tab.
@@ -2255,6 +2333,9 @@ impl RiftAgentApp {
                 let cwd = self.active_tab().cwd.clone();
                 self.open_new_tab(cwd, window, cx);
             }
+            SidebarAction::OpenProject => {
+                self.pick_project_folder(window, cx);
+            }
             SidebarAction::ToggleProject(key) => {
                 if !self.collapsed_projects.remove(&key) {
                     self.collapsed_projects.insert(key);
@@ -3264,6 +3345,9 @@ impl RiftAgentApp {
             CommandPaletteAction::NewSession => {
                 let cwd = self.active_tab().cwd.clone();
                 self.open_new_tab(cwd, window, cx);
+            }
+            CommandPaletteAction::OpenProjectPicker => {
+                self.pick_project_folder(window, cx);
             }
             CommandPaletteAction::OpenSession { path, cwd } => {
                 let cwd = if cwd.trim().is_empty() {
@@ -6842,7 +6926,7 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree,
-        mark_running_tools_interrupted, parse_rift_status, RiftState, TabSession,
+        mark_running_tools_interrupted, parse_rift_status, same_folder, RiftState, TabSession,
     };
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
 
@@ -7140,5 +7224,21 @@ mod tests {
             crate::rpc::ThinkingLevel::Medium,
         );
         assert!(!opened.is_blank_draft());
+    }
+
+    #[test]
+    fn a_folder_the_shell_spells_differently_is_the_same_project() {
+        // The picker hands back the path the shell resolved, which is not
+        // necessarily the one a launch argument carried: forward slashes, a
+        // trailing separator and a `..` are all spellings of the same folder.
+        let dir = std::env::temp_dir();
+        let spelled = format!("{}/.", dir.to_string_lossy().replace('\\', "/"));
+        assert!(same_folder(&dir, std::path::Path::new(&spelled)));
+
+        // And a folder that is not there is not silently "the same".
+        assert!(!same_folder(
+            &dir,
+            std::path::Path::new("C:/definitely-not-this-folder")
+        ));
     }
 }

@@ -32,7 +32,7 @@ src/
     ├── mod.rs               # UI module exports
     ├── theme.rs             # Semantic PiPalette tokens derived from gpui-kit ActiveTheme
     ├── titlebar.rs          # Session tabs (with streaming dot), workspace badge, search, inspector toggle
-    ├── sidebar.rs           # New Session, search filter, project-grouped sessions, RPC status footer
+    ├── sidebar.rs           # New Session, open a project folder, search filter, project-grouped sessions, RPC status footer
     ├── chat_view.rs         # User cards, collapsible Thinking accordion, Tool Call step cards, code blocks
     ├── composer.rs          # Docked prompt input, /commands, @file refs, Model/Thinking pills, Send/Steer/Queue/Abort
     ├── inspector.rs         # Right panel: Changes (N), Files, and the session branch Tree tab

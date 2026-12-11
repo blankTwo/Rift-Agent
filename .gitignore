@@ -25,3 +25,6 @@ __pycache__/
 _patch*.py
 _fixtests*.py
 _e2e_bare*.py
+_open_project*.py
+# `git commit -F _msg.txt`: scratch, and `git add -A` used to sweep it in
+_msg.txt
