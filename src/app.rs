@@ -1122,6 +1122,13 @@ impl RiftAgentApp {
             return;
         };
         let removed = self.tabs.remove(pos);
+        // Reading positions are banked by tab id: a closed tab's entry would
+        // sit there forever, and if the list still thought that tab was the
+        // current one, the next switch would bank under it again.
+        self.chat_scroll_memory.remove(id);
+        if self.chat_scroll_tab.as_deref() == Some(id) {
+            self.chat_scroll_tab = None;
+        }
         // The dialog goes away with the tab; the extension that asked must not
         // be left waiting for an answer that can never arrive.
         if let (Some(dialog), Some(client)) = (&removed.active_extension_dialog, &removed.client) {
