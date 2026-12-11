@@ -211,6 +211,23 @@ impl TabSession {
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.cwd.to_string_lossy().to_string())
     }
+
+    /// Nobody has said anything here yet: pi only writes a session file on the
+    /// first turn, so "no transcript and no path" *is* the draft state, and a
+    /// streaming turn is not a draft any more even before its first token is
+    /// drawn.
+    fn is_blank_draft(&self) -> bool {
+        self.session_path.is_none() && self.messages.is_empty() && !self.is_streaming
+    }
+}
+
+/// The draft a "new session" click should land on instead of stacking another
+/// one. Same folder only: the workspace picker routes here too, and a blank tab
+/// in some other project is not the tab the click was asking for.
+fn blank_draft_for(tabs: &[TabSession], cwd: &Path) -> Option<String> {
+    tabs.iter()
+        .find(|tab| tab.is_blank_draft() && tab.cwd == cwd)
+        .map(|tab| tab.id.clone())
 }
 
 /// Text a freshly requested extension dialog starts with.
@@ -884,6 +901,18 @@ impl RiftAgentApp {
 
     /// Open a brand-new live session tab in `cwd`.
     fn open_new_tab(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
+        // Every blank tab looks the same -- same title, same empty transcript,
+        // no session file -- so clicking 新建会话 twice produced two of them and
+        // the button appeared to do nothing. Keep the one that is already there
+        // until somebody actually talks in it.
+        if let Some(id) = blank_draft_for(&self.tabs, &cwd) {
+            self.active_tab_id = id;
+            if self.inspector_tab == InspectorTab::Tree {
+                self.refresh_tree(cx);
+            }
+            cx.notify();
+            return;
+        }
         let tab = TabSession::new(
             cwd,
             "新建会话",
@@ -6797,8 +6826,8 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_items_from_rpc_messages, flatten_session_tree, mark_running_tools_interrupted,
-        parse_rift_status, RiftState, TabSession,
+        blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree,
+        mark_running_tools_interrupted, parse_rift_status, RiftState, TabSession,
     };
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
 
@@ -7024,5 +7053,58 @@ mod tests {
         let legacy =
             parse_rift_status("rift status: enabled=on mode=strict").expect("legacy report");
         assert!(legacy.enabled);
+    }
+    fn draft_tab(cwd: &str) -> TabSession {
+        TabSession::new(
+            std::path::PathBuf::from(cwd),
+            "新建会话",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        )
+    }
+
+    #[test]
+    fn a_second_new_session_click_lands_in_the_draft_already_on_screen() {
+        let tabs = vec![draft_tab("C:/w")];
+        assert_eq!(
+            blank_draft_for(&tabs, std::path::Path::new("C:/w")),
+            Some(tabs[0].id.clone())
+        );
+    }
+
+    #[test]
+    fn a_draft_in_another_folder_is_not_the_one_being_asked_for() {
+        let tabs = vec![draft_tab("C:/w")];
+        assert_eq!(
+            blank_draft_for(&tabs, std::path::Path::new("C:/other")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_draft_stops_being_a_draft_once_somebody_talks_in_it() {
+        let mut tab = draft_tab("C:/w");
+
+        let raw = serde_json::json!([
+            { "role": "user", "content": [{ "type": "text", "text": "hi" }] }
+        ]);
+        let items = chat_items_from_rpc_messages(raw.as_array().expect("array of messages"));
+        assert!(!items.is_empty(), "the transcript really has content");
+        tab.messages.extend(items);
+        assert_eq!(
+            blank_draft_for(std::slice::from_ref(&tab), std::path::Path::new("C:/w")),
+            None
+        );
+
+        // A turn in flight is not a draft either: the session file exists even
+        // if the first token has not been drawn yet.
+        let mut opening = draft_tab("C:/w");
+        opening.is_streaming = true;
+        assert!(!opening.is_blank_draft());
+
+        let mut restored = draft_tab("C:/w");
+        restored.session_path = Some(std::path::PathBuf::from("C:/w/.pi/sessions/a.jsonl"));
+        assert!(!restored.is_blank_draft());
     }
 }
