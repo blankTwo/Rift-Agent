@@ -310,6 +310,13 @@ pub fn parse_session_file(path: &Path) -> Option<SessionInfo> {
     })
 }
 
+/// What the sidebar calls a folder: its last component, which is the only
+/// part of a path a person recognizes at a glance.
+pub fn project_name_for(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    derive_project_name(&raw, "")
+}
+
 fn derive_project_name(cwd: &str, encoded_dir: &str) -> String {
     if !cwd.is_empty() {
         if let Some(name) = Path::new(cwd)

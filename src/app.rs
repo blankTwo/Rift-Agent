@@ -247,13 +247,47 @@ fn blank_draft_for(tabs: &[TabSession], cwd: &Path) -> Option<String> {
         .map(|tab| tab.id.clone())
 }
 
+/// Add a group for every open workspace the disk scan did not find.
+///
+/// A group with no sessions is the normal state of a folder somebody just
+/// opened; leaving it out of the sidebar is what makes the project picker look
+/// like it silently failed.
+fn with_open_workspaces(groups: Vec<ProjectGroup>, open: &[(String, String)]) -> Vec<ProjectGroup> {
+    let mut missing: Vec<ProjectGroup> = Vec::new();
+    for (cwd, name) in open {
+        if cwd.is_empty() {
+            continue;
+        }
+        let path = Path::new(cwd);
+        let known = groups
+            .iter()
+            .chain(missing.iter())
+            .any(|group| same_folder(Path::new(&group.cwd), path));
+        if known {
+            continue;
+        }
+        missing.push(ProjectGroup {
+            cwd: cwd.clone(),
+            project_name: name.clone(),
+            encoded_dir: store::encode_cwd(path),
+            sessions: Vec::new(),
+            last_modified_ms: 0,
+        });
+    }
+    // First: the folder on screen is the one the user is asking about.
+    missing.into_iter().chain(groups).collect()
+}
+
 /// The same folder spelled two ways: the picker hands back the canonical path
 /// the shell resolved, which need not match the one a launch argument carried.
 fn same_folder(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    if let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize()) {
+        return a == b;
     }
+    // Neither folder resolved (or one of them is gone): fall back to pi's own
+    // rules, or `C:/w` and `c:\w` would show up as two projects in the sidebar.
+    pi_config::normalize_project_path(&a.to_string_lossy())
+        == pi_config::normalize_project_path(&b.to_string_lossy())
 }
 
 /// Text a freshly requested extension dialog starts with.
@@ -971,6 +1005,20 @@ impl RiftAgentApp {
     }
 
     fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        // The groups come from `*.jsonl` files on disk, so a folder the user
+        // just opened has no group at all until pi writes its first session --
+        // the click looked like it did nothing. The open tabs are the list of
+        // workspaces that must be visible before any of that exists.
+        let open: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    tab.cwd.to_string_lossy().to_string(),
+                    store::project_name_for(&tab.cwd),
+                )
+            })
+            .collect();
         let rt = self.tokio_rt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
@@ -981,7 +1029,7 @@ impl RiftAgentApp {
         cx.spawn(async move |this, cx| {
             if let Ok(groups) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.project_groups = groups;
+                    app.project_groups = with_open_workspaces(groups, &open);
                     cx.notify();
                 });
             }
@@ -1056,6 +1104,42 @@ impl RiftAgentApp {
         }
     }
 
+    /// Drop a tab, its extension dialog and its child process. The last tab
+    /// stays: a window with no session has no composer to type in.
+    fn close_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let removed = self.tabs.remove(pos);
+        // The dialog goes away with the tab; the extension that asked must not
+        // be left waiting for an answer that can never arrive.
+        if let (Some(dialog), Some(client)) = (&removed.active_extension_dialog, &removed.client) {
+            let resp = ExtensionUiResponse::cancel(dialog.request_id().to_string());
+            let client = client.clone();
+            self.tokio_rt.spawn(async move {
+                let _ = client.send_extension_ui_response(resp).await;
+            });
+        }
+        if let Some(client) = removed.client {
+            self.tokio_rt.spawn(async move {
+                let _ = client.shutdown().await;
+            });
+        }
+        if self.active_tab_id == id {
+            let next_idx = pos.min(self.tabs.len() - 1);
+            self.active_tab_id = self.tabs[next_idx].id.clone();
+            // Same reason as `SelectTab`: the tree belongs to the session, and
+            // closing a tab switches to another one.
+            if self.inspector_tab == InspectorTab::Tree {
+                self.refresh_tree(cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Open a brand-new live session tab in `cwd`.
     fn open_new_tab(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Every blank tab looks the same -- same title, same empty transcript,
@@ -1074,13 +1158,31 @@ impl RiftAgentApp {
             cx.notify();
             return;
         }
-        let tab = TabSession::new_draft(cwd, &self.default_model_label, self.default_thinking);
+        let tab = TabSession::new_draft(
+            cwd.clone(),
+            &self.default_model_label,
+            self.default_thinking,
+        );
         let id = tab.id.clone();
         self.tabs.push(tab);
         self.active_tab_id = id.clone();
         self.connect_tab_rpc(id.clone(), cx);
         self.refresh_tab_workspace(id, cx);
         self.focus_composer(window, cx);
+        // Opening a workspace means leaving the one you were in. An untouched
+        // draft somewhere else is not a tab, it is the empty state of a folder
+        // nobody is working in any more -- and two identical 新建会话 tabs is
+        // what made "opened a project" look like "opened a project twice".
+        let left_behind: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.is_blank_draft() && !same_folder(&tab.cwd, &cwd))
+            .map(|tab| tab.id.clone())
+            .collect();
+        for stale in left_behind {
+            self.close_tab(&stale, cx);
+        }
+        self.refresh_sessions(cx);
         cx.notify();
     }
 
@@ -1150,13 +1252,7 @@ impl RiftAgentApp {
             cx.notify();
             return;
         }
-        // Trust banner, MCP servers and plugins all read the *active* tab's
-        // cwd, so they are loaded for the new folder, not the old one.
-        self.reload_mcp_servers(&dir);
-        self.reload_plugins(&dir);
-        self.refresh_sessions(cx);
-        self.open_new_tab(dir, window, cx);
-        self.refresh_project_trust();
+        self.open_new_session_in_folder(dir.to_string_lossy().to_string(), window, cx);
     }
 
     /// Focus the tab already showing `session_path`, or open it as a new tab.
@@ -1767,6 +1863,9 @@ impl RiftAgentApp {
                         if !models.is_empty() {
                             app.available_models = models;
                         }
+                        // pi creates the session file during the handshake, and
+                        // that is the moment a folder becomes a sidebar group.
+                        let mut new_session_file = false;
                         if let Some(tab) = app.tab_by_id_mut(&tab_id_init) {
                             tab.client = Some(client);
                             tab.slash_commands = commands;
@@ -1794,6 +1893,8 @@ impl RiftAgentApp {
                                 }
                                 if let Some(path) = st.session_file {
                                     if !path.is_empty() {
+                                        new_session_file =
+                                            new_session_file || tab.session_path.is_none();
                                         tab.session_path = Some(PathBuf::from(path));
                                     }
                                 }
@@ -1812,6 +1913,11 @@ impl RiftAgentApp {
                         // just born — skipping the re-match would leave the chip
                         // and the running prompt disagreeing.
                         app.sync_session_rift(&tab_id_init, cx);
+                        // pi writes the session file during the handshake, which is
+                        // the moment the folder becomes a group in the sidebar.
+                        if new_session_file {
+                            app.refresh_sessions(cx);
+                        }
                         if !unread.is_empty() {
                             app.show_toast(
                                 format!("已连接 pi，但读取{}失败", unread.join("、")),
@@ -2417,39 +2523,8 @@ impl RiftAgentApp {
                 cx.notify();
             }
             TitlebarAction::CloseTab(id) => {
-                if self.tabs.len() <= 1 {
-                    return;
-                }
-                if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
-                    let removed = self.tabs.remove(pos);
-                    // The dialog goes away with the tab; the extension that
-                    // asked must not be left waiting for an answer that can
-                    // never arrive.
-                    if let (Some(dialog), Some(client)) =
-                        (&removed.active_extension_dialog, &removed.client)
-                    {
-                        let resp = ExtensionUiResponse::cancel(dialog.request_id().to_string());
-                        let client = client.clone();
-                        self.tokio_rt.spawn(async move {
-                            let _ = client.send_extension_ui_response(resp).await;
-                        });
-                    }
-                    if let Some(client) = removed.client {
-                        self.tokio_rt.spawn(async move {
-                            let _ = client.shutdown().await;
-                        });
-                    }
-                    if self.active_tab_id == id {
-                        let next_idx = pos.min(self.tabs.len() - 1);
-                        self.active_tab_id = self.tabs[next_idx].id.clone();
-                        // Same reason as `SelectTab`: the tree belongs to the
-                        // session, and closing a tab switches to another one.
-                        if self.inspector_tab == InspectorTab::Tree {
-                            self.refresh_tree(cx);
-                        }
-                    }
-                    cx.notify();
-                }
+                self.close_tab(&id, cx);
+                self.refresh_sessions(cx);
             }
             TitlebarAction::NewTab => {
                 let cwd = self.active_tab().cwd.clone();
@@ -3534,9 +3609,13 @@ impl RiftAgentApp {
                 self.settings_modal_open = true;
             }
             CommandPaletteAction::OpenWorkspace(cwd) => {
-                let path = PathBuf::from(&cwd);
-                self.open_new_tab(path, window, cx);
-                self.show_toast(format!("已在新工作区开启会话：{}", cwd), false, cx);
+                // Same path as the sidebar picker: a workspace that already has
+                // a tab is switched to, not opened a second time.
+                let before = self.tabs.len();
+                self.open_project(PathBuf::from(&cwd), window, cx);
+                if self.tabs.len() > before {
+                    self.show_toast(format!("已在新工作区开启会话：{}", cwd), false, cx);
+                }
             }
             CommandPaletteAction::CompactContext => {
                 self.compact_active_session(cx);
@@ -7146,8 +7225,10 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree,
-        mark_running_tools_interrupted, parse_rift_status, same_folder, RiftState, TabSession,
+        mark_running_tools_interrupted, parse_rift_status, same_folder, with_open_workspaces,
+        RiftState, TabSession,
     };
+    use crate::sessions::store::ProjectGroup;
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus};
 
     #[test]
@@ -7459,6 +7540,35 @@ mod tests {
             blank_draft_for(std::slice::from_ref(&tab), dir.as_path()),
             Some(tab.id.clone())
         );
+    }
+
+    #[test]
+    fn a_workspace_with_no_sessions_still_gets_a_group() {
+        let open = vec![
+            ("C:/work/alpha".to_string(), "alpha".to_string()),
+            ("C:/work/beta".to_string(), "beta".to_string()),
+        ];
+        let groups = with_open_workspaces(Vec::new(), &open);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].project_name, "alpha");
+        assert!(groups[0].sessions.is_empty());
+        assert!(!groups[0].encoded_dir.is_empty());
+
+        // Already on disk, in another spelling: one group, not two.
+        let on_disk = vec![ProjectGroup {
+            cwd: r"C:\work\alpha".to_string(),
+            project_name: "alpha".to_string(),
+            encoded_dir: "--C--work-alpha--".to_string(),
+            sessions: Vec::new(),
+            last_modified_ms: 7,
+        }];
+        let groups = with_open_workspaces(on_disk, &open);
+        assert_eq!(groups.len(), 2, "alpha must not be listed twice");
+        assert_eq!(
+            groups.iter().filter(|g| g.project_name == "alpha").count(),
+            1
+        );
+        assert_eq!(groups[1].project_name, "alpha");
     }
 
     #[test]

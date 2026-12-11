@@ -2229,7 +2229,7 @@ fn same_project_path(a: &str, b: &str) -> bool {
 ///
 /// 前缀必须在统一分隔符之后才认：调用方可能给 `//?/C:/x`，也可能给
 /// `\\?\C:\x`，而它们是同一个目录。
-fn normalize_project_path(raw: &str) -> String {
+pub(crate) fn normalize_project_path(raw: &str) -> String {
     let unified = raw.trim().replace('/', "\\");
     let verbatim_unc = "\\\\?\\UNC\\";
     let verbatim = "\\\\?\\";

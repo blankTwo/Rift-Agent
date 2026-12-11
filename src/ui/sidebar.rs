@@ -38,7 +38,9 @@ pub struct SidebarProjectGroup {
 pub enum SidebarAction {
     NewSession,
     /// Open a draft whose cwd is this project folder, not the active tab.
-    NewSessionIn { cwd: String },
+    NewSessionIn {
+        cwd: String,
+    },
     ToggleProject(String),
     ToggleAllProjects,
     OpenSession {
@@ -373,6 +375,20 @@ pub fn render_sidebar<V: 'static>(
                                                     ),
                                             ),
                                     )
+                                    .when(!is_collapsed && filtered.is_empty(), |this| {
+                                        // A workspace with no sessions is still a
+                                        // workspace: saying so is better than an
+                                        // expanded group that shows nothing.
+                                        this.child(
+                                            div()
+                                                .ml_2()
+                                                .px_2p5()
+                                                .py_1()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child("尚无会话"),
+                                        )
+                                    })
                                     .when(!is_collapsed, |this| {
                                         this.children(filtered.into_iter().enumerate().map(
                                             |(s_idx, session)| {
