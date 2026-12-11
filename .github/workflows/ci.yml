@@ -66,10 +66,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.7.0 is the version this repo was built against; `latest` is what a
-        # user installing today gets. Both have to work or the client is only
-        # correct on one machine.
-        pi: ["1.7.0", "latest"]
+        # `pinned` is the version packaging/pi-version.txt ships, i.e. the one a
+        # user of the release actually runs; `latest` is what someone who
+        # installs pi themselves gets today. Both have to work or the client is
+        # only correct on the machine it was built on.
+        pi: ["pinned", "latest"]
     steps:
       - uses: actions/checkout@v4
 
@@ -77,8 +78,16 @@ jobs:
         with:
           node-version: "20"
 
+      # The pin is read at run time on purpose: if upstream ever unpublishes or
+      # breaks it, this job has to say so instead of testing a version the
+      # release does not ship.
       - name: install pi
-        run: npm i -g @earendil-works/pi-coding-agent@${{ matrix.pi }} --no-audit --no-fund
+        run: |
+          $want = '${{ matrix.pi }}'
+          if ($want -eq 'pinned') { $want = (Get-Content packaging/pi-version.txt -Raw).Trim() }
+          Write-Host "installing pi $want"
+          npm i -g "@earendil-works/pi-coding-agent@$want" --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm install of pi $want failed" }
 
       # Resolve the CLI in the same step that uses it: the probe takes PI_CLI,
       # and a probe pointed at the wrong pi would pass for the wrong reason.

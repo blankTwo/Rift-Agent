@@ -14,8 +14,8 @@ on:
   workflow_dispatch:
     inputs:
       pi_version:
-        description: pi to bundle (`latest` follows npm)
-        default: latest
+        description: pi to bundle (keep empty for the pin in packaging/pi-version.txt)
+        default: ""
       node_version:
         description: node release to bundle (must satisfy pi's engines.node)
         default: "22.20.0"
@@ -61,12 +61,15 @@ jobs:
           # On a tag the version comes from the tag; on dispatch the script
           # falls back to Cargo.toml, so the two can never disagree silently.
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '' }
-          $pi = $(if ($env:PI_VERSION) { $env:PI_VERSION } else { 'latest' })
           $node = $(if ($env:NODE_VERSION) { $env:NODE_VERSION } else { '22.20.0' })
-          $args = @('-PiVersion', $pi, '-NodeVersion', $node)
+          $args = @('-NodeVersion', $node)
+          # No input means "whatever packaging/pi-version.txt pins": a tag build
+          # must not silently bundle a newer pi than the one CI ran the probes
+          # against.
+          if ($env:PI_VERSION) { $args += @('-PiVersion', $env:PI_VERSION) }
           if ($version) { $args += @('-Version', $version) }
           if ($env:SELF_TEST -ne 'false') { $args += '-SelfTest' }
-          Write-Host "packaging version='$version' pi=$pi node=$node self_test=$($env:SELF_TEST)"
+          Write-Host "packaging version='$version' pi=$(if ($env:PI_VERSION) { $env:PI_VERSION } else { 'pinned' }) node=$node self_test=$($env:SELF_TEST)"
           ./packaging/package-windows.ps1 @args
 
       - uses: actions/upload-artifact@v4

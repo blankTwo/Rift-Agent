@@ -14,7 +14,8 @@
     garbage on a stock machine.
 
 .PARAMETER PiVersion
-    Version of @earendil-works/pi-coding-agent to bundle, or `latest`.
+    Version of @earendil-works/pi-coding-agent to bundle. Defaults to the pin in
+    packaging/pi-version.txt; `latest` is for experiments, not for a release.
 
 .PARAMETER NodeVersion
     Exact node version to bundle. Must satisfy pi's `engines.node`.
@@ -22,7 +23,7 @@
 [CmdletBinding()]
 param(
     [string]$Version,
-    [string]$PiVersion = 'latest',
+    [string]$PiVersion,
     [string]$NodeVersion = '22.20.0',
     [string]$OutDir = 'dist',
     [string]$WorkDir,
@@ -100,7 +101,24 @@ $Name = "Rift-Agent-$Version-win-x64"
 $Stage = Join-Path (Join-Path $Repo $OutDir) $Name
 $ZipPath = Join-Path (Join-Path $Repo $OutDir) "$Name.zip"
 
-Write-Step "rift-agent $Version  (pi: $PiVersion, node: v$NodeVersion)"
+# A shipped build must bundle a known pi, not whatever npm published this
+# morning: the version comes from packaging/pi-version.txt unless the caller
+# says otherwise, and the reason it is pinned is written down in that file.
+$pinnedFile = Join-Path $Repo 'packaging/pi-version.txt'
+if (-not $PiVersion) {
+    if (-not (Test-Path $pinnedFile)) {
+        Stop-Build ("no -PiVersion given and $pinnedFile is missing; " +
+            "a release has to name the pi it ships")
+    }
+    $PiVersion = (Get-Content -Raw $pinnedFile).Trim()
+    $piSource = 'pinned'
+}
+else {
+    $piSource = 'requested'
+}
+if (-not $PiVersion) { Stop-Build "the pinned pi version in $pinnedFile is empty" }
+
+Write-Step "rift-agent $Version  (pi: $PiVersion $piSource, node: v$NodeVersion)"
 
 # Everything intermediate goes under the repo's target/: building next to the
 # sources keeps a machine whose system drive is full from failing halfway

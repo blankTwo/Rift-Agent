@@ -287,12 +287,22 @@ assemble `dist/Rift-Agent-<version>-win-x64/`, zip it, write
 | parameter | default | meaning |
 | --- | --- | --- |
 | `-Version` | `Cargo.toml` | folder and zip name; the GitHub workflow passes the tag |
-| `-PiVersion` | `latest` | `@earendil-works/pi-coding-agent` to bundle |
+| `-PiVersion` | `packaging/pi-version.txt` | `@earendil-works/pi-coding-agent` to bundle; `latest` is for experiments |
 | `-NodeVersion` | `22.20.0` | exact node release; checked against pi's `engines.node` |
 | `-OutDir` | `dist` | where the folder, the zip and the sums land |
 | `-WorkDir` | `target/packaging` | downloads and the npm temp tree, never `%TEMP%` |
 | `-SkipBuild` | off | reuse an existing `target/release/rift-agent.exe` |
 | `-SelfTest` | off | run the packaged exe and assert which pi it started |
+
+### What pi version ships
+
+`packaging/pi-version.txt` holds the one version a release bundles — currently
+`1.9.1`. It is pinned rather than resolved at build time so that a tag always
+produces the same bundle, and so that the thing CI exercises is the thing users
+run: `ci.yml` runs its e2e probe against this pin *and* against `latest`, and
+`release.yml` refuses to substitute a different pi unless someone passes
+`pi_version` by hand. Bumping the pin is a deliberate commit, not a side effect
+of publishing.
 
 The `-SelfTest` step exists because a package that forgot `resources/pi` would
 still run on the machine that built it — silently borrowing the developer's
