@@ -334,14 +334,23 @@ fn find_bundled_node() -> Option<PathBuf> {
     None
 }
 
+/// Entry points a packaged `pi` can have under `resources/pi/`.
+///
+/// `dist/bundle/cli.js` is what the npm package declares as its `bin`, so that
+/// is the layout a release build ships; the others cover a hand-assembled
+/// `resources/pi` and the unbundled entry.
+const BUNDLED_CLI_CANDIDATES: &[&str] = &["pi/cli.js", "pi/dist/bundle/cli.js", "pi/dist/cli.js"];
+
 fn find_bundled_cli_js() -> Option<PathBuf> {
-    for root in resource_roots() {
-        let p = root.join("pi").join("cli.js");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    resource_roots()
+        .iter()
+        .find_map(|root| first_existing(root, BUNDLED_CLI_CANDIDATES))
+}
+
+fn first_existing(root: &Path, rels: &[&str]) -> Option<PathBuf> {
+    rels.iter()
+        .map(|rel| root.join(rel))
+        .find(|path| path.is_file())
 }
 
 fn node_binary_names() -> &'static [&'static str] {
@@ -375,4 +384,37 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
 
 fn is_executable_file(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_existing;
+
+    #[test]
+    fn the_first_entrypoint_that_exists_wins() {
+        let dir = std::env::temp_dir().join(format!("rift-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pi/dist/bundle")).unwrap();
+        std::fs::write(dir.join("pi/dist/bundle/cli.js"), "export {};").unwrap();
+
+        // The documented `pi/cli.js` is absent; the packaged layout must still
+        // be found, since a release ships the npm package's own `bin`.
+        let found = first_existing(
+            &dir,
+            &["pi/cli.js", "pi/dist/bundle/cli.js", "pi/dist/cli.js"],
+        )
+        .expect("the bundled entry point exists");
+        assert!(found.ends_with("pi/dist/bundle/cli.js"), "{found:?}");
+
+        std::fs::write(dir.join("pi/cli.js"), "export {};").unwrap();
+        let found = first_existing(
+            &dir,
+            &["pi/cli.js", "pi/dist/bundle/cli.js", "pi/dist/cli.js"],
+        )
+        .expect("the first candidate is preferred");
+        assert!(found.ends_with("pi/cli.js"), "{found:?}");
+
+        assert!(first_existing(&dir, &["pi/dist/cli.js"]).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
