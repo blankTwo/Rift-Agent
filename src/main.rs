@@ -74,11 +74,7 @@ fn main() {
                 // the previous shutdown order before PiProcess::drop taskkill.
                 window.on_window_should_close(cx, |window, cx| {
                     let app = window.root::<Root>().flatten().and_then(|root| {
-                        root.read(cx)
-                            .view()
-                            .clone()
-                            .downcast::<RiftAgentApp>()
-                            .ok()
+                        root.read(cx).view().clone().downcast::<RiftAgentApp>().ok()
                     });
                     if let Some(app) = app {
                         app.update(cx, |app, cx| {

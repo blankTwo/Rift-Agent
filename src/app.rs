@@ -737,17 +737,15 @@ impl RiftAgentApp {
     }
 
     fn start_tray_event_poll(&self, window: &Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let keep_going = this.update_in(cx, |app, window, cx| {
-                    app.poll_tray_events(window, cx);
-                });
-                if keep_going.is_err() {
-                    break;
-                }
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let keep_going = this.update_in(cx, |app, window, cx| {
+                app.poll_tray_events(window, cx);
+            });
+            if keep_going.is_err() {
+                break;
             }
         })
         .detach();

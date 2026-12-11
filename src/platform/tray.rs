@@ -57,8 +57,8 @@ mod win {
         GetCursorPos, IsIconic, LoadIconW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
         SetForegroundWindow, ShowWindow, TrackPopupMenu, CS_HREDRAW, HICON, HWND_MESSAGE,
         IDI_APPLICATION, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WM_USER, WNDCLASSW,
+        WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER,
+        WNDCLASSW,
     };
 
     const TRAY_CALLBACK: u32 = WM_APP + 1;
