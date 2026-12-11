@@ -151,6 +151,73 @@ mod tests {
         assert_eq!(fs::read_dir(dir.join("ref")).unwrap().count(), 5);
     }
 
+    /// Every `ref/...md` path the entry point tells the model to read.
+    fn refs_named_in_skill_md() -> Vec<String> {
+        let head = RE_HANDBOOK_FILES[0].source;
+        let mut out: Vec<String> = Vec::new();
+        let mut rest = head;
+        while let Some(at) = rest.find("ref/") {
+            let tail = &rest[at + 4..];
+            let name: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.' || *c == '_')
+                .collect();
+            if name.ends_with(".md") && !out.contains(&name) {
+                out.push(name.clone());
+            }
+            rest = &tail[name.len()..];
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn every_ref_the_skill_tells_the_model_to_read_ships_with_it() {
+        // The skill body is a one-line index; the model is told to `read` the
+        // `ref/` files by path. A path in `SKILL.md` that is not in the table
+        // above is a file that never reaches disk, so the model is sent looking
+        // for something that cannot exist.
+        let mut listed: Vec<String> = RE_HANDBOOK_FILES
+            .iter()
+            .filter_map(|file| file.rel.strip_prefix("ref/"))
+            .map(str::to_string)
+            .collect();
+        listed.sort();
+        assert_eq!(
+            refs_named_in_skill_md(),
+            listed,
+            "SKILL.md 里点名的 ref 必须和 RE_HANDBOOK_FILES 完全一致"
+        );
+
+        // And the folder itself must not hold stray files: they would ship
+        // nowhere and read like part of the pack in the repo.
+        let dir = Path::new("resources/skills").join(RE_HANDBOOK_ID);
+        let mut on_disk: Vec<String> = Vec::new();
+        let mut stack = vec![dir.clone()];
+        while let Some(next) = stack.pop() {
+            for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    let rel = path
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    on_disk.push(rel);
+                }
+            }
+        }
+        on_disk.sort();
+        let mut all: Vec<String> = RE_HANDBOOK_FILES
+            .iter()
+            .map(|file| file.rel.to_string())
+            .collect();
+        all.sort();
+        assert_eq!(on_disk, all, "技能目录和 RE_HANDBOOK_FILES 不一致");
+    }
+
     #[test]
     fn refreshes_a_hand_edited_copy() {
         let tmp = TempDir::new("refresh");
