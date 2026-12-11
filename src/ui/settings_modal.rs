@@ -170,6 +170,11 @@ pub struct CustomProviderItem {
     pub model_ids: String,
     pub context_window: String,
     pub protocol: ProviderProtocol,
+    /// The `api` string exactly as `models.json` holds it. The picker offers
+    /// three of the four values pi accepts, and its fallback for anything else is
+    /// `openai-completions`; keeping the raw value is what stops a form opened on
+    /// a `google-generative-ai` provider from rewriting it on save.
+    pub api_raw: Option<String>,
     pub reasoning: bool,
 }
 

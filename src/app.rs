@@ -247,6 +247,8 @@ pub struct RiftAgentApp {
     /// `models.json`).
     custom_prefill_ctx: Option<String>,
     custom_prefill_reasoning: Option<bool>,
+    /// `api` as stored, for the provider the form is editing.
+    custom_prefill_api: Option<String>,
     custom_test_status: Option<(String, bool)>,
     /// Models discovered from the provider's `/models` endpoint.
     custom_discovered_models: Vec<DiscoveredModel>,
@@ -548,6 +550,7 @@ impl RiftAgentApp {
             custom_reasoning: true,
             custom_prefill_ctx: None,
             custom_prefill_reasoning: None,
+            custom_prefill_api: None,
             custom_test_status: None,
             custom_discovered_models: Vec::new(),
             custom_models_fetching: false,
@@ -3655,6 +3658,7 @@ impl RiftAgentApp {
                     self.custom_reasoning = p.reasoning;
                     self.custom_prefill_ctx = Some(p.context_window.clone());
                     self.custom_prefill_reasoning = Some(p.reasoning);
+                    self.custom_prefill_api = p.api_raw.clone();
                     self.custom_test_status = None;
                     self.custom_discovered_models.clear();
                     self.custom_models_error = None;
@@ -3678,6 +3682,7 @@ impl RiftAgentApp {
                             self.custom_editing_id = None;
                             self.custom_prefill_ctx = None;
                             self.custom_prefill_reasoning = None;
+                            self.custom_prefill_api = None;
                             self.custom_test_status = None;
                             self.custom_discovered_models.clear();
                             self.custom_models_error = None;
@@ -3998,6 +4003,19 @@ impl RiftAgentApp {
                     return;
                 }
 
+                // Only a protocol the user actually changed is written. The
+                // picker has no entry for `google-generative-ai` and its fallback
+                // is `openai-completions`, so echoing the picker unconditionally
+                // silently downgraded such a provider to the wrong wire format.
+                let api = match self.custom_prefill_api.clone() {
+                    Some(raw)
+                        if ProviderProtocol::from_api_str(Some(&raw)) == self.custom_protocol =>
+                    {
+                        raw
+                    }
+                    _ => self.custom_protocol.api_str().to_string(),
+                };
+
                 let cfg = CustomProviderConfig {
                     name: name.clone(),
                     base_url: Some(base_url),
@@ -4007,7 +4025,7 @@ impl RiftAgentApp {
                     } else {
                         Some(api_key_raw)
                     },
-                    api: Some(self.custom_protocol.api_str().to_string()),
+                    api: Some(api),
                     models,
                 };
 
@@ -4021,6 +4039,7 @@ impl RiftAgentApp {
                         self.custom_editing_id = None;
                         self.custom_prefill_ctx = None;
                         self.custom_prefill_reasoning = None;
+                        self.custom_prefill_api = None;
                         self.custom_providers = load_custom_provider_items();
                         self.custom_discovered_models.clear();
                         self.custom_models_error = None;
@@ -4045,6 +4064,7 @@ impl RiftAgentApp {
                 self.custom_editing_id = None;
                 self.custom_prefill_ctx = None;
                 self.custom_prefill_reasoning = None;
+                self.custom_prefill_api = None;
                 self.custom_test_status = None;
                 self.custom_discovered_models.clear();
                 self.custom_models_error = None;
@@ -5623,6 +5643,7 @@ fn load_custom_provider_items() -> Vec<CustomProviderItem> {
                 model_ids,
                 context_window: ctx,
                 protocol: ProviderProtocol::from_api_str(cp.api.as_deref()),
+                api_raw: cp.api.clone(),
                 reasoning,
             }
         })
