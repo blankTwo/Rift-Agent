@@ -2729,12 +2729,28 @@ impl RiftAgentApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(8)).await;
             let _ = this.update(cx, |app, cx| {
-                if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                    if tab.rift_status_pending {
-                        tab.rift_status_pending = false;
-                        tab.rift_status_busy = false;
-                        cx.notify();
-                    }
+                let still_pending = app
+                    .tab_by_id_mut(&tab_id)
+                    .map(|tab| {
+                        if tab.rift_status_pending {
+                            tab.rift_status_pending = false;
+                            tab.rift_status_busy = false;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if still_pending {
+                    // Silence here read as "the panel is still checking" or, worse,
+                    // as the previous answer being current. Say that nothing came
+                    // back and what that usually means.
+                    app.show_toast(
+                        "查询超时：会话没有回应 /rift 状态（可能未连接，或扩展未加载）",
+                        true,
+                        cx,
+                    );
+                    cx.notify();
                 }
             });
         })
