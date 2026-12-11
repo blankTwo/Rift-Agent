@@ -2258,7 +2258,7 @@ impl RiftAgentApp {
                 }
             }
             ChatAction::CopyCode(code) => {
-                if clipboard::copy_text(&code) {
+                if clipboard::copy_text(cx, &code) {
                     self.show_toast("已复制代码到剪贴板", false, cx);
                 } else {
                     self.show_toast("复制失败：无法访问系统剪贴板", true, cx);
@@ -2266,7 +2266,7 @@ impl RiftAgentApp {
                 return;
             }
             ChatAction::CopyMessage(text) => {
-                if clipboard::copy_text(&text) {
+                if clipboard::copy_text(cx, &text) {
                     self.show_toast("已复制消息到剪贴板", false, cx);
                 } else {
                     self.show_toast("复制失败：无法访问系统剪贴板", true, cx);
@@ -3323,7 +3323,7 @@ impl RiftAgentApp {
                 let _ = this.update(cx, |app, cx| match result {
                     Ok(data) => {
                         let p = data.path;
-                        let copied = clipboard::copy_text(&p);
+                        let copied = clipboard::copy_text(cx, &p);
                         app.show_toast(
                             format!(
                                 "会话已导出：{}{}",
@@ -3344,7 +3344,7 @@ impl RiftAgentApp {
     /// Copy the last assistant message text via the OS clipboard helper.
     fn copy_last_assistant_text(&mut self, cx: &mut Context<Self>) {
         let copy_msg = |app: &mut Self, cx: &mut Context<Self>, text: String| {
-            if clipboard::copy_text(&text) {
+            if clipboard::copy_text(cx, &text) {
                 app.show_toast("已复制最近一条回复", false, cx);
             } else {
                 app.show_toast("复制失败：无法访问系统剪贴板", true, cx);
@@ -4647,7 +4647,7 @@ impl RiftAgentApp {
                 );
             }
             SettingsModalAction::CopyToolInstall(cmd) => {
-                let ok = clipboard::copy_text(cmd);
+                let ok = clipboard::copy_text(cx, cmd);
                 self.show_toast(
                     if ok {
                         format!("已复制：{cmd}")
