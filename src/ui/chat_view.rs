@@ -828,6 +828,16 @@ fn render_chat_item(
                                     .rounded(radius_md())
                                     .hover(|s| s.bg(palette.hover_bg))
                                     .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_secondary)
+                                            .child(run_summary(steps, tool_count, elapsed)),
+                                    )
+                                    // The expand mark trails the label. Leading it
+                                    // pushed the summary half a character right of
+                                    // the steps it unfolds, so a header and the
+                                    // block it opened never shared a left edge.
+                                    .child(
                                         Icon::new(if *expanded {
                                             IconName::ChevronDown
                                         } else {
@@ -835,19 +845,6 @@ fn render_chat_item(
                                         })
                                         .xsmall()
                                         .text_color(palette.text_muted),
-                                    )
-                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
-                                        if *is_streaming {
-                                            palette.streaming_green
-                                        } else {
-                                            palette.border_strong
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.text_secondary)
-                                            .child(run_summary(steps, tool_count, elapsed)),
                                     ),
                             ),
                     )
