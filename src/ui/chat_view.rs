@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -254,6 +255,13 @@ pub struct ChatViewProps<'a> {
 
 /// How much of a turn's thinking shows before it has to be asked for.
 const THINKING_PREVIEW_CHARS: usize = 320;
+
+/// How tall one expanded tool body may get before it scrolls inside itself.
+/// A `bash` call can print thousands of lines; without a cap, expanding one
+/// pushed every later turn off the screen, and the list's own scrollbar then
+/// had no useful ratio left. Tall enough for a stack trace, short enough that
+/// the turn below stays visible.
+const EXPANDED_BODY_MAX_HEIGHT: f32 = 360.0;
 
 const QUICK_PROMPTS: &[(&str, &str, &str)] = &[
     (
@@ -1278,6 +1286,7 @@ fn render_tool_call_card(
                                 .child(
                                     div()
                                         .p_2p5()
+                                        .max_h(px(EXPANDED_BODY_MAX_HEIGHT))
                                         .rounded(radius_sm())
                                         .bg(palette.code_bg)
                                         .border_1()
@@ -1286,7 +1295,12 @@ fn render_tool_call_card(
                                         .text_xs()
                                         .line_height(relative(1.5))
                                         .text_color(palette.text_secondary)
-                                        .child(tc.args_pretty.clone()),
+                                        .child(tc.args_pretty.clone())
+                                        // The id belongs to the scrollable wrapper, not
+                                        // the box: one call site serves every tool row, so
+                                        // two open rows would otherwise share one offset.
+                                        .overflow_y_scrollbar()
+                                        .id(("tool-args", m_idx * 1000 + t_idx)),
                                 ),
                         )
                     })
@@ -1306,6 +1320,7 @@ fn render_tool_call_card(
                                 .child(
                                     div()
                                         .p_2p5()
+                                        .max_h(px(EXPANDED_BODY_MAX_HEIGHT))
                                         .rounded(radius_sm())
                                         .bg(palette.code_bg)
                                         .border_1()
@@ -1314,7 +1329,9 @@ fn render_tool_call_card(
                                         .text_xs()
                                         .line_height(relative(1.5))
                                         .text_color(palette.text_primary)
-                                        .child(tc.output.clone()),
+                                        .child(tc.output.clone())
+                                        .overflow_y_scrollbar()
+                                        .id(("tool-output", m_idx * 1000 + t_idx)),
                                 ),
                         )
                     }),
