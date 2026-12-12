@@ -5768,14 +5768,18 @@ impl Render for RiftAgentApp {
         let changes_count = active_tab.git_changes.files.len();
         let rpc_connected = active_tab.client.is_some();
         let model_label = active_tab.model_label.clone();
+        // The live estimate belongs to the streaming indicator, where the user
+        // is already looking while tokens arrive; the composer keeps reporting
+        // what the last finished reply actually measured, so the number stops
+        // flickering at whatever pace the last 1.5s happened to run at.
+        let live_speed: Option<String> =
+            live_tokens_per_sec(active_tab).map(|value| speed_text(value, true));
         let thinking_level_str = active_tab.thinking_level.as_str().to_string();
         let context_usage_label = active_tab.context_usage_label.clone();
-        // A live estimate wins while a reply streams: the last reply's exact
-        // number would otherwise freeze on screen while the new one is written.
+        // A finished reply's measured number: the live one is on the streaming
+        // indicator, next to the text being written.
         let usage_detail = usage_detail_text(
-            live_tokens_per_sec(active_tab)
-                .map(|value| (value, true))
-                .or_else(|| active_tab.tokens_per_sec.map(|value| (value, false))),
+            active_tab.tokens_per_sec.map(|value| (value, false)),
             active_tab.cache_hit_pct,
         );
         let is_streaming = active_tab.is_streaming;
@@ -6075,6 +6079,7 @@ impl Render for RiftAgentApp {
                                 ChatViewProps {
                                     messages: self.active_tab().messages.clone(),
                                     loading: self.active_tab().loading,
+                                    live_speed,
                                     app: cx.entity(),
                                     scroller: self.chat_scroller.clone(),
                                     workspace_name: &workspace_name,
@@ -7393,11 +7398,6 @@ fn record_reply_usage(tab: &mut TabSession, message: &serde_json::Value) {
     tab.stream_marks.clear();
 }
 
-/// The composer's one-line usage detail: `267.3 tok/s · 缓存 91.1%`.
-///
-/// `estimated` marks a number extrapolated from characters: a live estimate
-/// that looked as exact as the measured one would be a claim the user could
-/// check against the last reply and find wrong.
 /// Tokens per second over a measured window, or nothing when the window is too
 /// short to divide by. A three-token answer arrives inside 50ms and a number
 /// computed from it is an artefact of the sampling rate, not of the model.
@@ -7405,24 +7405,32 @@ fn speed_from_window(output_tokens: u64, window_secs: f64) -> Option<f64> {
     (output_tokens > 0 && window_secs >= 0.5).then(|| output_tokens as f64 / window_secs)
 }
 
+/// The composer's one-line usage detail: `267.3 tok/s · 缓存 91.1%`.
 fn usage_detail_text(speed: Option<(f64, bool)>, cache: Option<f64>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some((value, estimated)) = speed.filter(|(value, _)| value.is_finite() && *value > 0.0) {
-        let number = if value >= 100.0 {
-            format!("{value:.0}")
-        } else {
-            format!("{value:.1}")
-        };
-        parts.push(if estimated {
-            format!("≈{number} tok/s")
-        } else {
-            format!("{number} tok/s")
-        });
+        parts.push(speed_text(value, estimated));
     }
     if let Some(pct) = cache.filter(|pct| pct.is_finite()) {
         parts.push(format!("缓存 {pct:.1}%"));
     }
     parts.join(" · ")
+}
+
+/// `267 tok/s`, or `≈267 tok/s` when it was extrapolated from characters: an
+/// estimate that looked as exact as the measured number would be a claim the
+/// user could check against the last reply and find wrong.
+fn speed_text(value: f64, estimated: bool) -> String {
+    let number = if value >= 100.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    if estimated {
+        format!("≈{number} tok/s")
+    } else {
+        format!("{number} tok/s")
+    }
 }
 
 /// Thousands separators. `parse_token_count` strips commas before parsing, so

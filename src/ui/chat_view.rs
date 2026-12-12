@@ -249,6 +249,10 @@ pub struct ChatViewProps<'a> {
     /// The tab is still reading this session off disk, so an empty transcript
     /// means "not yet" rather than "nothing here".
     pub loading: bool,
+    /// Speed of the reply that is streaming right now, `≈136 tok/s`, or nothing
+    /// before there is enough of it to divide. The composer shows the last
+    /// finished reply instead: this number exists only while it is true.
+    pub live_speed: Option<String>,
     /// Only for row listeners: the rows themselves come from `messages`.
     pub app: Entity<RiftAgentApp>,
     pub scroller: Entity<MessageScrollerState>,
@@ -371,9 +375,15 @@ pub fn render_chat_view(
                 // about to lay out.
                 let rows = transcript.borrow();
                 match rows.get(index) {
-                    Some(item) => {
-                        render_chat_item(index, item, &row_palette, &mono_font, &entity, window)
-                    }
+                    Some(item) => render_chat_item(
+                        index,
+                        item,
+                        &row_palette,
+                        &mono_font,
+                        &entity,
+                        window,
+                        props.live_speed.as_deref(),
+                    ),
                     None => div().into_any_element(),
                 }
             },
@@ -654,6 +664,7 @@ fn dispatch(
     app.handle_chat_action(action, window, cx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_chat_item(
     m_idx: usize,
     item: &ChatItem,
@@ -661,6 +672,7 @@ fn render_chat_item(
     mono_font: &SharedString,
     entity: &Entity<RiftAgentApp>,
     window: &mut Window,
+    live_speed: Option<&str>,
 ) -> AnyElement {
     match item {
         ChatItem::User {
@@ -999,6 +1011,7 @@ fn render_chat_item(
                     this.child(render_streaming_indicator(
                         palette,
                         streaming_label(text, steps),
+                        live_speed,
                     ))
                 })
                 .into_any_element()
@@ -1191,7 +1204,15 @@ fn streaming_label(text: &str, steps: &[TurnStep]) -> &'static str {
 }
 
 /// Calm, restrained streaming indicator.
-fn render_streaming_indicator(palette: &PiPalette, label: &'static str) -> impl IntoElement {
+///
+/// The speed rides here rather than in the composer: this is the line the user
+/// stares at while nothing is arriving, and it is the only place a number for
+/// *this* reply can be honest about being an estimate.
+fn render_streaming_indicator(
+    palette: &PiPalette,
+    label: &'static str,
+    live_speed: Option<&str>,
+) -> impl IntoElement {
     div().flex().items_center().pt_0p5().child(
         div()
             .flex()
@@ -1215,7 +1236,13 @@ fn render_streaming_indicator(palette: &PiPalette, label: &'static str) -> impl 
                     .text_xs()
                     .text_color(palette.text_secondary)
                     .child(label),
-            ),
+            )
+            .children(live_speed.map(|speed| {
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(speed.to_string())
+            })),
     )
 }
 
