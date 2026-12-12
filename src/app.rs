@@ -2643,46 +2643,74 @@ impl RiftAgentApp {
     ) {
         match action {
             ChatAction::ToggleRun(msg_id) => {
-                let tab = self.active_tab_mut();
-                if let Some(ChatItem::Assistant { expanded, .. }) = tab
-                    .messages
-                    .borrow_mut()
-                    .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == msg_id.as_str()))
-                {
-                    *expanded = !*expanded;
+                let toggled = {
+                    let tab = self.active_tab_mut();
+                    if let Some(ChatItem::Assistant { expanded, .. }) = tab
+                        .messages
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == msg_id.as_str()))
+                    {
+                        *expanded = !*expanded;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if toggled {
+                    self.hold_transcript_position(cx);
                 }
             }
             ChatAction::ToggleThinking {
                 message_id,
                 step_index,
             } => {
-                let tab = self.active_tab_mut();
-                if let Some(ChatItem::Assistant { steps, .. }) = tab
-                    .messages
-                    .borrow_mut()
-                    .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
-                {
-                    if let Some(TurnStep::Thinking(tb)) = steps.get_mut(step_index) {
-                        tb.expanded = !tb.expanded;
+                let toggled = {
+                    let tab = self.active_tab_mut();
+                    if let Some(ChatItem::Assistant { steps, .. }) = tab
+                        .messages
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
+                    {
+                        if let Some(TurnStep::Thinking(tb)) = steps.get_mut(step_index) {
+                            tb.expanded = !tb.expanded;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
+                };
+                if toggled {
+                    self.hold_transcript_position(cx);
                 }
             }
             ChatAction::ToggleToolCall {
                 message_id,
                 tool_id,
             } => {
-                let tab = self.active_tab_mut();
-                if let Some(ChatItem::Assistant { steps, .. }) = tab
-                    .messages
-                    .borrow_mut()
-                    .iter_mut()
-                    .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
-                {
-                    if let Some(tc) = tool_step_mut(steps, &tool_id) {
-                        tc.expanded = !tc.expanded;
+                let toggled = {
+                    let tab = self.active_tab_mut();
+                    if let Some(ChatItem::Assistant { steps, .. }) = tab
+                        .messages
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|m| matches!(m, ChatItem::Assistant { id, .. } if id.as_str() == message_id.as_str()))
+                    {
+                        if let Some(tc) = tool_step_mut(steps, &tool_id) {
+                            tc.expanded = !tc.expanded;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
+                };
+                if toggled {
+                    self.hold_transcript_position(cx);
                 }
             }
             ChatAction::CopyCode(code) => {
@@ -5468,6 +5496,22 @@ impl RiftAgentApp {
 impl RiftAgentApp {
     /// Keep the transcript list's row count and the active tab in step.
     ///
+    /// Keep the reader's place when a row they clicked changes height.
+    ///
+    /// The transcript follows its tail, and following pins the *end* of the
+    /// list: a block that grows inside the viewport pushes every row above it
+    /// upwards, so the block the reader just opened slides off the top and they
+    /// have to scroll back to find it. Re-pinning the row at the top of the
+    /// viewport ends the follow for this gesture, and the growth then travels
+    /// downward from a fixed anchor -- which is what an expand should look
+    /// like. Scrolling back to the bottom re-engages following on its own.
+    fn hold_transcript_position(&mut self, cx: &mut App) {
+        let anchor = self.chat_scroller.read(cx).logical_scroll_top();
+        let _ = self
+            .chat_scroller
+            .update(cx, |state, cx| state.scroll_to_offset(anchor, cx));
+    }
+
     /// Runs before the list is rendered: a row the list believes in but the app
     /// no longer has would render as an empty gap, and a row the app has but
     /// the list does not would be invisible until something else changed.
