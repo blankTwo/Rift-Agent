@@ -1127,11 +1127,17 @@ fn render_tool_call_card(
                 .px_2()
                 .py_1p5()
                 .rounded(radius_md())
+                // The row keeps a fill of its own instead of appearing only
+                // under the pointer: with no fill, the command on the left and
+                // its timing on the right read as two stray fragments of a
+                // table, and the row looked unaligned until the pointer
+                // summoned a band to hold them together.
+                .bg(palette.code_bg)
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .hover(|s| s.bg(palette.hover_bg))
+                .hover(|s| s.bg(palette.surface_subtle))
                 .on_click(window.listener_for(entity, move |this, _, window, cx| {
                     dispatch(
                         this,
