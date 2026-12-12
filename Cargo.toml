@@ -1,6 +1,6 @@
 [package]
 name = "rift-agent"
-version = "0.1.0"
+version = "1.0.0"
 description = "rift-agent - native GPUI desktop client for the pi coding agent"
 edition = "2021"
 license = "MIT"
