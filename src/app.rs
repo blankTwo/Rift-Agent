@@ -194,6 +194,12 @@ struct TabSession {
     /// input box is shared: a picture pasted in one session must not ride along
     /// with a send in another.
     pending_images: Vec<PendingImage>,
+    /// A model switch pi refused because its model list predates the entry.
+    ///
+    /// `set_model` answers from the list pi built at spawn, so a provider added
+    /// in settings is unknown until the child is replaced. The switch is parked
+    /// here and retried once the replacement finishes its handshake.
+    pending_model_switch: Option<(String, String)>,
 }
 
 impl TabSession {
@@ -274,6 +280,7 @@ impl TabSession {
             rift_failed_spec: None,
             tree_rows: Vec::new(),
             pending_images: Vec::new(),
+            pending_model_switch: None,
         }
     }
 
@@ -2096,6 +2103,21 @@ impl RiftAgentApp {
                                 cx,
                             );
                         }
+                        // A switch parked because the previous child had an
+                        // older model list: this one read models.json at spawn,
+                        // so the retry is the first attempt that can see it.
+                        let pending = app
+                            .tab_by_id_mut(&tab_id_init)
+                            .and_then(|tab| tab.pending_model_switch.take());
+                        if let Some((provider, model_id)) = pending {
+                            app.switch_tab_model(
+                                tab_id_init.clone(),
+                                provider,
+                                model_id,
+                                false,
+                                cx,
+                            );
+                        }
                         cx.notify();
                     }
                     Err(err) => {
@@ -2107,6 +2129,8 @@ impl RiftAgentApp {
                             }
                             tab.connecting = false;
                             tab.loading = false;
+                            // No child, so nothing can apply a parked switch.
+                            tab.pending_model_switch = None;
                             tab.messages.push(ChatItem::SystemNotice {
                                 id: Uuid::new_v4().to_string(),
                                 text: format!("Could not start pi --mode rpc: {}", err),
@@ -4089,59 +4113,8 @@ impl RiftAgentApp {
             }
             ModelPickerAction::SelectModel { provider, model_id } => {
                 self.model_picker_open = false;
-                let label = format!("{provider}/{model_id}");
-                let Some(client) = self.active_tab().client.clone() else {
-                    // Without a child there is nothing to switch: the label only
-                    // describes what pi is running, so leave it alone and say so.
-                    self.show_toast(format!("未连接到 pi，{label} 没有切换"), true, cx);
-                    return;
-                };
                 let tab_id = self.active_tab_id.clone();
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                // The names are needed after the reply as well: they are what
-                // the failure message and the config lookup are about.
-                let (req_provider, req_model) = (provider.clone(), model_id.clone());
-                self.tokio_rt.spawn(async move {
-                    let res = client.set_model(req_provider, req_model).await;
-                    let _ = tx.send(res);
-                });
-                cx.spawn(async move |this, cx| {
-                    // A dropped sender means the request task went away with the
-                    // client, which is a disconnect, not a refusal: pi refuses
-                    // with a reply that names the reason, and that reply is the
-                    // only thing worth showing.
-                    let res = match rx.await {
-                        Ok(result) => result,
-                        Err(_) => Err(RpcClientError::Disconnected),
-                    };
-                    let _ = this.update(cx, |app, cx| {
-                        match res {
-                            // Trust the reply, not the request: pi decides what it
-                            // actually runs, and the void-id mismatch is exactly the
-                            // case where a hopeful label would be wrong.
-                            Ok(info) => {
-                                if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                                    tab.model_label = format!("{}/{}", info.provider, info.id);
-                                    // Availability is per model.
-                                    tab.available_thinking_levels.clear();
-                                }
-                                app.sync_session_rift(&tab_id, cx);
-                                app.reload_thinking_levels(&tab_id, cx);
-                            }
-                            Err(err) => {
-                                let listed =
-                                    config_lists_model(&app.custom_providers, &provider, &model_id);
-                                app.show_toast(
-                                    model_switch_failure(&label, &err, listed),
-                                    true,
-                                    cx,
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.switch_tab_model(tab_id, provider, model_id, true, cx);
             }
             ModelPickerAction::OpenThirdPartySetup => {
                 self.model_picker_open = false;
@@ -4151,6 +4124,99 @@ impl RiftAgentApp {
             }
         }
         cx.notify();
+    }
+
+    /// Ask pi to run `provider/model_id`, and report what pi answered.
+    ///
+    /// `may_reconnect` is false for the retry that follows a reconnect: a model
+    /// pi still cannot see must not start a second reconnect.
+    fn switch_tab_model(
+        &mut self,
+        tab_id: String,
+        provider: String,
+        model_id: String,
+        may_reconnect: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("{provider}/{model_id}");
+        let client = self.tab_by_id_mut(&tab_id).and_then(|tab| {
+            // A pending retry belongs to the previous attempt; this one is the
+            // current decision.
+            tab.pending_model_switch = None;
+            tab.client.clone()
+        });
+        let Some(client) = client else {
+            // Without a child there is nothing to switch: the label only
+            // describes what pi is running, so leave it alone and say so.
+            self.show_toast(format!("未连接到 pi，{label} 没有切换"), true, cx);
+            return;
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The names are needed after the reply as well: they are what the
+        // failure message and the config lookup are about.
+        let (req_provider, req_model) = (provider.clone(), model_id.clone());
+        self.tokio_rt.spawn(async move {
+            let res = client.set_model(req_provider, req_model).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            // A dropped sender means the request task went away with the client,
+            // which is a disconnect, not a refusal: pi refuses with a reply that
+            // names the reason, and that reply is the only thing worth showing.
+            let res = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err(RpcClientError::Disconnected),
+            };
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    // Trust the reply, not the request: pi decides what it
+                    // actually runs, and the void-id mismatch is exactly the case
+                    // where a hopeful label would be wrong.
+                    Ok(info) => {
+                        if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                            tab.model_label = format!("{}/{}", info.provider, info.id);
+                            // Availability is per model.
+                            tab.available_thinking_levels.clear();
+                        }
+                        app.sync_session_rift(&tab_id, cx);
+                        app.reload_thinking_levels(&tab_id, cx);
+                    }
+                    Err(err) => {
+                        let listed =
+                            config_lists_model(&app.custom_providers, &provider, &model_id);
+                        // pi cannot read a model the picker just read out of the
+                        // file: its list is from spawn time. Replacing the child
+                        // is the only refresh the RPC surface offers, so do it
+                        // and retry there -- unless the tab has work in flight
+                        // that a restart would destroy.
+                        let restart = may_reconnect
+                            && listed
+                            && is_stale_model_list(&err)
+                            && app
+                                .tab_by_id_mut(&tab_id)
+                                .map(|tab| !tab.carries_unsaved_work())
+                                .unwrap_or(false);
+                        if restart {
+                            if let Some(tab) = app.tab_by_id_mut(&tab_id) {
+                                tab.pending_model_switch =
+                                    Some((provider.clone(), model_id.clone()));
+                            }
+                            app.show_toast(
+                                format!("这个会话的 pi 还不认识 {label}，重连后重试"),
+                                false,
+                                cx,
+                            );
+                            app.reconnect_tab(tab_id.clone(), cx);
+                        } else {
+                            app.show_toast(model_switch_failure(&label, &err, listed), true, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_thinking_picker_action(
@@ -6456,10 +6522,13 @@ fn pi_refusal(what: &str, err: &RpcClientError) -> String {
 /// list it loaded when the child started, and no RPC refreshes it. A model added
 /// to the file mid-session is therefore offered by the picker and refused as
 /// "Model not found" until the child is replaced.
+fn is_stale_model_list(err: &RpcClientError) -> bool {
+    matches!(err, RpcClientError::CommandFailed { message, .. }
+        if message.contains("Model not found"))
+}
+
 fn model_switch_failure(label: &str, err: &RpcClientError, listed_in_config: bool) -> String {
-    let stale = listed_in_config
-        && matches!(err, RpcClientError::CommandFailed { message, .. }
-            if message.contains("Model not found"));
+    let stale = listed_in_config && is_stale_model_list(err);
     let hint = if stale {
         "（这个会话的 pi 还是启动时那份模型表，命令面板「重连 RPC」后就有）"
     } else {
@@ -7866,10 +7935,10 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         blank_draft_for, chat_items_from_rpc_messages, config_lists_model, flatten_session_tree,
-        is_nothing_to_compact, live_tokens_per_sec, load_session_preview_messages,
-        mark_running_tools_interrupted, model_switch_failure, parse_rift_status, pi_refusal,
-        record_reply_usage, same_folder, shell_headline, speed_from_window, usage_detail_text,
-        with_open_workspaces, RiftState, TabSession,
+        is_nothing_to_compact, is_stale_model_list, live_tokens_per_sec,
+        load_session_preview_messages, mark_running_tools_interrupted, model_switch_failure,
+        parse_rift_status, pi_refusal, record_reply_usage, same_folder, shell_headline,
+        speed_from_window, usage_detail_text, with_open_workspaces, RiftState, TabSession,
     };
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
@@ -7915,6 +7984,23 @@ mod tests {
         assert_eq!(silent, "切换到 a/b 失败：pi 30 秒没有回应");
         let gone = model_switch_failure("a/b", &RpcClientError::Disconnected, false);
         assert_eq!(gone, "切换到 a/b 失败：pi 的连接断了");
+    }
+
+    #[test]
+    fn only_a_missing_model_means_the_child_has_an_older_list() {
+        let missing = RpcClientError::CommandFailed {
+            command: "set_model".to_string(),
+            message: "Model not found: 可达鸭/grok-4.5".to_string(),
+        };
+        assert!(is_stale_model_list(&missing));
+        // A reply that is about something else must not send the tab into a
+        // restart: replacing the child cannot add an API key.
+        let no_key = RpcClientError::CommandFailed {
+            command: "set_model".to_string(),
+            message: "No API key for 可达鸭/grok-4.5".to_string(),
+        };
+        assert!(!is_stale_model_list(&no_key));
+        assert!(!is_stale_model_list(&RpcClientError::Disconnected));
     }
 
     #[test]
