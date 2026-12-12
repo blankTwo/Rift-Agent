@@ -1010,7 +1010,7 @@ fn render_chat_item(
                 .when(*is_streaming, |this| {
                     this.child(render_streaming_indicator(
                         palette,
-                        streaming_label(text, steps),
+                        &streaming_label(text, steps),
                         live_speed,
                     ))
                 })
@@ -1177,30 +1177,71 @@ fn render_thinking_block(
         .into_any_element()
 }
 
+/// How long a tool name may get before the pill stops being a pill.
+const STREAMING_TOOL_NAME_MAX: usize = 18;
+
 /// What is actually happening while the turn runs.
 ///
-/// "Generating a reply" is only true once tokens exist. Before that pi sends
-/// thinking, or a tool call it then executes, and calling that "生成回复"
-/// claimed text that had not been written yet -- the label stayed the same for
-/// a minute while nothing appeared, which reads as a stuck client.
-fn streaming_label(text: &str, steps: &[TurnStep]) -> &'static str {
-    let running_tool = steps
+/// Every label is a claim about the events already received, not a guess about
+/// the model. "正在思考中" used to cover both "reasoning is arriving" and "the
+/// request is out and nothing has come back", so a model with thinking
+/// switched off -- or one that had already finished thinking -- sat under a
+/// label describing work it was not doing, and the line looked frozen while
+/// tokens were plainly being written.
+fn streaming_label(text: &str, steps: &[TurnStep]) -> String {
+    let running = steps
         .iter()
         .rev()
-        .find_map(|step| match step {
-            TurnStep::Tool(tc) => Some(tc),
-            TurnStep::Thinking(_) => None,
-        })
-        .is_some_and(|tc| matches!(tc.status, ToolStatus::Running));
-    if running_tool {
-        // The tool row already says 运行中; this only says why no text is
-        // arriving, since a slow command can hold the turn for minutes.
-        "正在执行工具..."
-    } else if text.trim().is_empty() {
-        "正在思考中..."
-    } else {
-        "正在生成回复..."
+        .find_map(|step| step.as_tool())
+        .filter(|tc| matches!(tc.status, ToolStatus::Running));
+    if let Some(tc) = running {
+        // The tool row already says 运行中; this says why no text arrives, and
+        // a slow command can hold the turn for minutes. Naming the kind is what
+        // separates "waiting on bash" from "the client died".
+        let kind = streaming_tool_name(&tc.name);
+        if kind.chars().count() > STREAMING_TOOL_NAME_MAX {
+            // The truncation already ends in an ellipsis; a second one reads as
+            // a stutter.
+            return format!("正在执行 {}", truncate_chars(kind, STREAMING_TOOL_NAME_MAX));
+        }
+        return format!("正在执行 {kind}...");
     }
+    match steps.last() {
+        // Reasoning tokens are arriving right now: the one case where the model
+        // is genuinely thinking.
+        Some(TurnStep::Thinking(tb)) if tb.is_streaming => "模型正在思考...".to_string(),
+        // Thinking is over, so an answer (or a tool call) is what is being
+        // written -- not more thinking.
+        Some(TurnStep::Thinking(_)) => "模型正在生成回复...".to_string(),
+        // Between steps the next thing to arrive is the model's own output.
+        _ if !text.trim().is_empty() => "模型正在生成回复...".to_string(),
+        // Nothing has come back at all: the request is out, the first token is
+        // not. Calling that "thinking" claimed a stage the client cannot see.
+        _ => "等待模型响应...".to_string(),
+    }
+}
+
+/// The pill's name for a running tool.
+///
+/// `tool_kind` turns `bash` into 命令. An MCP tool arrives as
+/// `mcp__server__method`, and the server is the part that says where the time
+/// is going; the method name only crowds the pill.
+fn streaming_tool_name(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some((server, _)) = rest.split_once("__") {
+            return server;
+        }
+    }
+    tool_kind(name)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Calm, restrained streaming indicator.
@@ -1210,7 +1251,7 @@ fn streaming_label(text: &str, steps: &[TurnStep]) -> &'static str {
 /// *this* reply can be honest about being an estimate.
 fn render_streaming_indicator(
     palette: &PiPalette,
-    label: &'static str,
+    label: &str,
     live_speed: Option<&str>,
 ) -> impl IntoElement {
     div().flex().items_center().pt_0p5().child(
@@ -1235,7 +1276,7 @@ fn render_streaming_indicator(
                 div()
                     .text_xs()
                     .text_color(palette.text_secondary)
-                    .child(label),
+                    .child(label.to_string()),
             )
             .children(live_speed.map(|speed| {
                 div()
@@ -2404,30 +2445,57 @@ mod tests {
 
     #[test]
     fn the_indicator_names_what_the_turn_is_doing() {
-        // Nothing written yet: pi is thinking, not replying.
-        assert_eq!(streaming_label("", &[]), "正在思考中...");
-        assert_eq!(streaming_label("   ", &[thinking_step()]), "正在思考中...");
-        // A tool that is still running is why no text has arrived.
+        // Nothing has come back yet: the request is out, the first token is
+        // not. "Thinking" was a guess about a stage the client cannot see.
+        assert_eq!(streaming_label("", &[]), "等待模型响应...");
+        // A thinking block still marked streaming is the one honest 思考.
+        assert_eq!(streaming_label("", &[thinking_step()]), "模型正在思考...");
+        // Thinking already ended: the next thing to arrive is the answer.
+        let mut done_thinking = thinking_step();
+        if let TurnStep::Thinking(tb) = &mut done_thinking {
+            tb.is_streaming = false;
+        }
+        assert_eq!(streaming_label("", &[done_thinking]), "模型正在生成回复...");
+        // A running tool names its kind; the row itself is one line away.
         assert_eq!(
             streaming_label("", &[tool_step(ToolStatus::Running)]),
-            "正在执行工具..."
+            "正在执行 命令..."
         );
-        // Once a finished tool is behind it, the turn is thinking again.
+        // The tool finished and the model was asked again: nothing is back yet.
         assert_eq!(
             streaming_label("", &[tool_step(ToolStatus::Done)]),
-            "正在思考中..."
+            "等待模型响应..."
         );
         // Tokens on screen: now it really is writing a reply.
         assert_eq!(
             streaming_label("答案", &[tool_step(ToolStatus::Done)]),
-            "正在生成回复..."
+            "模型正在生成回复..."
         );
         // A thinking block is text in `steps`, not text in the reply -- it must
         // not be read as the reply having started.
         assert_eq!(
             streaming_label("  ", &[thinking_step(), tool_step(ToolStatus::Running)]),
-            "正在执行工具..."
+            "正在执行 命令..."
         );
+    }
+
+    #[test]
+    fn a_coarse_tool_name_still_fits_the_pill() {
+        // An MCP tool narrows to its server: the method name alone says little
+        // about where a minute went.
+        let mut mcp = tool_step(ToolStatus::Running);
+        if let TurnStep::Tool(tc) = &mut mcp {
+            tc.name = "mcp__ghidra__decompile_function_at_address".into();
+        }
+        assert_eq!(streaming_label("", &[mcp]), "正在执行 ghidra...");
+        // Anything still too long is cut once, not twice.
+        let mut long = tool_step(ToolStatus::Running);
+        if let TurnStep::Tool(tc) = &mut long {
+            tc.name = "some_third_party_tool_with_a_very_long_name".into();
+        }
+        let label = streaming_label("", &[long]);
+        assert!(label.ends_with('…'), "unexpected label {label}");
+        assert!(label.chars().count() < 32, "label too long: {label}");
     }
 
     #[test]
