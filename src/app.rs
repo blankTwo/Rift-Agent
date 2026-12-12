@@ -4098,18 +4098,28 @@ impl RiftAgentApp {
                 };
                 let tab_id = self.active_tab_id.clone();
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                // The names are needed after the reply as well: they are what
+                // the failure message and the config lookup are about.
+                let (req_provider, req_model) = (provider.clone(), model_id.clone());
                 self.tokio_rt.spawn(async move {
-                    let res = client.set_model(provider, model_id).await;
+                    let res = client.set_model(req_provider, req_model).await;
                     let _ = tx.send(res);
                 });
                 cx.spawn(async move |this, cx| {
-                    let res = rx.await.ok().and_then(Result::ok);
+                    // A dropped sender means the request task went away with the
+                    // client, which is a disconnect, not a refusal: pi refuses
+                    // with a reply that names the reason, and that reply is the
+                    // only thing worth showing.
+                    let res = match rx.await {
+                        Ok(result) => result,
+                        Err(_) => Err(RpcClientError::Disconnected),
+                    };
                     let _ = this.update(cx, |app, cx| {
                         match res {
                             // Trust the reply, not the request: pi decides what it
                             // actually runs, and the void-id mismatch is exactly the
                             // case where a hopeful label would be wrong.
-                            Some(info) => {
+                            Ok(info) => {
                                 if let Some(tab) = app.tab_by_id_mut(&tab_id) {
                                     tab.model_label = format!("{}/{}", info.provider, info.id);
                                     // Availability is per model.
@@ -4118,11 +4128,15 @@ impl RiftAgentApp {
                                 app.sync_session_rift(&tab_id, cx);
                                 app.reload_thinking_levels(&tab_id, cx);
                             }
-                            None => app.show_toast(
-                                format!("切换到 {label} 失败：pi 没有回应"),
-                                true,
-                                cx,
-                            ),
+                            Err(err) => {
+                                let listed =
+                                    config_lists_model(&app.custom_providers, &provider, &model_id);
+                                app.show_toast(
+                                    model_switch_failure(&label, &err, listed),
+                                    true,
+                                    cx,
+                                );
+                            }
                         }
                         cx.notify();
                     });
@@ -4163,19 +4177,20 @@ impl RiftAgentApp {
                     let _ = tx.send(res);
                 });
                 cx.spawn(async move |this, cx| {
-                    let ok = matches!(rx.await, Ok(Ok(())));
+                    let res = match rx.await {
+                        Ok(result) => result,
+                        Err(_) => Err(RpcClientError::Disconnected),
+                    };
                     let _ = this.update(cx, |app, cx| {
                         if let Some(tab) = app.tab_by_id_mut(&tab_id) {
-                            if ok {
-                                tab.thinking_level = level;
-                            } else {
-                                // Leave the pill on what pi is really running.
-                                tab.thinking_level = previous;
-                                app.show_toast(
-                                    format!("思考深度切到 {} 失败", level.as_str()),
-                                    true,
-                                    cx,
-                                );
+                            match res {
+                                Ok(()) => tab.thinking_level = level,
+                                Err(err) => {
+                                    // Leave the pill on what pi is really running.
+                                    tab.thinking_level = previous;
+                                    let what = format!("思考深度切到 {} ", level.as_str());
+                                    app.show_toast(pi_refusal(&what, &err), true, cx);
+                                }
                             }
                         }
                         cx.notify();
@@ -6401,6 +6416,58 @@ fn format_settings_default_model(settings: &pi_config::PiSettings) -> String {
     }
 }
 
+/// Does the model picker's own source still list this model?
+///
+/// It matters only for one diagnosis: the picker reads `models.json` live, pi
+/// answers `set_model` from the model list it loaded when the child started.
+fn config_lists_model(providers: &[CustomProviderItem], provider: &str, model_id: &str) -> bool {
+    providers.iter().any(|item| {
+        item.id == provider
+            && item
+                .model_ids
+                .split(',')
+                .map(str::trim)
+                .any(|id| id == model_id)
+    })
+}
+
+/// `{what}失败：{reason}`, with pi's own words as the reason when it answered.
+///
+/// pi answers a refusal with the fix in it: "No API key for ..." and "Model not
+/// found: ..." send the user to two different places. Reporting every failure as
+/// "pi 没有回应" -- which is what this used to do -- described a silent child for
+/// a reply pi had just sent, so the user went looking at the process instead of
+/// the provider.
+fn pi_refusal(what: &str, err: &RpcClientError) -> String {
+    let reason = match err {
+        RpcClientError::CommandFailed { message, .. } => message.clone(),
+        RpcClientError::Timeout(limit) => {
+            format!("pi {} 秒没有回应", limit.as_secs_f32().round() as u64)
+        }
+        RpcClientError::Disconnected => "pi 的连接断了".to_string(),
+        other => other.to_string(),
+    };
+    format!("{what}失败：{reason}")
+}
+
+/// `pi_refusal` for a model switch, plus the one cause pi cannot see.
+///
+/// The picker reads `models.json` live; pi answers `set_model` from the model
+/// list it loaded when the child started, and no RPC refreshes it. A model added
+/// to the file mid-session is therefore offered by the picker and refused as
+/// "Model not found" until the child is replaced.
+fn model_switch_failure(label: &str, err: &RpcClientError, listed_in_config: bool) -> String {
+    let stale = listed_in_config
+        && matches!(err, RpcClientError::CommandFailed { message, .. }
+            if message.contains("Model not found"));
+    let hint = if stale {
+        "（这个会话的 pi 还是启动时那份模型表，命令面板「重连 RPC」后就有）"
+    } else {
+        ""
+    };
+    format!("{}{hint}", pi_refusal(&format!("切换到 {label} "), err))
+}
+
 fn parse_thinking_level(raw: Option<&str>) -> ThinkingLevel {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("off") => ThinkingLevel::Off,
@@ -7798,14 +7865,16 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::{
-        blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree, is_nothing_to_compact,
-        live_tokens_per_sec, load_session_preview_messages, mark_running_tools_interrupted,
-        parse_rift_status, record_reply_usage, same_folder, shell_headline, speed_from_window,
-        usage_detail_text, with_open_workspaces, RiftState, TabSession,
+        blank_draft_for, chat_items_from_rpc_messages, config_lists_model, flatten_session_tree,
+        is_nothing_to_compact, live_tokens_per_sec, load_session_preview_messages,
+        mark_running_tools_interrupted, model_switch_failure, parse_rift_status, pi_refusal,
+        record_reply_usage, same_folder, shell_headline, speed_from_window, usage_detail_text,
+        with_open_workspaces, RiftState, TabSession,
     };
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus, TurnStep};
+    use crate::ui::settings_modal::{CustomProviderItem, ProviderProtocol};
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use gpui_kit::ImageFormat;
@@ -7813,6 +7882,77 @@ mod tests {
     /// A resumed session used to paint its answer, then grow the steps above it
     /// a few seconds later: the preview had a parser of its own that kept only
     /// `text` parts. Both stages must agree on the rows they produce.
+    #[test]
+    fn a_refused_switch_quotes_pi_instead_of_claiming_silence() {
+        let not_found = RpcClientError::CommandFailed {
+            command: "set_model".to_string(),
+            message: "Model not found: probeB/model-two".to_string(),
+        };
+        // Old text was "pi 没有回应" for every failure, which sent the user to
+        // check the process while pi had answered.
+        let text = model_switch_failure("probeB/model-two", &not_found, true);
+        assert!(text.contains("Model not found: probeB/model-two"), "{text}");
+        assert!(text.contains("重连 RPC"), "{text}");
+
+        // Same refusal, model no longer in the file: the session's list is not
+        // the problem, so there is nothing to blame it on.
+        let stale = model_switch_failure("probeB/model-two", &not_found, false);
+        assert!(!stale.contains("重连 RPC"), "{stale}");
+
+        let no_key = RpcClientError::CommandFailed {
+            command: "set_model".to_string(),
+            message: "No API key for gemini/gpt-6.2-astra".to_string(),
+        };
+        let text = model_switch_failure("gemini/gpt-6.2-astra", &no_key, true);
+        assert!(text.contains("No API key"), "{text}");
+        assert!(!text.contains("重连 RPC"), "{text}");
+
+        let silent = model_switch_failure(
+            "a/b",
+            &RpcClientError::Timeout(Duration::from_secs(30)),
+            false,
+        );
+        assert_eq!(silent, "切换到 a/b 失败：pi 30 秒没有回应");
+        let gone = model_switch_failure("a/b", &RpcClientError::Disconnected, false);
+        assert_eq!(gone, "切换到 a/b 失败：pi 的连接断了");
+    }
+
+    #[test]
+    fn a_refusal_says_what_pi_said() {
+        let refused = RpcClientError::CommandFailed {
+            command: "set_thinking_level".to_string(),
+            message: "thinking level unsupported".to_string(),
+        };
+        assert_eq!(
+            pi_refusal("思考深度切到 high ", &refused),
+            "思考深度切到 high 失败：thinking level unsupported"
+        );
+        assert_eq!(
+            pi_refusal("切换到 a/b ", &RpcClientError::Disconnected),
+            "切换到 a/b 失败：pi 的连接断了"
+        );
+    }
+
+    #[test]
+    fn the_config_listing_matches_on_provider_and_exact_id() {
+        let providers = vec![CustomProviderItem {
+            id: "probeB".to_string(),
+            name: "probeB".to_string(),
+            base_url: String::new(),
+            has_api_key: true,
+            model_ids: "model-one, model-two".to_string(),
+            context_window: String::new(),
+            protocol: ProviderProtocol::OpenAiCompletions,
+            api_raw: None,
+            reasoning: false,
+        }];
+        assert!(config_lists_model(&providers, "probeB", "model-two"));
+        assert!(config_lists_model(&providers, "probeB", "model-one"));
+        // A prefix is not the model: "model" used to be a substring of both.
+        assert!(!config_lists_model(&providers, "probeB", "model"));
+        assert!(!config_lists_model(&providers, "probeA", "model-one"));
+    }
+
     #[test]
     fn the_preview_paints_the_same_rows_as_the_replay() {
         let dir = std::env::temp_dir().join("rift-preview-rows");
