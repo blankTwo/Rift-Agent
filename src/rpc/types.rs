@@ -80,7 +80,6 @@ fn default_image_type() -> String {
 }
 
 impl ImageContent {
-    #[allow(dead_code)]
     pub fn new(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
         Self {
             kind: default_image_type(),
@@ -909,5 +908,42 @@ impl RpcStdoutMessage {
             },
             None => Ok(Self::Unknown(value)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_attached_image_serializes_the_way_pi_reads_it() {
+        // pi's `session.prompt` forwards `command.images` straight to the
+        // agent, which expects `{ type: "image", data, mimeType }`. A renamed
+        // or nested field would be dropped silently, and the model would answer
+        // about an image it never received.
+        let command = RpcCommand::Prompt {
+            message: "看这张图".to_string(),
+            images: Some(vec![ImageContent::new("QUJD", "image/png")]),
+            streaming_behavior: None,
+        };
+        let json = serde_json::to_value(&command).expect("prompt command serializes");
+        assert_eq!(
+            json["images"][0],
+            serde_json::json!({ "type": "image", "data": "QUJD", "mimeType": "image/png" })
+        );
+        assert_eq!(json["message"], "看这张图");
+    }
+
+    #[test]
+    fn a_prompt_without_images_omits_the_field() {
+        // Sending `images: null` is not what pi's typings allow; omitting the
+        // key is the shape every existing prompt already had.
+        let command = RpcCommand::Prompt {
+            message: "hi".to_string(),
+            images: None,
+            streaming_behavior: None,
+        };
+        let json = serde_json::to_value(&command).expect("prompt command serializes");
+        assert!(json.get("images").is_none());
     }
 }

@@ -18,6 +18,10 @@ dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 # Provider model discovery hits the provider's HTTPS `/models` endpoint.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Prompt attachments: pi takes base64 image parts, and the clipboard hands over
+# a bitmap on Windows that no provider decodes -- so the bytes are re-encoded.
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

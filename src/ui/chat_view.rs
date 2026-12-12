@@ -1,6 +1,7 @@
 use std::cell::{Ref, RefCell, RefMut};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
@@ -158,6 +159,9 @@ pub enum ChatItem {
         #[allow(dead_code)]
         id: String,
         text: String,
+        /// Images pasted with this prompt. Empty for a plain text message, and
+        /// for a reloaded history written by a client that had no image path.
+        images: Vec<Arc<Image>>,
         timestamp: Option<String>,
     },
     Assistant {
@@ -583,7 +587,10 @@ fn render_chat_item(
 ) -> AnyElement {
     match item {
         ChatItem::User {
-            text, timestamp, ..
+            text,
+            images,
+            timestamp,
+            ..
         } => {
             let text_for_copy = text.clone();
             let on_copy = dispatch;
@@ -601,20 +608,43 @@ fn render_chat_item(
                         .flex_col()
                         .items_end()
                         .gap_1()
+                        // A picture is shown at the size the user pasted it, not as
+                        // a filename: they pasted it to show that image.
+                        .when(!images.is_empty(), |this| {
+                            this.child(div().flex().flex_wrap().justify_end().gap_1().children(
+                                images.iter().map(|image| {
+                                    div()
+                                        .w(px(160.0))
+                                        .h(px(160.0))
+                                        .rounded(radius_md())
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .child(
+                                            img(image.clone())
+                                                .w_full()
+                                                .h_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                }),
+                            ))
+                        })
                         // Right-aligned calm neutral user message card
-                        .child(
-                            div()
-                                .rounded(radius_lg())
-                                .bg(palette.user_card_bg)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .px_4()
-                                .py_2p5()
-                                .text_sm()
-                                .line_height(relative(1.58))
-                                .text_color(palette.text_primary)
-                                .child(text.clone()),
-                        )
+                        .when(!text.trim().is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .rounded(radius_lg())
+                                    .bg(palette.user_card_bg)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .px_4()
+                                    .py_2p5()
+                                    .text_sm()
+                                    .line_height(relative(1.58))
+                                    .text_color(palette.text_primary)
+                                    .child(text.clone()),
+                            )
+                        })
                         // Subtle timestamp + hover-revealed ghost actions
                         .child(
                             div()
@@ -623,57 +653,62 @@ fn render_chat_item(
                                 .justify_end()
                                 .gap_1p5()
                                 .px_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .opacity(0.0)
-                                        .group_hover(group_name, |s| s.opacity(1.0))
-                                        .child(
-                                            div()
-                                                .id(("user-copy", m_idx))
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(radius_sm())
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(palette.hover_bg)
-                                                        .text_color(palette.text_primary)
-                                                })
-                                                .on_click(window.listener_for(
-                                                    entity,
-                                                    move |this, _, window, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text_for_copy.clone(),
-                                                            ),
-                                                        );
-                                                        on_copy(
-                                                            this,
-                                                            ChatAction::CopyMessage(
-                                                                text_for_copy.clone(),
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(Icon::new(IconName::Copy).xsmall())
-                                                        .child("复制"),
-                                                ),
-                                        ),
-                                )
+                                // Nothing to copy from an image-only bubble.
+                                .when(!text.trim().is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .opacity(0.0)
+                                            .group_hover(group_name, |s| s.opacity(1.0))
+                                            .child(
+                                                div()
+                                                    .id(("user-copy", m_idx))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(radius_sm())
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(palette.hover_bg)
+                                                            .text_color(palette.text_primary)
+                                                    })
+                                                    .on_click(window.listener_for(
+                                                        entity,
+                                                        move |this, _, window, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    text_for_copy.clone(),
+                                                                ),
+                                                            );
+                                                            on_copy(
+                                                                this,
+                                                                ChatAction::CopyMessage(
+                                                                    text_for_copy.clone(),
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                Icon::new(IconName::Copy).xsmall(),
+                                                            )
+                                                            .child("复制"),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .when_some(timestamp.as_ref(), |this, ts| {
                                     this.child(
                                         div()

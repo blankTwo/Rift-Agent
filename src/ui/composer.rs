@@ -1,3 +1,6 @@
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gpui_kit::component::{
     input::{Textarea, TextareaState},
     Icon, IconName, Sizable,
@@ -40,11 +43,29 @@ pub enum ComposerAction {
     InsertSlashCommand(String),
     InsertFileRef(String),
     ReviewChanges,
+    /// Drop the pending image at this index, in case the wrong one was pasted.
+    RemoveAttachment(usize),
 }
+
+/// An image waiting to go out with the next prompt.
+///
+/// Only the thumbnail lives here: the base64 payload stays in app state, because
+/// the text engine is not the place for bytes no one can render.
+pub struct ComposerAttachment {
+    pub thumb: Arc<Image>,
+}
+
+/// What a paste hook does with the clipboard payload: `true` means it consumed
+/// it, so the input must not also insert the payload as text.
+pub type PasteHandler = Rc<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
 
 pub struct ComposerViewProps<'a> {
     pub input_state: &'a Entity<TextareaState>,
     pub input_text: &'a str,
+    /// Pasted images waiting for the next send, drawn as chips above the input.
+    pub attachments: &'a [ComposerAttachment],
+    /// Claims image pastes before the text engine sees them.
+    pub on_paste: Option<PasteHandler>,
     pub is_streaming: bool,
     pub model_label: &'a str,
     pub thinking_level: &'a str,
@@ -60,6 +81,68 @@ pub struct ComposerViewProps<'a> {
     pub inspector_open: bool,
     #[allow(dead_code)]
     pub prism_phase: f32,
+}
+
+/// The row of pasted images above the input.
+///
+/// A chip is a picture, not a filename: the user pastes a screenshot because
+/// they mean that picture, and a name would make them open it again to check
+/// they got the right one.
+fn render_attachment_strip<V: 'static>(
+    attachments: &[ComposerAttachment],
+    palette: &PiPalette,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, ComposerAction, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(attachments.iter().enumerate().map(|(index, attachment)| {
+            let on_remove = on_action.clone();
+            div()
+                .id(("attachment-chip", index))
+                .relative()
+                .w(px(64.0))
+                .h(px(64.0))
+                .rounded(radius_md())
+                .overflow_hidden()
+                .border_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    img(attachment.thumb.clone())
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                // Always visible: a chip that only reveals its × on hover is a
+                // chip the user cannot get rid of without hunting for it.
+                .child(
+                    div()
+                        .id(("attachment-remove", index))
+                        .absolute()
+                        .top_1()
+                        .right_1()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(palette.pill_bg)
+                        .text_color(palette.text_secondary)
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.selected_bg).text_color(palette.text_primary))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_remove(this, ComposerAction::RemoveAttachment(index), window, cx);
+                        }))
+                        .child("×"),
+                )
+        }))
 }
 
 pub fn render_composer<V: 'static>(
@@ -405,7 +488,23 @@ pub fn render_composer<V: 'static>(
                                 .gap_2()
                                 .px_3p5()
                                 .py_2p5()
-                                .child(Textarea::new(props.input_state).appearance(false))
+                                .when(!props.attachments.is_empty(), |this| {
+                                    this.child(render_attachment_strip(
+                                        props.attachments,
+                                        &palette,
+                                        cx,
+                                        on_action.clone(),
+                                    ))
+                                })
+                                .child(
+                                    Textarea::new(props.input_state)
+                                        .appearance(false)
+                                        .when_some(props.on_paste.clone(), |this, handler| {
+                                            this.on_paste(move |item, window, cx| {
+                                                handler(item, window, cx)
+                                            })
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .flex()

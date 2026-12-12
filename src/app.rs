@@ -1,7 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
@@ -24,8 +28,9 @@ use crate::platform::tray::{self, TrayEvent};
 use crate::rpc::process::PiRuntime;
 use crate::rpc::{
     AgentEvent, AssistantMessageEvent, BashResult, ExtensionUiRequest, ExtensionUiResponse,
-    ForkMessagesData, ModelInfo, RpcClient, RpcClientConfig, RpcClientError, RpcCommand,
-    RpcNotification, RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel, TreeData,
+    ForkMessagesData, ImageContent, ModelInfo, RpcClient, RpcClientConfig, RpcClientError,
+    RpcCommand, RpcNotification, RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel,
+    TreeData,
 };
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
@@ -36,8 +41,8 @@ use crate::ui::chat_view::{
 };
 use crate::ui::close_dialog::{render_close_dialog, CloseDialogAction};
 use crate::ui::composer::{
-    render_composer, ComposerAction, ComposerViewProps, FileRefSuggestion, SlashCommandSuggestion,
-    COMPOSER_SUGGESTION_LIMIT,
+    render_composer, ComposerAction, ComposerAttachment, ComposerViewProps, FileRefSuggestion,
+    PasteHandler, SlashCommandSuggestion, COMPOSER_SUGGESTION_LIMIT,
 };
 use crate::ui::extension_dialog::{
     render_extension_dialog, ActiveExtensionDialog, ExtensionDialogAction,
@@ -64,6 +69,21 @@ use crate::ui::sidebar::{
 };
 use crate::ui::theme::{apply_theme_mode, is_dark_mode, PiPalette};
 use crate::ui::titlebar::{render_titlebar, SessionTabItem, TitlebarAction, TitlebarViewProps};
+
+/// How many images one prompt may carry. A ceiling is not politeness: every
+/// image goes to the provider as base64 on every turn, so an unbounded strip is
+/// how a request grows past the model's context window without anyone noticing.
+const MAX_PENDING_IMAGES: usize = 6;
+
+/// An image pasted into the composer and not sent yet.
+///
+/// Both forms are built once, at paste time. Decoding a screenshot into a
+/// thumbnail on every frame would stall the UI on the one path where the user is
+/// looking at it.
+struct PendingImage {
+    thumb: Arc<Image>,
+    content: ImageContent,
+}
 
 struct TabSession {
     id: String,
@@ -145,6 +165,10 @@ struct TabSession {
     /// Tree tab kept rendering the previous tab's entries and clicking one
     /// forked the *current* tab at an entry id it does not own.
     tree_rows: Vec<TreeRow>,
+    /// Images pasted for the *next* prompt of this tab. Per tab, because the
+    /// input box is shared: a picture pasted in one session must not ride along
+    /// with a send in another.
+    pending_images: Vec<PendingImage>,
 }
 
 impl TabSession {
@@ -212,6 +236,7 @@ impl TabSession {
             rift_status_seq: 0,
             rift_failed_spec: None,
             tree_rows: Vec::new(),
+            pending_images: Vec::new(),
         }
     }
 
@@ -1627,6 +1652,7 @@ impl RiftAgentApp {
             tab.messages.push(ChatItem::User {
                 id: Uuid::new_v4().to_string(),
                 text: format!("!{}", command),
+                images: Vec::new(),
                 timestamp: None,
             });
         }
@@ -2655,7 +2681,9 @@ impl RiftAgentApp {
             ComposerAction::Send | ComposerAction::Steer | ComposerAction::FollowUp => {
                 let text = self.composer_input.read(cx).value().to_string();
                 let trimmed = text.trim().to_string();
-                if trimmed.is_empty() {
+                // A pasted screenshot often needs no caption; requiring words
+                // would make the user type a placeholder to send a picture.
+                if trimmed.is_empty() && self.active_tab().pending_images.is_empty() {
                     return;
                 }
                 // Nowhere to send it: keep the text where the user can still
@@ -2676,6 +2704,13 @@ impl RiftAgentApp {
                     _ => PromptDispatch::Prompt,
                 };
                 self.submit_prompt(trimmed, mode, cx);
+            }
+            ComposerAction::RemoveAttachment(index) => {
+                let tab = self.active_tab_mut();
+                if index < tab.pending_images.len() {
+                    tab.pending_images.remove(index);
+                }
+                cx.notify();
             }
             ComposerAction::Abort => {
                 if let Some(client) = self.active_tab().client.clone() {
@@ -2952,6 +2987,37 @@ impl RiftAgentApp {
         cx.notify();
     }
 
+    /// Claim an image paste before the text engine inserts the payload as text.
+    ///
+    /// Returns `false` for every other payload, so a pasted sentence still
+    /// becomes text in the composer exactly as before.
+    fn attach_pasted_image(
+        &mut self,
+        item: &ClipboardItem,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active_tab().pending_images.len() >= MAX_PENDING_IMAGES {
+            self.show_toast(
+                format!("最多同时附 {MAX_PENDING_IMAGES} 张图，先发出去或删一张"),
+                true,
+                cx,
+            );
+            return true;
+        }
+        let Some(pasted) = clipboard::pasted_image(item) else {
+            return false;
+        };
+        let data = BASE64.encode(&pasted.bytes);
+        let thumb = Arc::new(Image::from_bytes(pasted.format, pasted.bytes));
+        let content = ImageContent::new(data, pasted.mime_type);
+        self.active_tab_mut()
+            .pending_images
+            .push(PendingImage { thumb, content });
+        cx.notify();
+        true
+    }
+
     fn submit_prompt(&mut self, trimmed: String, mode: PromptDispatch, cx: &mut Context<Self>) {
         // `!cmd` runs a shell command in the workspace instead of prompting the model.
         if mode == PromptDispatch::Prompt {
@@ -2960,6 +3026,11 @@ impl RiftAgentApp {
                 if command.is_empty() {
                     self.show_toast("请在 `!` 后输入要执行的命令", true, cx);
                     return;
+                }
+                // The command runs in the shell, which has no image channel;
+                // saying so beats letting the picture look like it was sent.
+                if !self.active_tab().pending_images.is_empty() {
+                    self.show_toast("`!` 命令不接受图片，图片留到下一条消息", false, cx);
                 }
                 self.run_bash(command, cx);
                 return;
@@ -2974,9 +3045,23 @@ impl RiftAgentApp {
         if mode != PromptDispatch::Prompt && tab.is_streaming {
             close_live_assistant(tab);
         }
+        // Take the attachments with the send: they belong to this prompt, and
+        // leaving them behind would re-send the same picture with the next one.
+        let pending = std::mem::take(&mut tab.pending_images);
+        let images = if pending.is_empty() {
+            None
+        } else {
+            Some(
+                pending
+                    .iter()
+                    .map(|p| p.content.clone())
+                    .collect::<Vec<ImageContent>>(),
+            )
+        };
         tab.messages.push(ChatItem::User {
             id: Uuid::new_v4().to_string(),
             text: trimmed.clone(),
+            images: pending.iter().map(|p| p.thumb.clone()).collect(),
             timestamp: None,
         });
 
@@ -2988,9 +3073,11 @@ impl RiftAgentApp {
             let (tx, rx) = tokio::sync::oneshot::channel();
             rt.spawn(async move {
                 let res = match mode {
-                    PromptDispatch::Prompt => client.prompt(trimmed, None, None).await.map(|_| ()),
-                    PromptDispatch::Steer => client.steer(trimmed, None).await.map(|_| ()),
-                    PromptDispatch::FollowUp => client.follow_up(trimmed, None).await.map(|_| ()),
+                    PromptDispatch::Prompt => {
+                        client.prompt(trimmed, images, None).await.map(|_| ())
+                    }
+                    PromptDispatch::Steer => client.steer(trimmed, images).await.map(|_| ()),
+                    PromptDispatch::FollowUp => client.follow_up(trimmed, images).await.map(|_| ()),
                 };
                 let _ = tx.send(res);
             });
@@ -3492,7 +3579,9 @@ impl RiftAgentApp {
         }
 
         let trimmed = composer_text.trim().to_string();
-        if trimmed.is_empty() {
+        // An image alone is a complete message: Enter must send it, or the box
+        // would swallow the screenshot with nothing happening.
+        if trimmed.is_empty() && self.active_tab().pending_images.is_empty() {
             return;
         }
         // Same reason as the send button: a disconnected tab cannot answer, and
@@ -5470,6 +5559,14 @@ impl Render for RiftAgentApp {
         let search_query = self.sidebar_search_input.read(cx).value().to_string();
         let files_search_query = self.files_search_input.read(cx).value().to_string();
         let composer_text = self.composer_input.read(cx).value().to_string();
+        let attachments: Vec<ComposerAttachment> = self
+            .active_tab()
+            .pending_images
+            .iter()
+            .map(|pending| ComposerAttachment {
+                thumb: pending.thumb.clone(),
+            })
+            .collect();
 
         let slash_suggestions: Vec<SlashCommandSuggestion> = if composer_text.starts_with('/') {
             let prefix = composer_text
@@ -5820,6 +5917,18 @@ impl Render for RiftAgentApp {
                                 ComposerViewProps {
                                     input_state: &self.composer_input,
                                     input_text: &composer_text,
+                                    attachments: &attachments,
+                                    on_paste: Some(Rc::new({
+                                        let app = cx.entity();
+                                        move |item: &ClipboardItem,
+                                              window: &mut Window,
+                                              cx: &mut App| {
+                                            app.update(cx, |this, cx| {
+                                                this.attach_pasted_image(item, window, cx)
+                                            })
+                                        }
+                                    })
+                                        as PasteHandler),
                                     is_streaming,
                                     model_label: &model_label,
                                     thinking_level: &thinking_level_str,
@@ -6977,6 +7086,7 @@ fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
             "user" => items.push(ChatItem::User {
                 id,
                 text,
+                images: Vec::new(),
                 timestamp: None,
             }),
             "assistant" => {
@@ -7087,6 +7197,24 @@ fn clamp_inspector_width(width: f32) -> f32 {
 /// history disappeared at the moment it is most wanted. Tool results arrive as
 /// separate `toolResult` messages, so they are collected first and folded back
 /// into the card of the call they answered.
+/// Thumbnails for the image parts of a stored user message.
+fn stored_image_thumbs(parts: &[&serde_json::Value]) -> Vec<Arc<Image>> {
+    parts
+        .iter()
+        .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("image"))
+        .filter_map(|part| {
+            let data = part.get("data").and_then(|v| v.as_str())?;
+            let mime = part
+                .get("mimeType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            let format = ImageFormat::from_mime_type(mime)?;
+            let bytes = BASE64.decode(data).ok()?;
+            Some(Arc::new(Image::from_bytes(format, bytes)))
+        })
+        .collect()
+}
+
 fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem> {
     let mut results: HashMap<String, (String, bool)> = HashMap::new();
     // How long each tool took, recorded on the result itself. A resumed session
@@ -7142,10 +7270,15 @@ fn chat_items_from_rpc_messages(messages: &[serde_json::Value]) -> Vec<ChatItem>
 
         match role {
             "user" => {
-                if !text.trim().is_empty() {
+                // The image bytes are already in the transcript: dropping them
+                // left an empty bubble for an image-only prompt, which reads as
+                // a message that was lost.
+                let images = stored_image_thumbs(&parts);
+                if !text.trim().is_empty() || !images.is_empty() {
                     items.push(ChatItem::User {
                         id,
                         text,
+                        images,
                         timestamp: None,
                     });
                 }
@@ -7375,6 +7508,9 @@ mod tests {
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
     use crate::ui::chat_view::{ChatItem, ToolCallItem, ToolStatus, TurnStep};
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+    use gpui_kit::ImageFormat;
 
     #[test]
     fn a_requested_persona_is_not_the_applied_one_until_the_child_confirms() {
@@ -7542,6 +7678,30 @@ mod tests {
         assert_eq!(calls[0].duration_ms, Some(143));
         // No result, no recorded time: unknown, not zero.
         assert_eq!(calls[1].duration_ms, None);
+    }
+
+    #[test]
+    fn an_image_only_prompt_survives_a_reload() {
+        // pi stores the image as a part and the text as an empty part. Skipping
+        // a message whose text is empty erased the prompt and left a turn that
+        // started with no visible request.
+        let data = BASE64.encode(b"not-really-a-png");
+        let raw = serde_json::json!([
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "" },
+                    { "type": "image", "data": data, "mimeType": "image/png" }
+                ]
+            }
+        ]);
+        let items = chat_items_from_rpc_messages(raw.as_array().expect("array of messages"));
+        let ChatItem::User { text, images, .. } = &items[0] else {
+            panic!("the user prompt must still be there");
+        };
+        assert_eq!(text, "");
+        assert_eq!(images.len(), 1, "重载后图片必须还在");
+        assert_eq!(images[0].format, ImageFormat::Png);
     }
 
     #[test]
