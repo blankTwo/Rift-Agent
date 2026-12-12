@@ -246,6 +246,9 @@ impl Transcript {
 pub struct ChatViewProps<'a> {
     /// The rows the list draws, shared with the owning tab.
     pub messages: Transcript,
+    /// The tab is still reading this session off disk, so an empty transcript
+    /// means "not yet" rather than "nothing here".
+    pub loading: bool,
     /// Only for row listeners: the rows themselves come from `messages`.
     pub app: Entity<RiftAgentApp>,
     pub scroller: Entity<MessageScrollerState>,
@@ -344,14 +347,18 @@ pub fn render_chat_view(
     let app_bg = palette.app_bg;
     let row_palette = palette;
     let body: AnyElement = if is_empty {
-        render_empty_state(
-            props.workspace_name,
-            props.model_label,
-            &palette,
-            &props.app,
-            window,
-        )
-        .into_any_element()
+        if props.loading {
+            render_loading_state(&palette).into_any_element()
+        } else {
+            render_empty_state(
+                props.workspace_name,
+                props.model_label,
+                &palette,
+                &props.app,
+                window,
+            )
+            .into_any_element()
+        }
     } else {
         let entity = props.app.clone();
         let transcript = props.messages.clone();
@@ -386,6 +393,68 @@ pub fn render_chat_view(
         .w_full()
         .bg(app_bg)
         .child(body)
+}
+
+/// What a tab draws while its transcript is still being read.
+///
+/// A switch clears the pane before the new rows exist, and an empty pane says
+/// nothing about whether work is happening -- it reads as a hang. Bars in the
+/// shape of a turn give the wait a frame, and the pulse keeps it from looking
+/// like a screenshot of one.
+fn render_loading_state(palette: &PiPalette) -> impl IntoElement {
+    let bar = |width: Length, height: f32| {
+        div()
+            .h(px(height))
+            .w(width)
+            .rounded(px(height / 2.0))
+            .bg(palette.pill_bg)
+    };
+    let group = |header: Length, first: Length, second: Length| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(bar(header, 12.0))
+            .child(bar(first, 13.0))
+            .child(bar(second, 13.0))
+    };
+
+    let skeleton = div().flex_1().min_h_0().w_full().pt(px(56.0)).px_6().child(
+        div()
+            // The bars below are relative widths, so this column needs a
+            // definite width of its own or they resolve against nothing.
+            .w_full()
+            .max_w(px(CHAT_MAX_WIDTH))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap_7()
+            .child(group(
+                px(132.0).into(),
+                relative(0.96).into(),
+                relative(0.71).into(),
+            ))
+            .child(group(
+                px(96.0).into(),
+                relative(0.88).into(),
+                relative(0.52).into(),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("正在载入会话…"),
+            ),
+    );
+
+    skeleton.with_animation(
+        "session-loading",
+        Animation::new(std::time::Duration::from_millis(1200))
+            .repeat()
+            .with_max_fps(30.0),
+        // Triangle wave: 0 -> 1 -> 0, so the loop has no visible seam.
+        |this, delta| this.opacity(0.45 + 0.45 * (1.0 - (2.0 * delta - 1.0).abs())),
+    )
 }
 
 fn render_empty_state(

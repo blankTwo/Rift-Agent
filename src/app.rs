@@ -149,6 +149,11 @@ struct TabSession {
     /// must not fire during it, or a slow `get_messages` turns into a second
     /// child on the same session file.
     connecting: bool,
+    /// No transcript has been painted for this tab yet, so the view stands in a
+    /// loading state instead of the welcome cards. A session's rows come off
+    /// disk (preview) and then out of `get_messages`, and an empty pane in
+    /// between read as a hang.
+    loading: bool,
     /// Last reported rewrite state (`setStatus("rift")` / `/rift status`).
     rift_state: RiftState,
     /// Persona spec already sent to `/rift on <spec>` for this session,
@@ -251,6 +256,7 @@ impl TabSession {
             reconnect_attempt: 0,
             connect_epoch: 0,
             connecting: false,
+            loading: false,
             rift_state: RiftState::Off,
             rift_persona: None,
             rift_pending_spec: None,
@@ -1386,6 +1392,9 @@ impl RiftAgentApp {
         // of one, and its `Disconnected` would then pass the guard, clear the
         // *new* client and send the app into a reconnect of its own.
         tab.connect_epoch = self.tabs[pos].connect_epoch;
+        // The rows of the session that just left are gone from the screen, and
+        // this one's are still on disk: say so until the first paint lands.
+        tab.loading = true;
         let id = tab.id.clone();
         self.chat_scroll_memory.remove(&id);
         let replaced = std::mem::replace(&mut self.tabs[pos], tab);
@@ -1409,6 +1418,16 @@ impl RiftAgentApp {
         });
         cx.spawn(async move |this, cx| {
             let Ok((title, preview)) = rx.await else {
+                // The reader died before it could answer; the skeleton must
+                // still give up, or the tab is stuck on it forever.
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(tab) = app.tab_by_id_mut(&id) {
+                        if tab.session_path.as_ref() == Some(&session_path) {
+                            tab.loading = false;
+                            cx.notify();
+                        }
+                    }
+                });
                 return;
             };
             let _ = this.update(cx, |app, cx| {
@@ -1431,6 +1450,7 @@ impl RiftAgentApp {
                 if tab.messages.is_empty() {
                     tab.messages.replace(preview);
                 }
+                tab.loading = false;
                 cx.notify();
             });
         })
@@ -1568,12 +1588,17 @@ impl RiftAgentApp {
         let rt = self.tokio_rt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            let _ = tx.send(client.get_messages().await.ok());
+            let _ = tx.send(
+                client
+                    .get_messages()
+                    .await
+                    .ok()
+                    .map(|raw| chat_items_from_rpc_messages(&raw)),
+            );
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(Some(raw)) = rx.await {
-                let items = chat_items_from_rpc_messages(&raw);
+            if let Ok(Some(items)) = rx.await {
                 if items.is_empty() {
                     return;
                 }
@@ -1918,17 +1943,21 @@ impl RiftAgentApp {
                         }
                     };
                     let stats = client.get_session_stats().await.ok();
-                    let messages = match client.get_messages().await {
-                        Ok(v) => v,
+                    // Turning the stored messages into rows is the expensive
+                    // half of opening a big session: thousands of calls, each
+                    // with its arguments pretty-printed and its result
+                    // formatted. It happens here so the swap on the UI thread
+                    // is just a move.
+                    let items = match client.get_messages().await {
+                        Ok(v) => chat_items_from_rpc_messages(&v),
                         Err(_) => {
                             unread.push("历史消息");
                             Vec::new()
                         }
                     };
 
-                    let _ = init_tx.send(Ok((
-                        client, state, models, commands, stats, messages, unread,
-                    )));
+                    let _ =
+                        init_tx.send(Ok((client, state, models, commands, stats, items, unread)));
 
                     loop {
                         match rx.recv().await {
@@ -1958,7 +1987,7 @@ impl RiftAgentApp {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = init_rx.await {
                 let _ = this.update(cx, |app, cx| match result {
-                    Ok((client, state, models, commands, stats, messages, unread)) => {
+                    Ok((client, state, models, commands, stats, items, unread)) => {
                         // A newer connect superseded this one; dropping `client`
                         // here kills its child instead of leaving two on the tab.
                         let current = app
@@ -2015,10 +2044,10 @@ impl RiftAgentApp {
                             }
                             // Reconnect / cold start: replace any jsonl preview with
                             // the authoritative transcript from the live session.
-                            if !messages.is_empty() {
-                                tab.messages
-                                    .replace(chat_items_from_rpc_messages(&messages));
+                            if !items.is_empty() {
+                                tab.messages.replace(items);
                             }
+                            tab.loading = false;
                         }
                         // Unconditional: when `get_state` fails, the label the tab
                         // already had is still the best guess, and the child was
@@ -2047,6 +2076,7 @@ impl RiftAgentApp {
                                 return;
                             }
                             tab.connecting = false;
+                            tab.loading = false;
                             tab.messages.push(ChatItem::SystemNotice {
                                 id: Uuid::new_v4().to_string(),
                                 text: format!("Could not start pi --mode rpc: {}", err),
@@ -6037,6 +6067,7 @@ impl Render for RiftAgentApp {
                             .child(render_chat_view(
                                 ChatViewProps {
                                     messages: self.active_tab().messages.clone(),
+                                    loading: self.active_tab().loading,
                                     app: cx.entity(),
                                     scroller: self.chat_scroller.clone(),
                                     workspace_name: &workspace_name,
