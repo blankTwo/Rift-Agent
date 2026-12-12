@@ -7166,16 +7166,23 @@ fn collect_workspace_files(root: &Path, limit: usize) -> (Vec<String>, bool) {
     (out, false)
 }
 
+/// Rows for a session file, painted before `pi` has started on it.
+///
+/// The file is one JSON object per line, and every `type: "message"` line
+/// carries its message in exactly the shape the RPC `get_messages` answer
+/// uses: `role`, `content` parts, `toolCallId`, `durationMs`. Reading it with a
+/// second, smaller parser is what made a resumed session disagree with its own
+/// replay -- thinking parts and tool calls were dropped, so the turn showed its
+/// answer alone and then grew the steps above it a few seconds later, pushing
+/// the answer down. One builder for both, one set of rows.
 fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
     use std::io::{BufRead, BufReader};
 
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    let reader = BufReader::new(file);
-    let mut items = Vec::new();
-
-    for line_res in reader.lines() {
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    for line_res in BufReader::new(file).lines() {
         let Ok(line) = line_res else {
             break;
         };
@@ -7189,65 +7196,11 @@ fn load_session_preview_messages(path: &Path) -> Vec<ChatItem> {
         if val.get("type").and_then(|v| v.as_str()) != Some("message") {
             continue;
         }
-        let Some(msg) = val.get("message") else {
-            continue;
-        };
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        let id = val
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        let text = match msg.get("content") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Array(arr)) => arr
-                .iter()
-                .filter_map(|part| {
-                    if part.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        part.get("text")
-                            .and_then(|t| t.as_str())
-                            .map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-
-        if text.trim().is_empty() {
-            continue;
-        }
-
-        match role {
-            "user" => items.push(ChatItem::User {
-                id,
-                text,
-                images: Vec::new(),
-                timestamp: None,
-            }),
-            "assistant" => {
-                let started = now_ms();
-                items.push(ChatItem::Assistant {
-                    id,
-                    steps: Vec::new(),
-                    text,
-                    is_streaming: false,
-                    started_ms: started,
-                    ended_ms: Some(started),
-                    expanded: false,
-                })
-            }
-            _ => {}
+        if let Some(message) = val.get("message") {
+            messages.push(message.clone());
         }
     }
-
-    if items.len() > 40 {
-        items.drain(..items.len() - 40);
-    }
-    items
+    chat_items_from_rpc_messages(&messages)
 }
 
 /// How a composer submission should be delivered to `pi`.
@@ -7745,9 +7698,9 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree, is_nothing_to_compact,
-        live_tokens_per_sec, mark_running_tools_interrupted, parse_rift_status, record_reply_usage,
-        same_folder, shell_headline, speed_from_window, usage_detail_text, with_open_workspaces,
-        RiftState, TabSession,
+        live_tokens_per_sec, load_session_preview_messages, mark_running_tools_interrupted,
+        parse_rift_status, record_reply_usage, same_folder, shell_headline, speed_from_window,
+        usage_detail_text, with_open_workspaces, RiftState, TabSession,
     };
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
@@ -7755,6 +7708,40 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use gpui_kit::ImageFormat;
+
+    /// A resumed session used to paint its answer, then grow the steps above it
+    /// a few seconds later: the preview had a parser of its own that kept only
+    /// `text` parts. Both stages must agree on the rows they produce.
+    #[test]
+    fn the_preview_paints_the_same_rows_as_the_replay() {
+        let dir = std::env::temp_dir().join("rift-preview-rows");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("session.jsonl");
+        let lines = [
+            r#"{"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan it"},{"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"ls"}}]}}"#,
+            r#"{"type":"message","id":"m2","message":{"role":"toolResult","toolCallId":"t1","toolName":"bash","content":[{"type":"text","text":"a.txt"}],"durationMs":1200}}"#,
+            r#"{"type":"message","id":"m3","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"durationMs":900}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").expect("write fixture");
+
+        let rows = load_session_preview_messages(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(rows.len(), 1, "one row for the whole turn");
+        let ChatItem::Assistant { steps, text, .. } = &rows[0] else {
+            panic!("the row should be the assistant turn");
+        };
+        assert_eq!(text, "done");
+        assert_eq!(steps.len(), 2, "the thought and the call are one sequence");
+        assert!(matches!(steps[0], TurnStep::Thinking(_)));
+        match &steps[1] {
+            TurnStep::Tool(tc) => {
+                assert_eq!(tc.output, "a.txt");
+                assert_eq!(tc.duration_ms, Some(1200));
+            }
+            other => panic!("expected the tool call, got {other:?}"),
+        }
+    }
     use std::time::{Duration, Instant};
 
     #[test]
