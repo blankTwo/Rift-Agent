@@ -114,6 +114,11 @@ struct TabSession {
     stream_chars: f64,
     stream_first_at: Option<Instant>,
     stream_last_at: Option<Instant>,
+    /// Running sample of `(when, stream_chars)` covering the last
+    /// [`LIVE_RATE_WINDOW`] only. A single cumulative average cannot show a
+    /// change of pace: ten seconds in, another delta moves it by a rounding
+    /// error, so the number settles while the reply is still being written.
+    stream_marks: Vec<(Instant, f64)>,
     /// Tokens per streamed character, learned from the last finished reply. One
     /// constant cannot serve both English code and Chinese prose, and the
     /// provider never says which it is writing.
@@ -235,6 +240,7 @@ impl TabSession {
             stream_chars: 0.0,
             stream_first_at: None,
             stream_last_at: None,
+            stream_marks: Vec::new(),
             // ~2 characters per token until the first reply teaches us the real
             // ratio for this model: Chinese prose lands near 0.5, English code
             // near 0.25, so a default in between is wrong in both directions by
@@ -2422,6 +2428,7 @@ impl RiftAgentApp {
                             tab.stream_chars = 0.0;
                             tab.stream_first_at = None;
                             tab.stream_last_at = None;
+                            tab.stream_marks.clear();
                         }
                         AssistantMessageEvent::Done { .. }
                         | AssistantMessageEvent::Error { .. } => {}
@@ -6950,6 +6957,7 @@ fn end_stream(tab: &mut TabSession) {
     tab.stream_chars = 0.0;
     tab.stream_first_at = None;
     tab.stream_last_at = None;
+    tab.stream_marks.clear();
 }
 
 fn ensure_streaming_assistant(tab: &mut TabSession) {
@@ -7286,21 +7294,50 @@ fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
 /// Characters are all we get while a reply streams: this gateway sends usage
 /// with every update but leaves the counters at zero, and the real numbers only
 /// arrive with the final message.
+/// How far back the live speed looks. Long enough to span the gap between two
+/// deltas from a provider that flushes in bursts, short enough that an answer
+/// which speeds up or stalls is visible within a couple of seconds.
+const LIVE_RATE_WINDOW: Duration = Duration::from_millis(1500);
+/// The shortest window worth dividing by. A window this close to a single
+/// delta measures the sampling rate, not the model.
+const LIVE_RATE_MIN_WINDOW: f64 = 0.5;
+
 fn note_streamed_chars(tab: &mut TabSession, delta: &str) {
     let now = Instant::now();
     tab.stream_first_at.get_or_insert(now);
     tab.stream_last_at = Some(now);
     tab.stream_chars += delta.chars().count() as f64;
+    tab.stream_marks.push((now, tab.stream_chars));
+    // Keep one mark *outside* the window as its left edge, so the rate is
+    // measured across the whole window instead of from its oldest sample in.
+    let oldest = now.checked_sub(LIVE_RATE_WINDOW).unwrap_or(now);
+    while tab.stream_marks.len() > 2 && tab.stream_marks[1].0 <= oldest {
+        tab.stream_marks.remove(0);
+    }
 }
 
-/// The extrapolated speed while a reply is still streaming.
+/// Speed over the last [`LIVE_RATE_WINDOW`] of the reply rather than over all
+/// of it.
 ///
 /// Withheld for the first second: dividing a handful of characters by a few
 /// hundred milliseconds produces a number that jumps by hundreds between
-/// frames, which reads as noise rather than as speed.
+/// frames, which reads as noise rather than as speed. Once the reply has run
+/// longer than the window the rate tracks the recent pace and keeps moving;
+/// before that it has to divide the whole reply, which is all the data there is.
 fn live_tokens_per_sec(tab: &TabSession) -> Option<f64> {
     let elapsed = tab.stream_first_at?.elapsed().as_secs_f64();
-    (elapsed >= 0.8).then(|| tab.stream_chars * tab.tokens_per_char / elapsed)
+    if elapsed < 0.8 {
+        return None;
+    }
+    let Some((edge_at, edge_chars)) = tab.stream_marks.first().copied() else {
+        return Some(tab.stream_chars * tab.tokens_per_char / elapsed);
+    };
+    let window = edge_at.elapsed().as_secs_f64();
+    if window < LIVE_RATE_MIN_WINDOW {
+        return Some(tab.stream_chars * tab.tokens_per_char / elapsed);
+    }
+    let chars = (tab.stream_chars - edge_chars).max(0.0);
+    Some(chars * tab.tokens_per_char / window)
 }
 
 /// Fold a finished assistant message's usage into the footer numbers.
@@ -7353,6 +7390,7 @@ fn record_reply_usage(tab: &mut TabSession, message: &serde_json::Value) {
     tab.stream_chars = 0.0;
     tab.stream_first_at = None;
     tab.stream_last_at = None;
+    tab.stream_marks.clear();
 }
 
 /// The composer's one-line usage detail: `267.3 tok/s · 缓存 91.1%`.
@@ -8456,5 +8494,45 @@ mod tests {
             (estimate - 100.0).abs() < 1.0,
             "unexpected estimate {estimate}"
         );
+    }
+
+    #[test]
+    fn the_live_estimate_follows_the_recent_pace_not_the_average() {
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        // Six seconds of slow streaming, then a sprint: 600 characters inside
+        // the last 0.6s. Divided over the whole reply that is 50 tok/s and it
+        // would read as a number that has stopped moving; over the window it is
+        // 300 tokens / 0.6s.
+        let now = Instant::now();
+        tab.stream_first_at = Some(now - Duration::from_secs(6));
+        tab.stream_marks = vec![
+            (now - Duration::from_millis(600), 0.0),
+            (now - Duration::from_millis(300), 300.0),
+            (now, 600.0),
+        ];
+        tab.stream_chars = 600.0;
+        let fast = live_tokens_per_sec(&tab).expect("estimate");
+        assert!(
+            (fast - 500.0).abs() < 20.0,
+            "window did not track the sprint: {fast}"
+        );
+
+        // Same reply, now stalled: twenty more seconds of the stream clock with
+        // a single character in the window. The number has to fall with it.
+        tab.stream_marks = vec![
+            (now - Duration::from_secs(2), 600.0),
+            (now - Duration::from_secs(1), 601.0),
+            (now, 601.0),
+        ];
+        tab.stream_chars = 601.0;
+        tab.stream_first_at = Some(now - Duration::from_secs(8));
+        let slow = live_tokens_per_sec(&tab).expect("estimate");
+        assert!(slow < 1.0, "a stalled reply still reads fast: {slow}");
     }
 }
