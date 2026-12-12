@@ -3,13 +3,18 @@ use std::collections::HashSet;
 use gpui_kit::component::{
     input::{Input, InputState},
     scroll::ScrollableElement,
-    Icon, IconName, Sizable,
+    spinner::Spinner,
+    Icon, IconName, Sizable, Size,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::glass::{glass_button, glass_emphasis, glass_search_field, GLASS_GAP};
 use super::theme::{radius_sm, PiPalette};
+
+/// Room for the per-session marker. Wide enough for the spinner the streaming
+/// row shows, so a turn starting does not shift the title beside it.
+const SESSION_INDICATOR_PX: f32 = 12.0;
 
 /// A single session entry displayed under a project group.
 #[derive(Clone, Debug)]
@@ -439,17 +444,41 @@ pub fn render_sidebar<V: 'static>(
                                                         },
                                                     ))
                                                     .child(
+                                                        // A slot rather than the dot itself: the
+                                                        // spinner needs room a 6px dot does not
+                                                        // take, and the row must not jump when a
+                                                        // turn starts.
                                                         div()
-                                                            .w(px(6.0))
-                                                            .h(px(6.0))
-                                                            .rounded_full()
+                                                            .w(px(SESSION_INDICATOR_PX))
+                                                            .h(px(SESSION_INDICATOR_PX))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
                                                             .flex_shrink_0()
-                                                            .bg(if session.is_streaming {
-                                                                palette.streaming_green
-                                                            } else if session.is_active {
-                                                                palette.accent
+                                                            .child(if session.is_streaming {
+                                                                // A still green dot read as
+                                                                // "this row has a status"; a turn
+                                                                // in flight needs motion, or the
+                                                                // sidebar looks idle while the
+                                                                // model is working.
+                                                                Spinner::new()
+                                                                    .with_size(Size::Size(px(
+                                                                        SESSION_INDICATOR_PX
+                                                                            - 1.0,
+                                                                    )))
+                                                                    .color(palette.streaming_green)
+                                                                    .into_any_element()
                                                             } else {
-                                                                palette.border_strong
+                                                                div()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(if session.is_active {
+                                                                        palette.accent
+                                                                    } else {
+                                                                        palette.border_strong
+                                                                    })
+                                                                    .into_any_element()
                                                             }),
                                                     )
                                                     .child(
