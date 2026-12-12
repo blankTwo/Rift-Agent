@@ -5615,8 +5615,6 @@ impl Render for RiftAgentApp {
                 id: t.id.clone(),
                 title: t.title.clone(),
                 is_active: t.id == self.active_tab_id,
-                is_streaming: t.is_streaming,
-                rift_state: t.rift_state,
                 has_extension_dialog: t.active_extension_dialog.is_some(),
             })
             .collect();

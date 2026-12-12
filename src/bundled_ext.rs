@@ -69,15 +69,6 @@ impl RiftState {
     pub fn is_on(self) -> bool {
         self != Self::Off
     }
-
-    /// Short label for the per-tab dot's tooltip / accessibility text.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "原样",
-            Self::Bare => "无身份",
-            Self::Persona => "套人设",
-        }
-    }
 }
 
 /// The name `pi` actually gave our command, from the `get_commands` reply.

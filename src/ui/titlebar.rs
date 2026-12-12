@@ -4,8 +4,6 @@ use gpui_kit::component::{Icon, IconName, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::bundled_ext::RiftState;
-
 use super::glass::glass_search_field;
 use super::theme::{radius_sm, PiPalette, TITLEBAR_HEIGHT};
 
@@ -27,11 +25,6 @@ pub struct SessionTabItem {
     pub id: String,
     pub title: String,
     pub is_active: bool,
-    pub is_streaming: bool,
-    /// What this session last reported it is doing to its system prompt.
-    /// Shown on the tab itself: with several tabs open, the one rewriting
-    /// prompts is not necessarily the one on screen.
-    pub rift_state: RiftState,
     /// The session is blocked on an extension dialog. The dialog is rendered
     /// for the active tab only, so without this mark a background tab would sit
     /// there waiting for an answer nobody can see.
@@ -128,20 +121,7 @@ fn tab_strip<V: 'static>(
                 }))
                 .child(
                     div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(if tab.is_streaming {
-                            palette.streaming_green
-                        } else if is_active {
-                            palette.accent
-                        } else {
-                            palette.text_muted
-                        }),
-                )
-                .child(
-                    div()
+                        .min_w_0()
                         .text_xs()
                         .font_weight(if is_active {
                             FontWeight::MEDIUM
@@ -163,19 +143,6 @@ fn tab_strip<V: 'static>(
                             .text_xs()
                             .text_color(palette.accent)
                             .child("待回答"),
-                    )
-                })
-                .when(tab.rift_state != RiftState::Off, |chip| {
-                    chip.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(if tab.rift_state == RiftState::Persona {
-                                palette.accent
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(tab.rift_state.label()),
                     )
                 })
                 .when(closable, |chip| {
