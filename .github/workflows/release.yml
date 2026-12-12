@@ -3,9 +3,9 @@
 # node and no pi, which is why a release that skips this step only appears to
 # work — it borrows the builder's global `pi` from PATH.
 #
-# A `v*` tag packages and attaches the zip to the GitHub release. Manual
-# dispatch packages without releasing, so a broken bundle can be inspected
-# before it is published.
+# A `v*` tag packages and attaches the zip and the installer to the GitHub
+# release. Manual dispatch packages without releasing, so a broken bundle can
+# be inspected before it is published.
 name: release
 
 on:
@@ -85,10 +85,15 @@ jobs:
           Write-Host "packaging version='$version' pi=$(if ($env:PI_VERSION) { $env:PI_VERSION } else { 'pinned' }) node=$node self_test=$($env:SELF_TEST)"
           ./packaging/package-windows.ps1 @packArgs
 
+      # `-Install` is what the user double-clicks; the zip is for people who
+      # would rather unpack the folder by hand. Both, plus the sums that cover
+      # both -- uploading only the zip left the installer building on the
+      # runner and then being thrown away with the workspace.
       - uses: actions/upload-artifact@v4
         with:
           name: Rift-Agent-windows-x64
           path: |
+            dist/*-setup.exe
             dist/*.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
@@ -98,6 +103,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/*-setup.exe
             dist/*.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
