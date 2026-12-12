@@ -300,6 +300,18 @@ impl TabSession {
     fn is_blank_draft(&self) -> bool {
         self.is_draft && self.messages.is_empty() && !self.is_streaming
     }
+
+    /// Whether replacing this tab would throw away something the user is
+    /// waiting on.
+    ///
+    /// A streaming turn is the obvious case -- the child process is the reply.
+    /// An extension dialog is a turn blocked on an answer, and pasted images
+    /// live in the tab too; both are work in progress nobody asked to discard.
+    fn carries_unsaved_work(&self) -> bool {
+        self.is_streaming
+            || self.active_extension_dialog.is_some()
+            || !self.pending_images.is_empty()
+    }
 }
 
 /// The draft a "new session" click should land on instead of stacking another
@@ -1380,10 +1392,6 @@ impl RiftAgentApp {
             &self.default_model_label,
             self.default_thinking,
         );
-        // Keep the id: the reading position is banked by tab id, and a new one
-        // would make the list treat this as a tab switch for a row that never
-        // moved. The banked position itself belonged to the session that just
-        // left, so it goes.
         let Some(pos) = self
             .tabs
             .iter()
@@ -1391,20 +1399,36 @@ impl RiftAgentApp {
         else {
             return;
         };
-        tab.id = self.tabs[pos].id.clone();
-        // ...and the connect epoch with it. The id is what a notification loop
-        // is matched against, so a fresh counter would restart the numbering at
-        // one: the child that just left is still running its loop with an epoch
-        // of one, and its `Disconnected` would then pass the guard, clear the
-        // *new* client and send the app into a reconnect of its own.
-        tab.connect_epoch = self.tabs[pos].connect_epoch;
-        // The rows of the session that just left are gone from the screen, and
-        // this one's are still on disk: say so until the first paint lands.
         tab.loading = true;
-        let id = tab.id.clone();
-        self.chat_scroll_memory.remove(&id);
-        let replaced = std::mem::replace(&mut self.tabs[pos], tab);
-        self.retire_tab(replaced);
+        // A turn in flight is not a tab to be replaced: the child process *is*
+        // the reply, and shutting it down to show another session silently
+        // throws away everything the model had written so far. Put the history
+        // session beside it and leave that turn running.
+        let id = if self.tabs[pos].carries_unsaved_work() {
+            let id = tab.id.clone();
+            self.tabs.push(tab);
+            self.active_tab_id = id.clone();
+            id
+        } else {
+            // Keep the id: the reading position is banked by tab id, and a new
+            // one would make the list treat this as a tab switch for a row that
+            // never moved. The banked position itself belonged to the session
+            // that just left, so it goes.
+            tab.id = self.tabs[pos].id.clone();
+            // ...and the connect epoch with it. The id is what a notification
+            // loop is matched against, so a fresh counter would restart the
+            // numbering at one: the child that just left is still running its
+            // loop with an epoch of one, and its `Disconnected` would then pass
+            // the guard, clear the *new* client and send the app into a
+            // reconnect of its own.
+            tab.connect_epoch = self.tabs[pos].connect_epoch;
+            let id = tab.id.clone();
+            self.chat_scroll_memory.remove(&id);
+            let replaced = std::mem::replace(&mut self.tabs[pos], tab);
+            self.retire_tab(replaced);
+            id
+        };
+        self.active_tab_id = id.clone();
         self.connect_tab_rpc(id.clone(), cx);
         self.refresh_tab_workspace(id.clone(), cx);
         // The tree pane belongs to the session that was on screen.
@@ -8502,6 +8526,24 @@ mod tests {
             (estimate - 100.0).abs() < 1.0,
             "unexpected estimate {estimate}"
         );
+    }
+
+    #[test]
+    fn a_reply_in_flight_keeps_its_tab() {
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        // Idle: browsing the sidebar takes this tab over, which is the whole
+        // point of the single-tab behaviour.
+        assert!(!tab.carries_unsaved_work());
+        // A reply that is still arriving must not be replaced: the child
+        // process *is* the answer.
+        tab.is_streaming = true;
+        assert!(tab.carries_unsaved_work());
     }
 
     #[test]
