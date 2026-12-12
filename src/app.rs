@@ -1180,6 +1180,25 @@ impl RiftAgentApp {
         if self.chat_scroll_tab.as_deref() == Some(id) {
             self.chat_scroll_tab = None;
         }
+        self.retire_tab(removed);
+        if self.active_tab_id == id {
+            let next_idx = pos.min(self.tabs.len() - 1);
+            self.active_tab_id = self.tabs[next_idx].id.clone();
+            // Same reason as `SelectTab`: the tree belongs to the session, and
+            // closing a tab switches to another one.
+            if self.inspector_tab == InspectorTab::Tree {
+                self.refresh_tree(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Let go of everything a tab owns once it stops being on screen.
+    ///
+    /// Shared by closing and by handing the tab to another session: both drop a
+    /// `TabSession` while an extension may be waiting on its dialog and a `pi`
+    /// child may still be running.
+    fn retire_tab(&mut self, removed: TabSession) {
         // The dialog goes away with the tab; the extension that asked must not
         // be left waiting for an answer that can never arrive.
         if let (Some(dialog), Some(client)) = (&removed.active_extension_dialog, &removed.client) {
@@ -1194,16 +1213,6 @@ impl RiftAgentApp {
                 let _ = client.shutdown().await;
             });
         }
-        if self.active_tab_id == id {
-            let next_idx = pos.min(self.tabs.len() - 1);
-            self.active_tab_id = self.tabs[next_idx].id.clone();
-            // Same reason as `SelectTab`: the tree belongs to the session, and
-            // closing a tab switches to another one.
-            if self.inspector_tab == InspectorTab::Tree {
-                self.refresh_tree(cx);
-            }
-        }
-        cx.notify();
     }
 
     /// Open a brand-new live session tab in `cwd`.
@@ -1322,6 +1331,12 @@ impl RiftAgentApp {
     }
 
     /// Focus the tab already showing `session_path`, or open it as a new tab.
+    /// Show a historical session in the tab that is on screen.
+    ///
+    /// Browsing the sidebar used to open one tab per click, which left a strip
+    /// of near-identical tabs behind after a few lookups. A session now takes
+    /// over the tab the reader is looking at; 新建会话 is still what asks for
+    /// another one.
     fn open_session_tab(&mut self, cwd: PathBuf, session_path: PathBuf, cx: &mut Context<Self>) {
         // Sessions written before pi recorded a cwd are grouped by their
         // `encoded_dir`, which cannot be decoded back into a path. Opening one
@@ -1343,26 +1358,43 @@ impl RiftAgentApp {
             return;
         }
 
-        // The tab opens immediately with a placeholder title: parsing a session
-        // file and reading its transcript are disk-bound and used to run inline,
-        // freezing the window for as long as the biggest session took.
-        let tab = TabSession::new(
+        // The tab shows a placeholder title at once: parsing a session file and
+        // reading its transcript are disk-bound and used to run inline, freezing
+        // the window for as long as the biggest session took.
+        let mut tab = TabSession::new(
             cwd,
             "历史会话".to_string(),
             Some(session_path.clone()),
             &self.default_model_label,
             self.default_thinking,
         );
+        // Keep the id: the reading position is banked by tab id, and a new one
+        // would make the list treat this as a tab switch for a row that never
+        // moved. The banked position itself belonged to the session that just
+        // left, so it goes.
+        let Some(pos) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == self.active_tab_id)
+        else {
+            return;
+        };
+        tab.id = self.tabs[pos].id.clone();
         let id = tab.id.clone();
-        self.tabs.push(tab);
-        self.active_tab_id = id.clone();
+        self.chat_scroll_memory.remove(&id);
+        let replaced = std::mem::replace(&mut self.tabs[pos], tab);
+        self.retire_tab(replaced);
         self.connect_tab_rpc(id.clone(), cx);
         self.refresh_tab_workspace(id.clone(), cx);
+        // The tree pane belongs to the session that was on screen.
+        if self.inspector_tab == InspectorTab::Tree {
+            self.refresh_tree(cx);
+        }
         cx.notify();
 
         let rt = self.tokio_rt.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let path_for_read = session_path;
+        let path_for_read = session_path.clone();
         rt.spawn(async move {
             let title =
                 store::parse_session_file(&path_for_read).map(|s| s.display_title().to_string());
@@ -1377,6 +1409,12 @@ impl RiftAgentApp {
                 let Some(tab) = app.tab_by_id_mut(&id) else {
                     return;
                 };
+                // The tab now holds whichever session was opened next, so a
+                // slower read must not paste this session's title or transcript
+                // over that one.
+                if tab.session_path.as_ref() != Some(&session_path) {
+                    return;
+                }
                 if let Some(title) = title {
                     if tab.title == "历史会话" {
                         tab.title = title;
