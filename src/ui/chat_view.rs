@@ -930,7 +930,10 @@ fn render_chat_item(
                 })
                 // Subtle streaming indicator
                 .when(*is_streaming, |this| {
-                    this.child(render_streaming_indicator(palette))
+                    this.child(render_streaming_indicator(
+                        palette,
+                        streaming_label(text, steps),
+                    ))
                 })
                 .into_any_element()
         }
@@ -1095,8 +1098,34 @@ fn render_thinking_block(
         .into_any_element()
 }
 
+/// What is actually happening while the turn runs.
+///
+/// "Generating a reply" is only true once tokens exist. Before that pi sends
+/// thinking, or a tool call it then executes, and calling that "生成回复"
+/// claimed text that had not been written yet -- the label stayed the same for
+/// a minute while nothing appeared, which reads as a stuck client.
+fn streaming_label(text: &str, steps: &[TurnStep]) -> &'static str {
+    let running_tool = steps
+        .iter()
+        .rev()
+        .find_map(|step| match step {
+            TurnStep::Tool(tc) => Some(tc),
+            TurnStep::Thinking(_) => None,
+        })
+        .is_some_and(|tc| matches!(tc.status, ToolStatus::Running));
+    if running_tool {
+        // The tool row already says 运行中; this only says why no text is
+        // arriving, since a slow command can hold the turn for minutes.
+        "正在执行工具..."
+    } else if text.trim().is_empty() {
+        "正在思考中..."
+    } else {
+        "正在生成回复..."
+    }
+}
+
 /// Calm, restrained streaming indicator.
-fn render_streaming_indicator(palette: &PiPalette) -> impl IntoElement {
+fn render_streaming_indicator(palette: &PiPalette, label: &'static str) -> impl IntoElement {
     div().flex().items_center().pt_0p5().child(
         div()
             .flex()
@@ -1119,7 +1148,7 @@ fn render_streaming_indicator(palette: &PiPalette) -> impl IntoElement {
                 div()
                     .text_xs()
                     .text_color(palette.text_secondary)
-                    .child("正在生成回复..."),
+                    .child(label),
             ),
     )
 }
@@ -2254,8 +2283,59 @@ fn render_inline_markdown(
 #[cfg(test)]
 mod tests {
     use super::{
-        list_sync, parse_inline_spans, parse_markdown_blocks, InlineKind, ListSync, MarkdownBlock,
+        list_sync, parse_inline_spans, parse_markdown_blocks, streaming_label, InlineKind,
+        ListSync, MarkdownBlock, ThinkingBlock, ToolCallItem, ToolStatus, TurnStep,
     };
+
+    fn tool_step(status: ToolStatus) -> TurnStep {
+        TurnStep::Tool(ToolCallItem {
+            id: "t".into(),
+            name: "bash".into(),
+            args_summary: String::new(),
+            args_pretty: String::new(),
+            output: String::new(),
+            duration_ms: None,
+            status,
+            expanded: false,
+        })
+    }
+
+    fn thinking_step() -> TurnStep {
+        TurnStep::Thinking(ThinkingBlock {
+            text: "考虑中".into(),
+            duration_secs: None,
+            is_streaming: true,
+            expanded: false,
+        })
+    }
+
+    #[test]
+    fn the_indicator_names_what_the_turn_is_doing() {
+        // Nothing written yet: pi is thinking, not replying.
+        assert_eq!(streaming_label("", &[]), "正在思考中...");
+        assert_eq!(streaming_label("   ", &[thinking_step()]), "正在思考中...");
+        // A tool that is still running is why no text has arrived.
+        assert_eq!(
+            streaming_label("", &[tool_step(ToolStatus::Running)]),
+            "正在执行工具..."
+        );
+        // Once a finished tool is behind it, the turn is thinking again.
+        assert_eq!(
+            streaming_label("", &[tool_step(ToolStatus::Done)]),
+            "正在思考中..."
+        );
+        // Tokens on screen: now it really is writing a reply.
+        assert_eq!(
+            streaming_label("答案", &[tool_step(ToolStatus::Done)]),
+            "正在生成回复..."
+        );
+        // A thinking block is text in `steps`, not text in the reply -- it must
+        // not be read as the reply having started.
+        assert_eq!(
+            streaming_label("  ", &[thinking_step(), tool_step(ToolStatus::Running)]),
+            "正在执行工具..."
+        );
+    }
 
     #[test]
     fn an_unchanged_transcript_leaves_the_list_alone() {
