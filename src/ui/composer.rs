@@ -70,6 +70,8 @@ pub struct ComposerViewProps<'a> {
     pub model_label: &'a str,
     pub thinking_level: &'a str,
     pub context_usage_label: &'a str,
+    /// `267.3 tok/s · 缓存 91.1%`, empty when nothing is known yet.
+    pub usage_detail: &'a str,
     pub slash_suggestions: &'a [SlashCommandSuggestion],
     pub file_suggestions: &'a [FileRefSuggestion],
     pub selected_suggestion_index: usize,
@@ -644,7 +646,20 @@ pub fn render_composer<V: 'static>(
                                                     context_ratio,
                                                     props.context_usage_label,
                                                     &palette,
-                                                )),
+                                                ))
+                                                // Output speed and cache share:
+                                                // the two numbers that explain
+                                                // why one reply felt slow.
+                                                .when(!props.usage_detail.is_empty(), |this| {
+                                                    this.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(palette.text_muted)
+                                                            .child(props.usage_detail.to_string()),
+                                                    )
+                                                }),
                                         )
                                         // Right: Primary Send / Steer / Queue / Abort CTA
                                         .child({

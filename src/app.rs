@@ -30,7 +30,7 @@ use crate::rpc::{
     AgentEvent, AssistantMessageEvent, BashResult, ExtensionUiRequest, ExtensionUiResponse,
     ForkMessagesData, ImageContent, ModelInfo, RpcClient, RpcClientConfig, RpcClientError,
     RpcCommand, RpcNotification, RpcSlashCommand, SessionStats, SpawnOptions, ThinkingLevel,
-    TreeData,
+    TreeData, Usage,
 };
 use crate::sessions::git::{self, GitChanges};
 use crate::sessions::store::{self, ProjectGroup};
@@ -103,6 +103,21 @@ struct TabSession {
     /// which case the picker shows every level pi knows about.
     available_thinking_levels: Vec<ThinkingLevel>,
     context_usage_label: String,
+    /// Speed of the last finished reply, and the share of its prompt the
+    /// provider had cached. Both come from the usage line pi reports once, when
+    /// an assistant message ends; mid-reply there is nothing authoritative yet.
+    tokens_per_sec: Option<f64>,
+    cache_hit_pct: Option<f64>,
+    /// Characters streamed into the current message, and when the first and
+    /// last of them arrived: enough to extrapolate a speed while the reply is
+    /// still coming, and to measure it once the reply is done.
+    stream_chars: f64,
+    stream_first_at: Option<Instant>,
+    stream_last_at: Option<Instant>,
+    /// Tokens per streamed character, learned from the last finished reply. One
+    /// constant cannot serve both English code and Chinese prose, and the
+    /// provider never says which it is writing.
+    tokens_per_char: f64,
     messages: Transcript,
     slash_commands: Vec<RpcSlashCommand>,
     git_changes: GitChanges,
@@ -210,6 +225,16 @@ impl TabSession {
             thinking_level: default_thinking,
             available_thinking_levels: Vec::new(),
             context_usage_label: "0% ctx".to_string(),
+            tokens_per_sec: None,
+            cache_hit_pct: None,
+            stream_chars: 0.0,
+            stream_first_at: None,
+            stream_last_at: None,
+            // ~2 characters per token until the first reply teaches us the real
+            // ratio for this model: Chinese prose lands near 0.5, English code
+            // near 0.25, so a default in between is wrong in both directions by
+            // the same factor.
+            tokens_per_char: 0.5,
             messages: Transcript::default(),
             slash_commands: Vec::new(),
             git_changes: GitChanges::default(),
@@ -2195,6 +2220,7 @@ impl RiftAgentApp {
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
                             tab.thinking_started_at.get_or_insert_with(Instant::now);
+                            note_streamed_chars(tab, &delta);
                             open_thinking_step(steps).text.push_str(&delta);
                         }
                         AssistantMessageEvent::ThinkingEnd { content, .. } => {
@@ -2215,6 +2241,7 @@ impl RiftAgentApp {
                             }
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
+                            note_streamed_chars(tab, &delta);
                             text.push_str(&delta);
                         }
                         AssistantMessageEvent::TextEnd { content, .. } => {
@@ -2248,6 +2275,7 @@ impl RiftAgentApp {
                             if tool_step_mut(steps, &slot_id).is_none() {
                                 tab.stream_tool_slots.insert(content_index, slot_id.clone());
                             }
+                            note_streamed_chars(tab, &delta);
                             add_tool_step(steps, &slot_id, "tool")
                                 .args_pretty
                                 .push_str(&delta);
@@ -2313,10 +2341,20 @@ impl RiftAgentApp {
                             let final_id = tc.id.clone();
                             tab.stream_tool_slots.insert(content_index, final_id);
                         }
-                        AssistantMessageEvent::Start
-                        | AssistantMessageEvent::Done { .. }
+                        AssistantMessageEvent::Start => {
+                            // One clock per assistant message: this run may
+                            // already be several, and the previous reply's
+                            // characters must not be counted into this one.
+                            tab.stream_chars = 0.0;
+                            tab.stream_first_at = None;
+                            tab.stream_last_at = None;
+                        }
+                        AssistantMessageEvent::Done { .. }
                         | AssistantMessageEvent::Error { .. } => {}
                     }
+                }
+                AgentEvent::MessageEnd { message, .. } => {
+                    record_reply_usage(tab, &message);
                 }
                 AgentEvent::ToolExecutionStart {
                     tool_call_id,
@@ -5609,6 +5647,14 @@ impl Render for RiftAgentApp {
         let model_label = active_tab.model_label.clone();
         let thinking_level_str = active_tab.thinking_level.as_str().to_string();
         let context_usage_label = active_tab.context_usage_label.clone();
+        // A live estimate wins while a reply streams: the last reply's exact
+        // number would otherwise freeze on screen while the new one is written.
+        let usage_detail = usage_detail_text(
+            live_tokens_per_sec(active_tab)
+                .map(|value| (value, true))
+                .or_else(|| active_tab.tokens_per_sec.map(|value| (value, false))),
+            active_tab.cache_hit_pct,
+        );
         let is_streaming = active_tab.is_streaming;
         // Borrow the active tab's collections instead of cloning them on every
         // frame; `active_tab` is an immutable borrow that lives until the end of
@@ -5933,6 +5979,7 @@ impl Render for RiftAgentApp {
                                     model_label: &model_label,
                                     thinking_level: &thinking_level_str,
                                     context_usage_label: &context_usage_label,
+                                    usage_detail: &usage_detail,
                                     slash_suggestions: &slash_suggestions,
                                     file_suggestions: &file_suggestions,
                                     selected_suggestion_index: self.composer_suggestion_index,
@@ -6780,6 +6827,12 @@ fn end_stream(tab: &mut TabSession) {
     tab.is_streaming = false;
     tab.stream_tool_slots.clear();
     tab.thinking_started_at = None;
+    // An aborted reply never sends its usage line, so this clock would otherwise
+    // keep running against a frozen character count and the footer would show a
+    // live estimate that slowly decays after the stream is gone.
+    tab.stream_chars = 0.0;
+    tab.stream_first_at = None;
+    tab.stream_last_at = None;
 }
 
 fn ensure_streaming_assistant(tab: &mut TabSession) {
@@ -7160,6 +7213,104 @@ fn apply_session_stats(tab: &mut TabSession, stats: &SessionStats) {
     }
 }
 
+/// Characters are all we get while a reply streams: this gateway sends usage
+/// with every update but leaves the counters at zero, and the real numbers only
+/// arrive with the final message.
+fn note_streamed_chars(tab: &mut TabSession, delta: &str) {
+    let now = Instant::now();
+    tab.stream_first_at.get_or_insert(now);
+    tab.stream_last_at = Some(now);
+    tab.stream_chars += delta.chars().count() as f64;
+}
+
+/// The extrapolated speed while a reply is still streaming.
+///
+/// Withheld for the first second: dividing a handful of characters by a few
+/// hundred milliseconds produces a number that jumps by hundreds between
+/// frames, which reads as noise rather than as speed.
+fn live_tokens_per_sec(tab: &TabSession) -> Option<f64> {
+    let elapsed = tab.stream_first_at?.elapsed().as_secs_f64();
+    (elapsed >= 0.8).then(|| tab.stream_chars * tab.tokens_per_char / elapsed)
+}
+
+/// Fold a finished assistant message's usage into the footer numbers.
+///
+/// `input` here excludes the cached tokens -- `totalTokens` is the sum of all
+/// four counters -- so the prompt is `input + cacheRead + cacheWrite`, and the
+/// cache share is `cacheRead` over that.
+fn record_reply_usage(tab: &mut TabSession, message: &serde_json::Value) {
+    let Some(usage_value) = message.get("usage") else {
+        return;
+    };
+    if usage_value.is_null() {
+        return;
+    }
+    let Ok(usage) = serde_json::from_value::<Usage>(usage_value.clone()) else {
+        return;
+    };
+    // Speed is measured between the first and the last streamed delta, not
+    // divided out of pi's `durationMs`: that clock starts with the request, so
+    // a reply that waited two seconds for its first token would read as a slow
+    // model rather than as a slow start.
+    let window = match (tab.stream_first_at, tab.stream_last_at) {
+        (Some(first), Some(last)) => Some(last.saturating_duration_since(first).as_secs_f64()),
+        _ => None,
+    };
+    if let Some(speed) = window.and_then(|window| speed_from_window(usage.output, window)) {
+        tab.tokens_per_sec = Some(speed);
+    }
+    let prompt = usage.input + usage.cache_read + usage.cache_write;
+    if prompt > 0 {
+        tab.cache_hit_pct = Some(usage.cache_read as f64 * 100.0 / prompt as f64);
+    }
+    // Learn this model's tokens-per-character from the reply just watched, so
+    // the next live estimate is not the default guess. Thinking tokens are a
+    // subset of `output` and are usually streamed as well, so they come off
+    // before dividing.
+    if tab.stream_chars >= 200.0 && usage.output > 0 {
+        let visible = usage.output.saturating_sub(usage.reasoning.unwrap_or(0)) as f64;
+        let ratio = visible / tab.stream_chars;
+        if ratio.is_finite() && ratio > 0.0 {
+            tab.tokens_per_char = ratio.clamp(0.1, 2.0);
+        }
+    }
+    tab.stream_chars = 0.0;
+    tab.stream_first_at = None;
+    tab.stream_last_at = None;
+}
+
+/// The composer's one-line usage detail: `267.3 tok/s · 缓存 91.1%`.
+///
+/// `estimated` marks a number extrapolated from characters: a live estimate
+/// that looked as exact as the measured one would be a claim the user could
+/// check against the last reply and find wrong.
+/// Tokens per second over a measured window, or nothing when the window is too
+/// short to divide by. A three-token answer arrives inside 50ms and a number
+/// computed from it is an artefact of the sampling rate, not of the model.
+fn speed_from_window(output_tokens: u64, window_secs: f64) -> Option<f64> {
+    (output_tokens > 0 && window_secs >= 0.5).then(|| output_tokens as f64 / window_secs)
+}
+
+fn usage_detail_text(speed: Option<(f64, bool)>, cache: Option<f64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((value, estimated)) = speed.filter(|(value, _)| value.is_finite() && *value > 0.0) {
+        let number = if value >= 100.0 {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.1}")
+        };
+        parts.push(if estimated {
+            format!("≈{number} tok/s")
+        } else {
+            format!("{number} tok/s")
+        });
+    }
+    if let Some(pct) = cache.filter(|pct| pct.is_finite()) {
+        parts.push(format!("缓存 {pct:.1}%"));
+    }
+    parts.join(" · ")
+}
+
 /// Thousands separators. `parse_token_count` strips commas before parsing, so
 /// this stays readable without breaking the ratio the composer recomputes.
 fn commafy(n: u64) -> String {
@@ -7502,8 +7653,9 @@ fn flatten_session_tree(tree: &[serde_json::Value], leaf_id: Option<&str>) -> Ve
 mod tests {
     use super::{
         blank_draft_for, chat_items_from_rpc_messages, flatten_session_tree, is_nothing_to_compact,
-        mark_running_tools_interrupted, parse_rift_status, same_folder, shell_headline,
-        with_open_workspaces, RiftState, TabSession,
+        live_tokens_per_sec, mark_running_tools_interrupted, parse_rift_status, record_reply_usage,
+        same_folder, shell_headline, speed_from_window, usage_detail_text, with_open_workspaces,
+        RiftState, TabSession,
     };
     use crate::rpc::RpcClientError;
     use crate::sessions::store::ProjectGroup;
@@ -7511,6 +7663,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use gpui_kit::ImageFormat;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_requested_persona_is_not_the_applied_one_until_the_child_confirms() {
@@ -8038,5 +8191,137 @@ mod tests {
             &dir,
             std::path::Path::new("C:/definitely-not-this-folder")
         ));
+    }
+    #[test]
+    fn the_footer_reports_speed_and_cache_side_by_side() {
+        // Both numbers are always read together: the speed says how the model
+        // performed, the cache share says whether the prompt was resent.
+        assert_eq!(
+            usage_detail_text(Some((267.34, false)), Some(91.06)),
+            "267 tok/s · 缓存 91.1%"
+        );
+        // Below a hundred a whole number would round away most of the
+        // difference between one reply and the next.
+        assert_eq!(usage_detail_text(Some((41.26, false)), None), "41.3 tok/s");
+        assert_eq!(usage_detail_text(None, Some(8.4)), "缓存 8.4%");
+    }
+
+    #[test]
+    fn an_extrapolated_speed_is_marked_as_such() {
+        // A measured number and a guess must not look identical, or the user
+        // compares it against the reply that just ended and finds it wrong.
+        assert_eq!(usage_detail_text(Some((73.2, true)), None), "≈73.2 tok/s");
+    }
+
+    #[test]
+    fn nothing_known_leaves_the_footer_empty() {
+        // No reply yet, or a provider that reports no usage: an empty string
+        // makes the composer drop the whole cluster instead of showing "0/s".
+        assert_eq!(usage_detail_text(None, None), "");
+        // A provider that reports zeros must not be drawn as a 0 tok/s claim.
+        assert_eq!(usage_detail_text(Some((0.0, false)), None), "");
+        assert_eq!(usage_detail_text(Some((f64::NAN, false)), None), "");
+    }
+    #[test]
+    fn only_a_long_enough_stream_yields_a_speed() {
+        // Real numbers from a probe run: 459 output tokens over the 3.2s the
+        // deltas took to arrive.
+        assert_eq!(speed_from_window(459, 3.2).map(|v| v.round()), Some(143.0));
+        // A short answer arrives in one or two deltas; dividing by 40ms turns
+        // the sampling rate into the headline number.
+        assert_eq!(speed_from_window(3, 0.04), None);
+        assert_eq!(speed_from_window(0, 5.0), None);
+    }
+
+    #[test]
+    fn a_finished_reply_records_its_speed_cache_and_tokenizer() {
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        // The window the app measured, and the characters it counted: 400
+        // characters seen over one second.
+        let now = Instant::now();
+        tab.stream_first_at = Some(now - Duration::from_secs(1));
+        tab.stream_last_at = Some(now);
+        tab.stream_chars = 400.0;
+
+        let message: serde_json::Value = serde_json::from_str(
+            r#"{"role":"assistant","durationMs":5599,
+                "usage":{"input":1733,"output":459,"cacheRead":768,"cacheWrite":0,
+                "reasoning":391,"totalTokens":2960}}"#,
+        )
+        .expect("message parses");
+        record_reply_usage(&mut tab, &message);
+
+        // 459 tokens over the 1s the app watched, not over pi's 5.6s -- the
+        // model did not generate while it was waiting for its first token.
+        let speed = tab.tokens_per_sec.expect("speed recorded");
+        assert!((speed - 459.0).abs() < 1.0, "unexpected speed {speed}");
+        // `input` already excludes the cached tokens; the prompt was 2501.
+        let cache = tab.cache_hit_pct.expect("cache share recorded");
+        assert!(
+            (cache - 30.7).abs() < 0.05,
+            "unexpected cache share {cache}"
+        );
+        // 459 output minus 391 thinking = 68 visible tokens for 400 characters.
+        let per_char = tab.tokens_per_char;
+        assert!(
+            (per_char - 0.17).abs() < 0.01,
+            "unexpected ratio {per_char}"
+        );
+        // The next reply starts from zero, or its estimate inherits this one.
+        assert_eq!(tab.stream_chars, 0.0);
+        assert_eq!(tab.stream_first_at, None);
+        assert_eq!(tab.stream_last_at, None);
+    }
+
+    #[test]
+    fn a_message_without_usage_changes_nothing() {
+        // Every user and tool-result message arrives this way.
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        tab.stream_chars = 120.0;
+        let message: serde_json::Value =
+            serde_json::from_str(r#"{"role":"user","content":"hi"}"#).expect("message parses");
+        record_reply_usage(&mut tab, &message);
+        assert_eq!(tab.tokens_per_sec, None);
+        assert_eq!(tab.cache_hit_pct, None);
+        // No usage, no reason to believe this message ended a generation: the
+        // characters of a reply that is still streaming must survive.
+        assert_eq!(tab.stream_chars, 120.0);
+    }
+
+    #[test]
+    fn the_live_estimate_withholds_a_number_until_it_means_something() {
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        // Nothing streamed yet: no estimate, not "0 tok/s".
+        assert_eq!(live_tokens_per_sec(&tab), None);
+        // 400 characters in, 0.2s in: too early to divide.
+        tab.stream_first_at = Some(Instant::now() - Duration::from_millis(200));
+        tab.stream_chars = 400.0;
+        assert_eq!(live_tokens_per_sec(&tab), None);
+        // Two seconds in it is worth showing, and it uses the learned ratio:
+        // 400 chars * 0.5 tokens/char / 2s.
+        tab.stream_first_at = Some(Instant::now() - Duration::from_secs(2));
+        let estimate = live_tokens_per_sec(&tab).expect("estimate");
+        assert!(
+            (estimate - 100.0).abs() < 1.0,
+            "unexpected estimate {estimate}"
+        );
     }
 }

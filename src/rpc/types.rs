@@ -124,6 +124,10 @@ pub struct Usage {
     pub cache_write: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// Thinking tokens, when the provider breaks them out. A subset of
+    /// `output`, so the visible part of a reply is `output - reasoning`.
+    #[serde(default)]
+    pub reasoning: Option<u64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -932,6 +936,28 @@ mod tests {
             serde_json::json!({ "type": "image", "data": "QUJD", "mimeType": "image/png" })
         );
         assert_eq!(json["message"], "看这张图");
+    }
+
+    #[test]
+    fn a_reported_usage_line_parses_into_the_footer_numbers() {
+        // Straight from a `message_end` on a real model: the visible speed is
+        // `output / durationMs`, and the cache share is `cacheRead` over the
+        // whole prompt. `input` here excludes the cached tokens (the totals add
+        // up without it), which is why the denominator is not `input` alone.
+        let message: Value = serde_json::from_str(
+            r#"{"usage":{"input":1733,"output":435,"cacheRead":768,"cacheWrite":0,
+                "reasoning":170,"totalTokens":2936},"durationMs":6528}"#,
+        )
+        .expect("message parses");
+        let usage: Usage = serde_json::from_value(message["usage"].clone()).expect("usage parses");
+
+        assert_eq!(usage.output, 435);
+        assert_eq!(usage.cache_read, 768);
+        assert_eq!(usage.reasoning, Some(170));
+        assert_eq!(message["durationMs"], 6528);
+        let prompt = usage.input + usage.cache_read + usage.cache_write;
+        assert_eq!(prompt, 2501);
+        assert!((usage.cache_read as f64 / prompt as f64 - 0.307).abs() < 0.001);
     }
 
     #[test]
