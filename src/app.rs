@@ -1380,6 +1380,12 @@ impl RiftAgentApp {
             return;
         };
         tab.id = self.tabs[pos].id.clone();
+        // ...and the connect epoch with it. The id is what a notification loop
+        // is matched against, so a fresh counter would restart the numbering at
+        // one: the child that just left is still running its loop with an epoch
+        // of one, and its `Disconnected` would then pass the guard, clear the
+        // *new* client and send the app into a reconnect of its own.
+        tab.connect_epoch = self.tabs[pos].connect_epoch;
         let id = tab.id.clone();
         self.chat_scroll_memory.remove(&id);
         let replaced = std::mem::replace(&mut self.tabs[pos], tab);
