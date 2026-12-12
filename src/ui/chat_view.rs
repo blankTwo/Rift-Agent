@@ -1535,6 +1535,21 @@ enum MarkdownBlock {
         code: String,
         is_closed: bool,
     },
+    Table(TableBlock),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableBlock {
+    header: Vec<String>,
+    aligns: Vec<ColumnAlign>,
+    rows: Vec<Vec<String>>,
 }
 
 fn render_markdown_blocks(
@@ -1705,6 +1720,9 @@ fn render_markdown_blocks(
                         ))
                         .into_any_element()
                 }
+                MarkdownBlock::Table(table) => {
+                    render_table(table, tail_streaming, palette, mono_font)
+                }
                 MarkdownBlock::HorizontalRule => div()
                     .my_1()
                     .w_full()
@@ -1817,6 +1835,131 @@ fn render_markdown_blocks(
         }))
 }
 
+/// A GitHub-flavoured table.
+///
+/// GPUI has no table layout pass, so every column takes an equal share of the
+/// width: a cell that wraps is better than a column running off the edge of the
+/// transcript, which is what a content-sized column does on a long cell.
+fn render_table(
+    table: TableBlock,
+    is_streaming: bool,
+    palette: &PiPalette,
+    mono_font: &SharedString,
+) -> AnyElement {
+    let cols = table.header.len().max(1);
+    let aligns: Vec<ColumnAlign> = (0..cols)
+        .map(|ix| table.aligns.get(ix).copied().unwrap_or(ColumnAlign::Left))
+        .collect();
+    let weights = table_column_weights(&table);
+    let row_count = table.rows.len();
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(radius_md())
+        .border_1()
+        .border_color(palette.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .px_1p5()
+                .py_1p5()
+                .bg(palette.surface_subtle)
+                .border_b_1()
+                .border_color(palette.border)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_secondary)
+                .children(table.header.iter().enumerate().map(|(ix, cell)| {
+                    render_table_cell(
+                        cell,
+                        aligns[ix],
+                        weights[ix],
+                        ix + 1 == cols,
+                        is_streaming,
+                        palette,
+                        mono_font,
+                    )
+                })),
+        )
+        .children(table.rows.into_iter().enumerate().map(|(row_ix, row)| {
+            div()
+                .flex()
+                .items_start()
+                .px_1p5()
+                .py_1p5()
+                .when(row_ix + 1 < row_count, |this| {
+                    this.border_b_1().border_color(palette.border_subtle)
+                })
+                .text_sm()
+                .line_height(relative(1.55))
+                .text_color(palette.text_primary)
+                .children((0..cols).map(|ix| {
+                    let cell = row.get(ix).map(String::as_str).unwrap_or("");
+                    render_table_cell(
+                        cell,
+                        aligns[ix],
+                        weights[ix],
+                        ix + 1 == cols,
+                        is_streaming,
+                        palette,
+                        mono_font,
+                    )
+                }))
+        }))
+        .into_any_element()
+}
+
+/// Equal shares waste width: 特性 is two characters and its neighbour is thirty.
+/// A column's share is its widest cell, clamped so one runaway cell cannot
+/// squeeze the others to nothing.
+fn table_column_weights(table: &TableBlock) -> Vec<f32> {
+    (0..table.header.len().max(1))
+        .map(|ix| {
+            let widest = table
+                .rows
+                .iter()
+                .filter_map(|row| row.get(ix).map(|cell| cell.chars().count()))
+                .chain(table.header.get(ix).map(|cell| cell.chars().count()))
+                .max()
+                .unwrap_or(0);
+            widest.clamp(6, 40) as f32
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table_cell(
+    text: &str,
+    align: ColumnAlign,
+    weight: f32,
+    is_last: bool,
+    is_streaming: bool,
+    palette: &PiPalette,
+    mono_font: &SharedString,
+) -> AnyElement {
+    div()
+        .flex_grow(weight)
+        .flex_basis(px(0.0))
+        .min_w_0()
+        .px_1p5()
+        .when(!is_last, |this| {
+            this.border_r_1().border_color(palette.border_subtle)
+        })
+        .when(align == ColumnAlign::Center, |this| this.text_center())
+        .when(align == ColumnAlign::Right, |this| this.text_right())
+        .child(render_inline_markdown(
+            text,
+            is_streaming,
+            palette,
+            mono_font,
+        ))
+        .into_any_element()
+}
+
 fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut para_buf: Vec<&str> = Vec::new();
@@ -1827,6 +1970,7 @@ fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_buf = String::new();
+    let mut table: Option<TableBlock> = None;
 
     let flush_para = |buf: &mut Vec<&str>, out: &mut Vec<MarkdownBlock>| {
         if !buf.is_empty() {
@@ -1863,6 +2007,20 @@ fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
 
     for line in input.lines() {
         let trimmed = line.trim_start();
+
+        // A table swallows rows and nothing else. The first line that is not
+        // one ends it here, before any other rule can claim that line, and the
+        // line itself is then handled by the rules below.
+        if table.is_some() {
+            if looks_like_table_row(trimmed) && parse_table_separator(trimmed).is_none() {
+                if let Some(open) = table.as_mut() {
+                    let cols = open.header.len();
+                    open.rows.push(table_row_cells(trimmed, cols));
+                }
+                continue;
+            }
+            flush_table(&mut table, &mut blocks);
+        }
 
         // Fenced code blocks ```lang
         if let Some(rest) = trimmed.strip_prefix("```") {
@@ -1905,6 +2063,31 @@ fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
                 &mut blocks,
             );
             continue;
+        }
+
+        // GFM table: the separator row is what makes the line above it a
+        // header. Without this the pipes reached the screen as text, which is
+        // how every table a model wrote used to render.
+        if let Some(aligns) = parse_table_separator(trimmed) {
+            if let Some(header) = para_buf.last().copied() {
+                let header_cells = split_table_row(header);
+                if looks_like_table_row(header) && header_cells.len() == aligns.len() {
+                    para_buf.pop();
+                    flush_all(
+                        &mut para_buf,
+                        &mut bullet_buf,
+                        &mut numbered_buf,
+                        &mut quote_buf,
+                        &mut blocks,
+                    );
+                    table = Some(TableBlock {
+                        header: header_cells,
+                        aligns,
+                        rows: Vec::new(),
+                    });
+                    continue;
+                }
+            }
         }
 
         // Horizontal rule: --- / *** / ___
@@ -1971,6 +2154,8 @@ fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
         para_buf.push(line);
     }
 
+    flush_table(&mut table, &mut blocks);
+
     if in_code {
         blocks.push(MarkdownBlock::Code {
             lang: code_lang,
@@ -1988,6 +2173,93 @@ fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
     }
 
     blocks
+}
+
+fn flush_table(table: &mut Option<TableBlock>, out: &mut Vec<MarkdownBlock>) {
+    if let Some(table) = table.take() {
+        out.push(MarkdownBlock::Table(table));
+    }
+}
+
+/// A row without a separator above it is just a paragraph with pipes in it, so
+/// the separator is what decides. GFM also lets the outer pipes go.
+fn looks_like_table_row(line: &str) -> bool {
+    line.contains('|')
+}
+
+/// The cells of a row, padded or cut to `cols`. Rows in the wild disagree about
+/// how many cells they have, and a ragged table draws borders where there is no
+/// cell.
+fn table_row_cells(line: &str, cols: usize) -> Vec<String> {
+    let mut cells = split_table_row(line);
+    cells.resize(cols, String::new());
+    cells
+}
+
+/// Split on pipes, ignoring the ones inside code spans or behind a backslash: a
+/// cell is allowed to contain `a|b` and `\|`.
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let body = body.strip_suffix('|').unwrap_or(body);
+
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '`' => {
+                in_code = !in_code;
+                cur.push(ch);
+            }
+            '|' if !in_code => {
+                cells.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+        .into_iter()
+        .map(|cell| cell.replace("\\|", "|"))
+        .collect()
+}
+
+/// `|---|---:|:---:|` -> the alignment of each column, or `None` when the line
+/// is not a separator (anything else, including a plain `---` rule).
+fn parse_table_separator(line: &str) -> Option<Vec<ColumnAlign>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_table_row(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        let cell = cell.trim();
+        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+        if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        aligns.push(match (cell.starts_with(':'), cell.ends_with(':')) {
+            (true, true) => ColumnAlign::Center,
+            (false, true) => ColumnAlign::Right,
+            _ => ColumnAlign::Left,
+        });
+    }
+    Some(aligns)
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -2417,8 +2689,9 @@ fn render_inline_markdown(
 #[cfg(test)]
 mod tests {
     use super::{
-        list_sync, parse_inline_spans, parse_markdown_blocks, streaming_label, InlineKind,
-        ListSync, MarkdownBlock, ThinkingBlock, ToolCallItem, ToolStatus, TurnStep,
+        list_sync, parse_inline_spans, parse_markdown_blocks, split_table_row, streaming_label,
+        ColumnAlign, InlineKind, ListSync, MarkdownBlock, ThinkingBlock, ToolCallItem, ToolStatus,
+        TurnStep,
     };
 
     fn tool_step(status: ToolStatus) -> TurnStep {
@@ -2570,6 +2843,62 @@ fn main() {}
             MarkdownBlock::Code { lang, code, is_closed: true }
             if lang == "rust" && code == "fn main() {}"
         ));
+    }
+
+    #[test]
+    fn parses_a_gfm_table() {
+        let md = "引言\n\n| 特性 | 含义 | 后果 |\n|---|:---:|---:|\n| 无连接 | 直接 sendto | 首包零 RTT |\n| 不可靠 | 不重传 | 丢了就丢 |\n";
+        let blocks = parse_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(matches!(&blocks[0], MarkdownBlock::Paragraph(p) if p == "引言"));
+        let MarkdownBlock::Table(table) = &blocks[1] else {
+            panic!("not a table: {:?}", blocks[1]);
+        };
+        assert_eq!(table.header, vec!["特性", "含义", "后果"]);
+        assert_eq!(
+            table.aligns,
+            vec![ColumnAlign::Left, ColumnAlign::Center, ColumnAlign::Right]
+        );
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[1], vec!["不可靠", "不重传", "丢了就丢"]);
+    }
+
+    #[test]
+    fn a_table_ends_at_the_first_line_that_is_not_a_row() {
+        let md = "| a | b |\n|---|---|\n| 1 | 2 |\n\n尾段落";
+        let blocks = parse_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(matches!(&blocks[0], MarkdownBlock::Table(t) if t.rows.len() == 1));
+        assert!(matches!(&blocks[1], MarkdownBlock::Paragraph(p) if p == "尾段落"));
+    }
+
+    #[test]
+    fn a_short_row_is_padded_and_pipes_inside_cells_stay_put() {
+        assert_eq!(
+            split_table_row("| `a|b` | x \\| y |"),
+            vec!["`a|b`", "x | y"]
+        );
+        let blocks = parse_markdown_blocks("| a | b |\n|---|---|\n| 1 |");
+        let MarkdownBlock::Table(table) = &blocks[0] else {
+            panic!("not a table: {:?}", blocks[0]);
+        };
+        assert_eq!(table.rows[0], vec!["1", ""]);
+    }
+
+    #[test]
+    fn a_wide_column_gets_a_wider_share() {
+        let long =
+            "不发握手包，直接 sendto，无法感知对端是否存在；也不确认、不重传，超时了也不告诉你";
+        let md = format!("| a | 含义 |\n|---|---|\n| 无连接 | {long} |");
+        let blocks = parse_markdown_blocks(&md);
+        let MarkdownBlock::Table(table) = &blocks[0] else {
+            panic!("not a table: {:?}", blocks[0]);
+        };
+        let weights = super::table_column_weights(table);
+        // A two-character column is not worth a third of the screen, and the
+        // long one must not be clamped into unusable narrowness either.
+        assert_eq!(weights[0], 6.0);
+        assert_eq!(weights[1], 40.0);
     }
 
     #[test]
