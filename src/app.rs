@@ -7239,6 +7239,12 @@ fn live_tokens_per_sec(tab: &TabSession) -> Option<f64> {
 /// four counters -- so the prompt is `input + cacheRead + cacheWrite`, and the
 /// cache share is `cacheRead` over that.
 fn record_reply_usage(tab: &mut TabSession, message: &serde_json::Value) {
+    // Only an assistant message ends a generation. A tool result can carry
+    // usage of its own (a nested model call inside a tool), and letting that
+    // through would replace the reply's numbers with a subtask's.
+    if message.get("role").and_then(|role| role.as_str()) != Some("assistant") {
+        return;
+    }
     let Some(usage_value) = message.get("usage") else {
         return;
     };
@@ -8298,6 +8304,29 @@ mod tests {
         // No usage, no reason to believe this message ended a generation: the
         // characters of a reply that is still streaming must survive.
         assert_eq!(tab.stream_chars, 120.0);
+    }
+
+    #[test]
+    fn a_tool_result_never_replaces_the_reply_numbers() {
+        // A tool can run a model of its own and report that call's usage. The
+        // footer describes the reply the user is reading, not a subtask.
+        let mut tab = TabSession::new(
+            std::path::PathBuf::from("."),
+            "t",
+            None,
+            "p/m",
+            crate::rpc::ThinkingLevel::Medium,
+        );
+        tab.tokens_per_sec = Some(120.0);
+        tab.cache_hit_pct = Some(80.0);
+        let message: serde_json::Value = serde_json::from_str(
+            r#"{"role":"toolResult","toolCallId":"c1",
+                "usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15}}"#,
+        )
+        .expect("message parses");
+        record_reply_usage(&mut tab, &message);
+        assert_eq!(tab.tokens_per_sec, Some(120.0));
+        assert_eq!(tab.cache_hit_pct, Some(80.0));
     }
 
     #[test]
